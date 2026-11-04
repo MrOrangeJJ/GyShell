@@ -106,6 +106,65 @@ await runCase(
 );
 
 await runCase(
+  "a symlink or a wider-mode file at an export's predictable name is replaced, never written through",
+  async () => {
+    const parentDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "gyshell-pass-chat-export-links-"),
+    );
+    try {
+      const outsidePath = path.join(parentDir, "outside-sentinel.txt");
+      for (const groupBySession of [false, true]) {
+        const baseDir = path.join(parentDir, `exports-${groupBySession}`);
+        const service = new PassChatTempExportService({
+          baseDir,
+          maxFiles: null,
+          groupBySession,
+        });
+        const input = {
+          sessionId: "session-links",
+          title: "Links",
+          markdown: "MANAGED-CONTENT",
+        };
+        const exports: Array<[string, () => Promise<string>]> = [
+          ["async", () => service.exportMarkdown(input)],
+          ["sync", async () => service.exportMarkdownSync(input)],
+        ];
+        const filePath = await exports[0][1]();
+        for (const [label, exportOnce] of exports) {
+          await fs.writeFile(outsidePath, "OUTSIDE-ORIGINAL", "utf8");
+          await fs.rm(filePath);
+          await fs.symlink(outsidePath, filePath);
+          assert.equal(await exportOnce(), filePath, `${label}: same name`);
+          assert.equal(
+            await fs.readFile(outsidePath, "utf8"),
+            "OUTSIDE-ORIGINAL",
+            `${label}: the link's target is untouched`,
+          );
+          const linkStat = await fs.lstat(filePath);
+          assert.ok(linkStat.isFile() && !linkStat.isSymbolicLink(), label);
+          assert.equal(await fs.readFile(filePath, "utf8"), "MANAGED-CONTENT");
+          assert.equal(linkStat.mode & 0o777, 0o600, `${label}: owner-only`);
+          assert.equal(service.readManagedMarkdownSync(filePath), "MANAGED-CONTENT");
+
+          await fs.writeFile(filePath, "OLD", "utf8");
+          await fs.chmod(filePath, 0o666);
+          await exportOnce();
+          assert.equal((await fs.stat(filePath)).mode & 0o777, 0o600, `${label}: mode`);
+          assert.equal(await fs.readFile(filePath, "utf8"), "MANAGED-CONTENT");
+          assert.deepEqual(
+            await fs.readdir(baseDir),
+            [path.basename(filePath)],
+            `${label}: no temporary file is left`,
+          );
+        }
+      }
+    } finally {
+      await fs.rm(parentDir, { recursive: true, force: true });
+    }
+  },
+);
+
+await runCase(
   "pass-chat durable grouped exports clean up by session",
   async () => {
     const baseDir = await fs.mkdtemp(

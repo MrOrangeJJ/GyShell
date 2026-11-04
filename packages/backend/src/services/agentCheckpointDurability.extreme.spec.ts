@@ -63,7 +63,7 @@ function createAgent(options?: {
     { getActiveTools: () => [] } as any,
     {} as any,
     {} as any,
-    { flush: () => undefined } as any,
+    { flush: () => undefined, isSessionDeletedElsewhere: () => false } as any,
     {
       ...(options?.saveSession
         ? { saveRuntimeSession: options.saveSession }

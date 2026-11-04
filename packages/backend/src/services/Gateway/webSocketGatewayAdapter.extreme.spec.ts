@@ -482,6 +482,127 @@ const run = async (): Promise<void> => {
       "an empty list response still needs an authoritative replay boundary",
     );
   });
+
+  await runCase(
+    "models:setProfileEffort checks its parameters, defaults the role to main and reports bridge errors as bad requests",
+    async () => {
+      const logger = { info: () => {}, warn: () => {}, error: () => {} };
+      const summary = {
+        activeProfileId: "p",
+        profiles: [
+          {
+            id: "p",
+            name: "P",
+            globalModelId: "m",
+            kind: "global" as const,
+            effort: "high" as const,
+            effortOptions: ["low", "high"] as const,
+          },
+        ],
+      };
+      const calls: unknown[] = [];
+      const adapter = new WebSocketGatewayAdapter({} as any, {
+        host: "127.0.0.1",
+        port: 0,
+        logger,
+        profileBridge: {
+          getProfiles: () => summary,
+          setActiveProfile: async () => summary,
+          setProfileEffort: async (profileId, role, effort) => {
+            calls.push([profileId, role, effort]);
+            if (profileId === "p-plain") {
+              throw new Error("Profile p-plain: the main model has no effort levels");
+            }
+            return summary;
+          },
+        },
+      });
+      const call = async (
+        target: WebSocketGatewayAdapter,
+        method: string,
+        params: Record<string, unknown>,
+      ): Promise<unknown> =>
+        await (target as any).executeRequest({ method, params }, {});
+      const rpcError = async (
+        fn: () => Promise<unknown>,
+        code: string,
+        message: string,
+        label: string,
+      ): Promise<void> => {
+        let caught: any;
+        try {
+          await fn();
+        } catch (error) {
+          caught = error;
+        }
+        assertEqual(caught?.code, code, `${label}: code`);
+        assertEqual(caught?.message, message, `${label}: message`);
+      };
+
+      assertDeepEqual(
+        await call(adapter, "models:setProfileEffort", { profileId: "p", effort: "high" }),
+        summary,
+        "the reply is the bridge's summary",
+      );
+      await call(adapter, "models:setProfileEffort", { profileId: "p", role: "action", effort: "off" });
+      await call(adapter, "models:setProfileEffort", { profileId: "p", role: null, effort: "max" });
+      assertDeepEqual(
+        calls,
+        [
+          ["p", "main", "high"],
+          ["p", "action", "off"],
+          ["p", "main", "max"],
+        ],
+        "one bridge call each; no role means main",
+      );
+
+      const invalid: Array<[Record<string, unknown>, string]> = [
+        [{ effort: "high" }, "profileId"],
+        [{ profileId: "", effort: "high" }, "profileId"],
+        [{ profileId: 7, effort: "high" }, "profileId"],
+        [{ profileId: "p" }, "effort"],
+        [{ profileId: "p", effort: "High" }, "effort"],
+        [{ profileId: "p", effort: "bogus" }, "effort"],
+        [{ profileId: "p", effort: 3 }, "effort"],
+        [{ profileId: "p", effort: null }, "effort"],
+        [{ profileId: "p", role: "Main", effort: "high" }, "role"],
+        [{ profileId: "p", role: "global", effort: "high" }, "role"],
+        [{ profileId: "p", role: 0, effort: "high" }, "role"],
+        [{ profileId: "p", role: "", effort: "high" }, "role"],
+      ];
+      for (const [params, name] of invalid) {
+        await rpcError(
+          () => call(adapter, "models:setProfileEffort", params),
+          "BAD_REQUEST",
+          `Missing or invalid parameter: ${name}`,
+          JSON.stringify(params),
+        );
+      }
+      assertEqual(calls.length, 3, "no bridge call for invalid parameters");
+
+      await rpcError(
+        () => call(adapter, "models:setProfileEffort", { profileId: "p-plain", effort: "high" }),
+        "BAD_REQUEST",
+        "Profile p-plain: the main model has no effort levels",
+        "a bridge refusal",
+      );
+
+      const bare = new WebSocketGatewayAdapter({} as any, { host: "127.0.0.1", port: 0, logger });
+      await rpcError(
+        () => call(bare, "models:setProfileEffort", { profileId: "p", effort: "high" }),
+        "METHOD_NOT_FOUND",
+        "Model profile APIs are not available on this websocket gateway.",
+        "no profile bridge",
+      );
+      // what a backend without the method (2.0.0) answers; the CLI turns it into its own message
+      await rpcError(
+        () => call(adapter, "models:probe", {}),
+        "UNKNOWN_METHOD",
+        "Unsupported websocket method: models:probe",
+        "an unknown method",
+      );
+    },
+  );
 };
 
 void run()

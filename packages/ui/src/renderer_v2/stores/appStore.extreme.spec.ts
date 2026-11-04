@@ -1,6 +1,12 @@
-import { autorun, isObservable, isObservableArray } from "mobx";
+import { autorun, isObservable, isObservableArray, runInAction } from "mobx";
+import { applyModelSettingsChange } from "@gyshell/shared";
 import { AppStore } from "./AppStore";
 import { ChatStore } from "./ChatStore";
+import {
+  asComposableProfile,
+  asGlobalProfile,
+  withRoleModel,
+} from "../components/Settings/modelProfileModel";
 import type { LayoutTree } from "../layout";
 import {
   WINDOW_CONTEXT,
@@ -29,6 +35,105 @@ const runCase = async (
 ): Promise<void> => {
   await fn();
   console.log(`PASS ${name}`);
+};
+
+/**
+ * The model settings of one backend behind the settings IPC: `changeModels` applies one change to what is stored
+ * when it runs, in the order the window sent them (IPC from one window arrives in order, and the main process
+ * queues each change on arrival: AgentSettingProfileService.changeModelSettings); `get` returns a copy. There is no
+ * whole-models `set`: a window that still wrote one would fail here. `writes` and `log` record each change sent;
+ * `pause` lets a change wait a macrotask before it runs, so other clients' edits land between changes, and a change
+ * waits for the promise `holdUntil` returns for it (if any) before it runs. `onAnnounce` stands for the backend's settings:updated broadcast: the listener gets a copy of the stored settings
+ * after each change stored, before that change's IPC answer (AgentSettingProfileService.onModelSettingsChanged runs
+ * inside the change), and whenever the test calls `announce` (another client's change, an Agent Setting operation).
+ * `onStored` runs after a change is stored and announced, then the change's answer waits for `beforeAnswer`.
+ * `refuse` refuses the changes it returns true for, and `failNextWritesAfterStoring` (or `failAfterStoring`, for
+ * the changes it returns true for) stores the next changes and then answers each with an error, announcing nothing
+ * (a step after the write failed). `get` takes its copy when called and, when `slowRead` returns true, answers a
+ * macrotask later.
+ */
+const createModelSettingsBackend = (
+  models: unknown,
+  options: {
+    pause?: () => boolean;
+    holdUntil?: (change: any) => Promise<void> | undefined;
+    onStored?: (change: any) => void;
+    beforeAnswer?: () => Promise<void>;
+    refuse?: (change: any) => boolean;
+    failAfterStoring?: (change: any) => boolean;
+    slowRead?: () => boolean;
+  } = {},
+) => {
+  const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+  let stored: any = { models: clone(models) };
+  let failingWrites = 0;
+  let failingAfterStoring = 0;
+  let queue: Promise<void> = Promise.resolve();
+  const writes: any[] = [];
+  const log: string[] = [];
+  let listener: ((settings: any) => void) | null = null;
+  const announce = () => listener?.(clone(stored));
+  const macrotask = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const pause = async () => {
+    if (options.pause?.()) await macrotask();
+  };
+  return {
+    writes,
+    log,
+    stored: (): any => clone(stored),
+    /** a write by another window or client */
+    writeElsewhere: (change: (models: any) => any) => {
+      stored = { ...stored, models: change(clone(stored.models)) };
+    },
+    failNextWrites: (count: number) => {
+      failingWrites = count;
+    },
+    failNextWritesAfterStoring: (count: number) => {
+      failingAfterStoring = count;
+    },
+    onAnnounce: (callback: (settings: any) => void) => {
+      listener = callback;
+    },
+    announce,
+    ipc: {
+      get: async () => {
+        const copy = clone(stored);
+        if (options.slowRead?.()) await macrotask();
+        return copy;
+      },
+      changeModels: (change: any): Promise<void> => {
+        // the window's API copies the change when it is sent, with the structured clone Electron uses: an observable
+        // object (a MobX proxy) cannot be cloned, so a change still holding one is never sent. Here the copy throws
+        // at once, as the context bridge's copy may; a failure inside Electron's invoke rejects, which the store
+        // handles as a refusal
+        const sent = structuredClone(change);
+        log.push(String(sent.type));
+        const run = queue.then(async () => {
+          await pause();
+          await options.holdUntil?.(sent);
+          if (failingWrites > 0) {
+            failingWrites -= 1;
+            throw new Error("settings write failed");
+          }
+          if (options.refuse?.(sent)) throw new Error("refused by the backend");
+          writes.push(sent);
+          stored = { ...stored, models: applyModelSettingsChange(stored.models, sent) };
+          if (failingAfterStoring > 0 || options.failAfterStoring?.(sent)) {
+            failingAfterStoring = Math.max(0, failingAfterStoring - 1);
+            throw new Error("failed after the write");
+          }
+          announce();
+          options.onStored?.(sent);
+          await options.beforeAnswer?.();
+        });
+        queue = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run;
+      },
+    },
+  };
 };
 
 const createStorage = (state: Map<string, string>) => ({
@@ -398,6 +503,1309 @@ const run = async (): Promise<void> => {
           "classic",
           "switch back persists Classic",
         );
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "saving a model writes it as edited, with its API type and capability switches, and sends nothing to the model",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const stored = {
+        id: "m1",
+        name: "Claude",
+        model: "claude-x",
+        apiKey: "k",
+        maxTokens: 200000,
+        apiType: "anthropic-messages",
+        capabilities: { imageInput: "forbidden", midHistorySystem: "forbidden" },
+      };
+      const backend = createModelSettingsBackend({
+        items: [stored],
+        profiles: [{ id: "p", name: "P", globalModelId: "m1" }],
+      });
+      const writes = backend.writes;
+      const modelApiReads: string[] = [];
+      const json = (value: unknown) => JSON.stringify(value);
+      try {
+        (globalThis as any).window = {
+          gyshell: {
+            // the window has no model API any more; a read of it is recorded and fails the save
+            get models() {
+              modelApiReads.push("models");
+              throw new Error("window.gyshell.models was read");
+            },
+            settings: backend.ipc,
+          },
+        };
+        const store = new AppStore();
+        store.settings = {
+          models: { items: [stored], profiles: [{ id: "p", name: "P", globalModelId: "m1" }] },
+        } as any;
+        const savedItem = (index: number) => writes[index].model;
+
+        // Image switched back to Auto: only that switch goes; the API type and the other switch stay
+        await store.saveModel({ ...stored, capabilities: { midHistorySystem: "forbidden" } } as any);
+        assertEqual(writes.length, 1, "one write");
+        assertEqual(writes[0].type, "upsertModel", "one model is saved");
+        assertEqual(json(savedItem(0).capabilities), json({ midHistorySystem: "forbidden" }), "settings get the edited switches");
+        assertEqual(savedItem(0).apiType, "anthropic-messages", "the API type is kept");
+        assertEqual(json(backend.stored().models.profiles), json([{ id: "p", name: "P", globalModelId: "m1" }]), "profiles untouched");
+        assertEqual(
+          json((store.settings as any).models.items[0].capabilities),
+          json({ midHistorySystem: "forbidden" }),
+          "the store shows what was saved",
+        );
+        for (const key of ["profile", "structuredOutputMode", "supportsStructuredOutput", "supportsObjectToolChoice"]) {
+          assertCondition(!(key in savedItem(0)), `no ${key} is written`);
+        }
+
+        // every switch on Auto: the field is omitted, not stored empty
+        for (const capabilities of [undefined, {}, { imageInput: "yes" }, null]) {
+          await store.saveModel({ ...stored, capabilities } as any);
+          assertCondition(
+            !("capabilities" in savedItem(writes.length - 1)),
+            `settings: no switches key for ${json(capabilities)}`,
+          );
+        }
+
+        // invalid states and removed switch names (sampling: GyShell sends no temperature of its own) are dropped,
+        // valid switches kept
+        await store.saveModel({
+          ...stored,
+          apiType: "openai-chat",
+          capabilities: {
+            sampling: "forbidden",
+            midHistorySystem: "forbidden",
+            imageInput: "maybe",
+            forcedToolChoice: "allowed",
+            structuredJsonSchema: "allowed",
+            thinking: "required",
+            nativeReasoningReplay: "allowed",
+          },
+        } as any);
+        const last = savedItem(writes.length - 1);
+        assertEqual(
+          json(last.capabilities),
+          json({ midHistorySystem: "forbidden", nativeReasoningReplay: "allowed" }),
+          "only valid switches are saved",
+        );
+        assertEqual(last.apiType, "openai-chat", "a changed API type is saved");
+        assertEqual(backend.stored().models.items.length, 1, "the model is replaced, not duplicated");
+        assertEqual(writes.length, 6, "each save is written once");
+        assertEqual(modelApiReads.length, 0, "no save reads the model API");
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "model settings writes never undo each other: the newest save of a model wins; sibling, profile and other-window edits are kept",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const model = (id: string, name: string) => ({
+        id,
+        name,
+        model: `${name}-model`,
+        apiKey: `key-${id}`,
+        baseUrl: `https://${name}.example.invalid/v1`,
+        maxTokens: 1000,
+        apiType: "openai-chat",
+      });
+      const initial = () => ({
+        items: [model("m1", "m1-v0"), model("m2", "m2-v0")],
+        profiles: [{ id: "p1", name: "Profile old", globalModelId: "m1" }],
+        activeProfileId: "p1",
+      });
+      const names = (list: Array<{ name: string }>) =>
+        JSON.stringify(list.map((entry) => entry.name));
+      const setup = () => {
+        const backend = createModelSettingsBackend(initial(), { pause: () => true });
+        const uiWrites: any[] = [];
+        (globalThis as any).window = {
+          gyshell: {
+            settings: backend.ipc,
+            uiSettings: {
+              set: async (patch: unknown) => {
+                uiWrites.push(JSON.parse(JSON.stringify(patch)));
+              },
+            },
+          },
+        };
+        const store = new AppStore();
+        store.settings = { models: initial() } as any;
+        const stored = (id: string) =>
+          backend.stored().models.items.find((item: any) => item.id === id);
+        const shown = (id: string) =>
+          (store.settings as any).models.items.find((item: any) => item.id === id);
+        return { backend, store, stored, shown, uiWrites };
+      };
+      try {
+        // control: one save writes the model once and keeps the rest
+        {
+          const { backend, store, stored } = setup();
+          await store.saveModel(model("m1", "m1-v1") as any);
+          assertEqual(backend.writes.length, 1, "control: one write");
+          assertEqual(stored("m1").name, "m1-v1", "control: the save is stored");
+          assertEqual(stored("m2").name, "m2-v0", "control: the other model is kept");
+        }
+
+        // the same model saved twice before the first write ran: both are written in order, the newer one stays
+        {
+          const { backend, store, stored, shown } = setup();
+          const older = store.saveModel(model("m1", "m1-v1") as any);
+          const newer = store.saveModel(model("m1", "m1-v2") as any);
+          assertEqual(shown("m1").name, "m1-v2", "the window shows the newer save at once");
+          await Promise.all([older, newer]);
+          assertEqual(
+            backend.writes.map((write) => write.model.name).join(","),
+            "m1-v1,m1-v2",
+            "both saves are written, in the order made",
+          );
+          assertEqual(stored("m1").name, "m1-v2", "the newer save is stored");
+          assertEqual(stored("m1").baseUrl, "https://m1-v2.example.invalid/v1", "with its endpoint");
+          assertEqual(shown("m1").name, "m1-v2", "the window shows the newer save");
+          assertEqual(stored("m2").name, "m2-v0", "the other model is kept");
+        }
+
+        // while one save waits in the settings queue: a save of another model, profile edits, a new active
+        // profile, another window's write
+        {
+          const { backend, store, stored, shown } = setup();
+          const slow = store.saveModel(model("m1", "m1-v1") as any);
+          const fast = store.saveModel(model("m2", "m2-v1") as any);
+          const profileEdits = Promise.all([
+            store.saveProfile({ id: "p1", name: "Profile new", globalModelId: "m1" } as any),
+            store.saveProfile({ id: "p2", name: "Second", globalModelId: "m2" } as any),
+            store.setActiveProfile("p2"),
+          ]);
+          backend.writeElsewhere((models) => ({
+            ...models,
+            items: [...models.items, model("m3", "m3-v0")],
+          }));
+          await Promise.all([slow, fast, profileEdits]);
+          const final = backend.stored().models;
+          assertEqual(stored("m1").name, "m1-v1", "the first save is stored");
+          assertEqual(stored("m2").name, "m2-v1", "the save of another model is kept");
+          assertEqual(stored("m3")?.name, "m3-v0", "another window's model is kept");
+          assertEqual(names(final.profiles), names([{ name: "Profile new" }, { name: "Second" }]), "profile edits are kept");
+          assertEqual(final.activeProfileId, "p2", "the new active profile is kept");
+          assertEqual(shown("m1").name, "m1-v1", "the window shows the first save");
+          assertEqual(shown("m2").name, "m2-v1", "and the other save");
+          assertEqual((store.settings as any).models.activeProfileId, "p2", "and the active profile");
+        }
+
+        // a delete after a save wins; a save started after the delete adds the model again
+        {
+          const { backend, store, stored, shown } = setup();
+          const save = store.saveModel(model("m1", "m1-v1") as any);
+          const remove = store.deleteModel("m1");
+          await Promise.all([save, remove]);
+          assertEqual(stored("m1"), undefined, "the deleted model stays deleted");
+          assertEqual(shown("m1"), undefined, "and is not shown");
+          assertEqual(
+            backend.writes.map((write) => write.type).join(","),
+            "upsertModel,removeModel",
+            "the save and the delete are written in the order made",
+          );
+          await store.saveModel(model("m1", "m1-v3") as any);
+          assertEqual(stored("m1")?.name, "m1-v3", "a later save adds it again");
+        }
+
+        // deleting the active profile makes the first one left active, from what is stored
+        {
+          const { backend, store, uiWrites } = setup();
+          const save = store.saveModel(model("m1", "m1-v1") as any);
+          backend.writeElsewhere((models) => ({
+            ...models,
+            profiles: [...models.profiles, { id: "p9", name: "Elsewhere", globalModelId: "m2" }],
+          }));
+          await store.deleteProfile("p1");
+          await save;
+          const final = backend.stored().models;
+          assertEqual(names(final.profiles), names([{ name: "Elsewhere" }]), "the profile is deleted, another window's kept");
+          assertEqual(final.activeProfileId, "p9", "the first profile left is active");
+          assertEqual(final.items[0].name, "m1-v1", "the save before the delete is kept");
+          assertEqual(uiWrites.length, 1, "the command draft profile is written once");
+        }
+
+        // each edit is sent as the change it is, once, in the order it was made
+        {
+          const { backend, store } = setup();
+          await Promise.all(
+            ["a", "b", "c", "d"].map((name) =>
+              store.saveProfile({ id: "p1", name, globalModelId: "m1" } as any),
+            ),
+          );
+          assertEqual(
+            backend.writes.map((write) => `${write.type}:${write.profile.name}`).join(","),
+            "upsertProfile:a,upsertProfile:b,upsertProfile:c,upsertProfile:d",
+            "each edit is sent once, as the change it is, in the order made",
+          );
+          assertEqual(backend.stored().models.profiles[0].name, "d", "the last edit is stored");
+          assertEqual((store.settings as any).models.profiles[0].name, "d", "and shown");
+        }
+
+        // a failed write rejects for its own change only; the writes after it still run
+        {
+          const { backend, store } = setup();
+          backend.failNextWrites(1);
+          const failed = store.saveProfile({ id: "p1", name: "lost", globalModelId: "m1" } as any);
+          const next = store.saveProfile({ id: "p2", name: "kept", globalModelId: "m2" } as any);
+          let message = "";
+          await failed.catch((error: Error) => {
+            message = error.message;
+          });
+          await next;
+          assertEqual(message, "settings write failed", "the failed write is reported to its caller");
+          assertEqual(
+            names(backend.stored().models.profiles),
+            names([{ name: "Profile old" }, { name: "kept" }]),
+            "the next write runs from what is stored",
+          );
+        }
+
+        // a failed model save rejects to the editor; the save after it still runs
+        {
+          const { backend, store, stored } = setup();
+          backend.failNextWrites(1);
+          const failed = store.saveModel(model("m1", "m1-lost") as any);
+          const next = store.saveModel(model("m2", "m2-kept") as any);
+          let message = "";
+          await failed.catch((error: Error) => {
+            message = error.message;
+          });
+          await next;
+          assertEqual(message, "settings write failed", "the failed model save is reported to the editor");
+          assertEqual(stored("m1").name, "m1-v0", "the failed save changed nothing stored");
+          assertEqual(stored("m2").name, "m2-kept", "the next save runs");
+        }
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "property: seeded interleavings of model saves, deletes, profile edits and other-window writes keep the newest edit of everything (300 schedules)",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const seed0 = 0x18c0ffee;
+      let seed = seed0;
+      const random = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const model = (id: string, name: string) => ({
+        id,
+        name,
+        model: `${name}-model`,
+        apiKey: `key-${id}`,
+        baseUrl: `https://${name}.example.invalid/v1`,
+        maxTokens: 1000,
+        apiType: "openai-chat",
+      });
+      const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+      // coverage: edits started while an earlier edit of this window was still waiting to be written
+      let overlappingEdits = 0;
+      try {
+        for (let schedule = 0; schedule < 300; schedule += 1) {
+          const initial = {
+            items: [model("m1", "m1-v0"), model("m2", "m2-v0")],
+            profiles: [{ id: "p1", name: "P-start", globalModelId: "m1" }],
+            activeProfileId: "p1",
+          };
+          const backend = createModelSettingsBackend(initial, { pause: () => random() < 0.5 });
+          (globalThis as any).window = {
+            gyshell: { settings: backend.ipc },
+          };
+          const store = new AppStore();
+          store.settings = { models: JSON.parse(JSON.stringify(initial)) } as any;
+          // the newest edit started for each model: a save or a delete
+          const newest = new Map<string, string | "deleted">();
+          const elsewhere: string[] = [];
+          const running: Promise<void>[] = [];
+          let pending = 0;
+          let edits = 0;
+          const track = (edit: Promise<void>) => {
+            if (pending > 0) overlappingEdits += 1;
+            pending += 1;
+            edits += 1;
+            running.push(
+              edit.finally(() => {
+                pending -= 1;
+              }),
+            );
+          };
+          let profileName = "P-start";
+          const steps = 6 + Math.floor(random() * 10);
+          for (let step = 1; step <= steps; step += 1) {
+            const kind = random();
+            const id = random() < 0.5 ? "m1" : "m2";
+            if (kind < 0.45) {
+              const name = `${id}-v${step}`;
+              newest.set(id, name);
+              track(store.saveModel(model(id, name) as any));
+            } else if (kind < 0.55) {
+              newest.set(id, "deleted");
+              track(store.deleteModel(id));
+            } else if (kind < 0.75) {
+              profileName = `P-${step}`;
+              track(store.saveProfile({ id: "p1", name: profileName, globalModelId: "m1" } as any));
+            } else {
+              const other = `x${step}`;
+              elsewhere.push(other);
+              backend.writeElsewhere((models) => ({
+                ...models,
+                items: [...models.items, model(other, other)],
+              }));
+            }
+            if (random() < 0.5) await tick();
+          }
+          await Promise.all(running);
+
+          const label = `seed=${seed0} schedule=${schedule}`;
+          assertEqual(backend.writes.length, edits, `${label}: every edit is written once`);
+          const final = backend.stored().models;
+          for (const id of ["m1", "m2"]) {
+            const expected = newest.get(id);
+            const storedItem = final.items.find((item: any) => item.id === id);
+            const shownItem = (store.settings as any).models.items.find((item: any) => item.id === id);
+            if (expected === "deleted") {
+              assertEqual(storedItem, undefined, `${label}: ${id} deleted last stays deleted`);
+              assertEqual(shownItem, undefined, `${label}: ${id} deleted last is not shown`);
+              continue;
+            }
+            const name = expected ?? `${id}-v0`;
+            assertEqual(storedItem?.name, name, `${label}: ${id} is its newest save`);
+            assertEqual(shownItem?.name, name, `${label}: ${id} shown is its newest save`);
+          }
+          for (const other of elsewhere) {
+            assertCondition(
+              final.items.some((item: any) => item.id === other),
+              `${label}: another window's ${other} is kept`,
+            );
+          }
+          assertEqual(final.profiles[0].name, profileName, `${label}: the newest profile edit is stored`);
+          assertEqual(
+            (store.settings as any).models.profiles[0].name,
+            profileName,
+            `${label}: the newest profile edit is shown`,
+          );
+        }
+        assertCondition(overlappingEdits > 0, `some edits start while an earlier one waits (${overlappingEdits})`);
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "a copy of the settings the backend sends while this window's model changes wait shows them on top of it; a refused change is shown no more",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const json = (value: unknown) => JSON.stringify(value);
+      const model = (id: string, name: string) => ({
+        id,
+        name,
+        model: `${name}-model`,
+        apiKey: `key-${id}`,
+        maxTokens: 1000,
+        apiType: "openai-chat",
+      });
+      const initial = () => ({
+        items: [model("m1", "m1-v0"), model("m2", "m2-v0")],
+        profiles: [
+          { id: "p1", name: "P-start", globalModelId: "m1" },
+          { id: "c", name: "C", kind: "composable", globalModelId: "m1", efforts: { main: "low" } },
+        ],
+        activeProfileId: "p1",
+      });
+      const macrotask = () => new Promise((resolve) => setTimeout(resolve, 0));
+      const setup = (
+        options: NonNullable<Parameters<typeof createModelSettingsBackend>[1]> & { announced?: boolean } = {},
+      ) => {
+        const backend = createModelSettingsBackend(initial(), options);
+        (globalThis as any).window = { gyshell: { settings: backend.ipc } };
+        const store = new AppStore();
+        store.settings = { models: initial() } as any;
+        // the backend's settings:updated broadcast, as the window's listener applies it (bootstrap)
+        if (options.announced !== false) {
+          backend.onAnnounce((settings) => runInAction(() => (store as any).applyBackendSettingsBroadcast(settings)));
+        }
+        const shown = () => (store.settings as any).models;
+        const shownModel = (id: string) => shown().items.find((item: any) => item.id === id);
+        const shownProfile = (id: string) => shown().profiles.find((profile: any) => profile.id === id);
+        const showsStored = (label: string) =>
+          assertEqual(json(shown()), json(backend.stored().models), `${label}: the window shows what is stored`);
+        return { backend, store, shownModel, shownProfile, showsStored };
+      };
+      try {
+        // another client's change, broadcast while this window's save waits in the settings queue
+        {
+          const { backend, store, shownModel, showsStored } = setup({ pause: () => true });
+          const save = store.saveModel(model("m1", "m1-v1") as any);
+          backend.writeElsewhere((models) => ({ ...models, items: [...models.items, model("m3", "m3-v0")] }));
+          backend.announce();
+          assertEqual(shownModel("m1").name, "m1-v1", "the waiting save is still shown");
+          assertEqual(shownModel("m3")?.name, "m3-v0", "with the other client's model");
+          await save;
+          assertEqual(shownModel("m1").name, "m1-v1", "the stored save is shown");
+          showsStored("other client");
+        }
+        // two effort choices in a row: the copy stored after the first does not show it again over the second
+        {
+          const { store, shownProfile, showsStored } = setup({ pause: () => true });
+          const first = store.setProfileEffort("c", "main", "high");
+          const second = store.setProfileEffort("c", "main", "off");
+          await first;
+          assertEqual(shownProfile("c").efforts.main, "off", "the newer choice stays shown while it waits");
+          await second;
+          assertEqual(shownProfile("c").efforts.main, "off", "and once stored");
+          showsStored("two efforts");
+        }
+        // a change the backend refuses is shown no more; the change after it still is, with or without broadcasts
+        for (const announced of [true, false]) {
+          const { backend, store, shownProfile, shownModel, showsStored } = setup({ pause: () => true, announced });
+          const label = announced ? "with broadcasts" : "without broadcasts";
+          backend.failNextWrites(1);
+          const failed = store.saveProfile({ id: "p1", name: "lost", globalModelId: "m1" } as any);
+          const next = store.saveModel(model("m2", "m2-v1") as any);
+          assertEqual(shownProfile("p1").name, "lost", `${label}: shown at once, like every change`);
+          let message = "";
+          await failed.catch((error: Error) => {
+            message = error.message;
+          });
+          assertEqual(message, "settings write failed", `${label}: the failure is reported to its caller`);
+          assertEqual(shownProfile("p1").name, "P-start", `${label}: the refused change is shown no more`);
+          assertEqual(shownModel("m2").name, "m2-v1", `${label}: the change after it still is`);
+          await next;
+          showsStored(label);
+        }
+        // another client's newer save of the same model, stored and broadcast before this window's save is answered:
+        // the newer one is shown, not this window's save again
+        {
+          let stores = 0;
+          const context = setup({
+            onStored: () => {
+              stores += 1;
+              if (stores !== 1) return;
+              context.backend.writeElsewhere((models) => ({
+                ...models,
+                items: models.items.map((item: any) => (item.id === "m1" ? model("m1", "m1-elsewhere") : item)),
+              }));
+              context.backend.announce();
+            },
+          });
+          await context.store.saveModel(model("m1", "m1-v1") as any);
+          assertEqual(context.backend.stored().models.items[0].name, "m1-elsewhere", "precondition: stored last");
+          assertEqual(context.shownModel("m1").name, "m1-elsewhere", "the newer save is shown");
+          context.showsStored("newer save elsewhere");
+        }
+        // a copy the window reads itself (skills loaded) while a save waits: the save is still shown over it, and once
+        // stored, also by a window not listening to broadcasts (a read is no broadcast: it does not show the save)
+        for (const announced of [true, false]) {
+          const label = announced ? "with broadcasts" : "without broadcasts";
+          const { backend, store, shownModel, showsStored } = setup({ pause: () => true, announced });
+          (globalThis as any).window.gyshell = {
+            ...(globalThis as any).window.gyshell,
+            uiSettings: { get: async () => ({}) },
+            skills: { getAll: async () => [], getEnabled: async () => [] },
+          };
+          const save = store.saveModel(model("m1", "m1-v1") as any);
+          await store.loadSkills();
+          assertEqual(backend.writes.length, 0, `${label}: precondition: the copy was read before the save ran`);
+          assertEqual(shownModel("m1").name, "m1-v1", `${label}: the waiting save is shown over the copy read`);
+          await save;
+          assertEqual(shownModel("m1").name, "m1-v1", `${label}: the stored save is shown`);
+          showsStored(`${label}: copy read`);
+        }
+        // a slow read sent before a change and answered after it was stored and answered: the read does not show the
+        // models from before the change
+        for (const announced of [true, false]) {
+          const label = announced ? "with broadcasts" : "without broadcasts";
+          const { store, showsStored } = setup({ announced });
+          const shown = () => (store.settings as any).models;
+          let releaseReload!: () => void;
+          const reloadWaits = new Promise<void>((resolve) => {
+            releaseReload = resolve;
+          });
+          (globalThis as any).window.gyshell = {
+            ...(globalThis as any).window.gyshell,
+            uiSettings: { get: async () => ({}) },
+            skills: {
+              reload: async () => {
+                await reloadWaits;
+                return [];
+              },
+              getEnabled: async () => [],
+            },
+          };
+          const reload = store.reloadSkills();
+          await store.setActiveProfile("c");
+          assertEqual(shown().activeProfileId, "c", `${label}: the stored choice is shown`);
+          releaseReload();
+          await reload;
+          assertEqual(shown().activeProfileId, "c", `${label}: the read answered after it does not undo it`);
+          showsStored(`${label}: slow read`);
+        }
+        // a change the backend stores and then answers with an error (a step after the write failed), announcing
+        // nothing for it: the settings read again after the failure show it as stored, in a window listening to
+        // broadcasts or not
+        for (const announced of [true, false]) {
+          const label = announced ? "listening to broadcasts" : "not listening to broadcasts";
+          const { backend, store, shownModel, showsStored } = setup({ announced });
+          backend.failNextWritesAfterStoring(1);
+          let message = "";
+          await store.saveModel(model("m1", "m1-v1") as any).catch((error: Error) => {
+            message = error.message;
+          });
+          assertEqual(message, "failed after the write", `${label}: the failure is reported to its caller`);
+          assertEqual(backend.stored().models.items[0].name, "m1-v1", `${label}: precondition: stored`);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          assertEqual(shownModel("m1").name, "m1-v1", `${label}: shown again as read after the failure`);
+          showsStored(`${label}: stored, then failed`);
+        }
+        // the same while a later change of this window still waits: the settings read again show the failed change as
+        // stored, with the waiting change still shown on top, and once that one is stored too, what is stored
+        for (const announced of [true, false]) {
+          const label = announced ? "listening to broadcasts" : "not listening to broadcasts";
+          let releaseNext!: () => void;
+          const nextHeld = new Promise<void>((resolve) => {
+            releaseNext = resolve;
+          });
+          const { backend, store, shownModel, showsStored } = setup({
+            announced,
+            failAfterStoring: (change) => change.type === "upsertModel" && change.model.id === "m1",
+            holdUntil: (change) => (change.type === "upsertModel" && change.model.id === "m2" ? nextHeld : undefined),
+          });
+          let message = "";
+          const failed = store.saveModel(model("m1", "m1-v1") as any).catch((error: Error) => {
+            message = error.message;
+          });
+          const next = store.saveModel(model("m2", "m2-v1") as any);
+          await failed;
+          await macrotask();
+          assertEqual(message, "failed after the write", `${label}: the failure is reported to its caller`);
+          assertEqual(backend.writes.length, 1, `${label}: precondition: the later change still waits`);
+          assertEqual(shownModel("m1").name, "m1-v1", `${label}: the failed change is shown as read, stored`);
+          assertEqual(shownModel("m2").name, "m2-v1", `${label}: the waiting change is shown over the copy read`);
+          releaseNext();
+          await next;
+          showsStored(`${label}: stored, then failed, with a change waiting`);
+        }
+        // a read answered after a broadcast that arrived while it was in flight (another client's change; this window
+        // changed nothing): the read's older copy does not undo what the broadcast shows
+        {
+          let readsLeft = 1;
+          const context = setup({
+            slowRead: () => {
+              if (readsLeft === 0) return false;
+              readsLeft -= 1;
+              // the read's copy is taken: another client's change is stored and broadcast before the read is answered
+              context.backend.writeElsewhere((models) => ({ ...models, items: [...models.items, model("m3", "m3-v0")] }));
+              context.backend.announce();
+              return true;
+            },
+          });
+          (globalThis as any).window.gyshell = {
+            ...(globalThis as any).window.gyshell,
+            uiSettings: { get: async () => ({}) },
+            skills: { getAll: async () => [], getEnabled: async () => [] },
+          };
+          await context.store.loadSkills();
+          assertEqual(readsLeft, 0, "precondition: the read was in flight during the broadcast");
+          assertEqual(context.backend.writes.length, 0, "precondition: this window changed nothing");
+          assertEqual(context.shownModel("m3")?.name, "m3-v0", "the broadcast model is still shown after the read");
+          context.showsStored("read over a broadcast");
+        }
+        // the settings read again after a change stored and then failed, answered after another client's change was
+        // broadcast: the read's copy, older than the broadcast, is not shown; the broadcast shows both
+        {
+          let readsLeft = 1;
+          const context = setup({
+            failAfterStoring: (change) => change.type === "upsertModel" && change.model.id === "m1",
+            slowRead: () => {
+              if (readsLeft === 0) return false;
+              readsLeft -= 1;
+              context.backend.writeElsewhere((models) => ({ ...models, items: [...models.items, model("m3", "m3-v0")] }));
+              context.backend.announce();
+              return true;
+            },
+          });
+          let message = "";
+          await context.store.saveModel(model("m1", "m1-v1") as any).catch((error: Error) => {
+            message = error.message;
+          });
+          await macrotask();
+          await macrotask();
+          assertEqual(message, "failed after the write", "precondition: stored, then failed");
+          assertEqual(readsLeft, 0, "precondition: the settings were read again, during the broadcast");
+          assertEqual(context.shownModel("m1").name, "m1-v1", "the failed change is shown, as broadcast");
+          assertEqual(context.shownModel("m3")?.name, "m3-v0", "with the other client's model");
+          context.showsStored("read again over a broadcast");
+        }
+        // an Agent Setting operation that chooses the active model profile, and a model change of this window sent
+        // right after it: the backend broadcasts the operation's copy of the settings when the operation ends, then
+        // runs the change (stored, broadcast, answered); the operation's result, the same older copy, can arrive after
+        // the change's answer or before it. Either way the window keeps showing the change, with the operation's choice
+        const operationResult = (settings: any) => ({
+          settings,
+          commandPolicyLists: { allowlist: ["from the operation"], denylist: [], asklist: [] },
+          mcpTools: [],
+          builtInTools: [],
+          skills: [],
+          memory: { filePath: "/tmp/agent-setting/memory.md", content: "from the operation" },
+          warnings: [],
+        });
+        const operations = {
+          apply: (store: AppStore) => store.applyAgentSetting("agent-setting-slot-1"),
+          saveCurrent: (store: AppStore) => store.saveCurrentAgentSetting(),
+          delete: (store: AppStore) => store.deleteAgentSetting("agent-setting-slot-1"),
+        };
+        const orders = (Object.keys(operations) as Array<keyof typeof operations>).flatMap((operation) =>
+          [true, false].map((resultAfterChange) => ({ operation, resultAfterChange })),
+        );
+        for (const { operation, resultAfterChange } of orders) {
+          const run = operations[operation];
+          const label = `${operation}: ${resultAfterChange ? "result after the change's answer" : "result before the change runs"}`;
+          let releaseResult!: () => void;
+          const resultHeld = new Promise<void>((resolve) => {
+            releaseResult = resolve;
+          });
+          let releaseChange!: () => void;
+          const changeHeld = new Promise<void>((resolve) => {
+            releaseChange = resolve;
+          });
+          const { backend, store, shownModel, showsStored } = setup({
+            holdUntil: () => (resultAfterChange ? undefined : changeHeld),
+          });
+          (globalThis as any).window.gyshell = {
+            ...(globalThis as any).window.gyshell,
+            agentSettings: {
+              [operation]: async () => {
+                backend.writeElsewhere((models) => ({ ...models, activeProfileId: "c" }));
+                const copy = backend.stored();
+                backend.announce();
+                await resultHeld;
+                return operationResult(copy);
+              },
+            },
+          };
+          const applying = run(store);
+          const change = store.saveModel(model("m1", "m1-v1") as any);
+          if (resultAfterChange) {
+            await change;
+            assertEqual(backend.writes.length, 1, `${label}: precondition: the change is stored and answered`);
+            releaseResult();
+            await applying;
+          } else {
+            releaseResult();
+            await applying;
+            assertEqual(backend.writes.length, 0, `${label}: precondition: the change still waits`);
+            assertEqual(shownModel("m1").name, "m1-v1", `${label}: the waiting change is shown over the result`);
+            releaseChange();
+            await change;
+          }
+          assertEqual(shownModel("m1").name, "m1-v1", `${label}: the change is shown`);
+          assertEqual((store.settings as any).models.activeProfileId, "c", `${label}: with the operation's choice`);
+          assertEqual(store.memoryContent, "from the operation", `${label}: the rest of the result is shown`);
+          assertEqual(store.commandPolicyLists.allowlist[0], "from the operation", `${label}: its command lists too`);
+          showsStored(label);
+        }
+        // the operation's result in a window not listening to broadcasts, with nothing else in between: its models are
+        // shown
+        {
+          const { backend, store, showsStored } = setup({ announced: false });
+          (globalThis as any).window.gyshell = {
+            ...(globalThis as any).window.gyshell,
+            agentSettings: {
+              apply: async () => {
+                backend.writeElsewhere((models) => ({ ...models, activeProfileId: "c" }));
+                return operationResult(backend.stored());
+              },
+            },
+          };
+          await store.applyAgentSetting("agent-setting-slot-1");
+          assertEqual((store.settings as any).models.activeProfileId, "c", "the operation's choice is shown");
+          showsStored("operation result, nothing in between");
+        }
+        // an effort choice waits while another client deletes its profile: the broadcast is shown without it (the
+        // waiting choice no longer applies), and the backend refuses the choice
+        {
+          const { backend, store, shownProfile, showsStored } = setup({ pause: () => true });
+          const effort = store.setProfileEffort("c", "main", "high");
+          assertEqual(shownProfile("c").efforts.main, "high", "precondition: the choice is shown at once");
+          backend.writeElsewhere((models) => ({
+            ...models,
+            profiles: models.profiles.filter((profile: any) => profile.id !== "c"),
+          }));
+          backend.announce();
+          assertEqual(shownProfile("c"), undefined, "the profile deleted elsewhere is shown deleted");
+          let message = "";
+          await effort.catch((error: Error) => {
+            message = error.message;
+          });
+          assertEqual(message, "Unknown model profile: c", "the backend refuses the choice");
+          assertEqual(shownProfile("c"), undefined, "and it is not shown again");
+          showsStored("effort for a deleted profile");
+        }
+        // a change whose call throws at once, before anything is sent, as the context bridge's copy may (a safeguard:
+        // the store sends plain JSON, and a failure inside Electron's invoke rejects): shown no more, also over later
+        // copies
+        {
+          const { backend, store, shownModel, showsStored } = setup({ pause: () => true });
+          const ipc = (globalThis as any).window.gyshell.settings;
+          const send = ipc.changeModels;
+          ipc.changeModels = () => {
+            throw new Error("could not be cloned");
+          };
+          let message = "";
+          await store.saveModel(model("m1", "m1-unsent") as any).catch((error: Error) => {
+            message = error.message;
+          });
+          ipc.changeModels = send;
+          assertEqual(message, "could not be cloned", "the caller gets the error");
+          assertEqual(shownModel("m1").name, "m1-v0", "the change not sent is shown no more");
+          backend.announce();
+          assertEqual(shownModel("m1").name, "m1-v0", "nor over a later copy");
+          await store.saveModel(model("m2", "m2-v1") as any);
+          assertEqual(shownModel("m1").name, "m1-v0", "nor after a later change");
+          showsStored("not sent");
+        }
+        // the same change tried while a read is in flight, in a window not listening to broadcasts: nothing was sent,
+        // so the read's copy, with another client's model stored before the read, is shown
+        {
+          let readsLeft = 1;
+          let message = "";
+          const context = setup({
+            announced: false,
+            slowRead: () => {
+              if (readsLeft === 0) return false;
+              readsLeft -= 1;
+              // the read's copy is taken; the window tries a change its IPC cannot send
+              const ipc = (globalThis as any).window.gyshell.settings;
+              const send = ipc.changeModels;
+              ipc.changeModels = () => {
+                throw new Error("could not be cloned");
+              };
+              void context.store.saveModel(model("m1", "m1-unsent") as any).catch((error: Error) => {
+                message = error.message;
+              });
+              ipc.changeModels = send;
+              return true;
+            },
+          });
+          context.backend.writeElsewhere((models) => ({ ...models, items: [...models.items, model("m3", "m3-v0")] }));
+          (globalThis as any).window.gyshell = {
+            ...(globalThis as any).window.gyshell,
+            uiSettings: { get: async () => ({}) },
+            skills: { getAll: async () => [], getEnabled: async () => [] },
+          };
+          await context.store.loadSkills();
+          assertEqual(readsLeft, 0, "precondition: the change was tried while the read was in flight");
+          assertEqual(message, "could not be cloned", "precondition: the change was not sent");
+          assertEqual(context.backend.log.length, 0, "precondition: nothing reached the backend");
+          assertEqual(context.shownModel("m3")?.name, "m3-v0", "the read's copy is shown");
+          assertEqual(context.shownModel("m1").name, "m1-v0", "without the change not sent");
+          context.showsStored("read over a change not sent");
+        }
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "property: with the backend's broadcasts, seeded interleavings of model edits, other clients' writes, slow reads of the settings and changes stored then failed always show each model's newest edit, and at the end what is stored (300 schedules)",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const seed0 = 0x5e771ed;
+      let seed = seed0;
+      const random = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const model = (id: string, name: string) => ({
+        id,
+        name,
+        model: `${name}-model`,
+        apiKey: `key-${id}`,
+        maxTokens: 1000,
+        apiType: "openai-chat",
+      });
+      const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+      // coverage: broadcasts received while an edit of this window waited for its answer; edits refused; edits stored
+      // and then failed; choices of the active profile and of an effort; reads of the settings answered after a
+      // broadcast that arrived while they were in flight
+      let broadcastsOverPending = 0;
+      let refusals = 0;
+      let storedThenFailed = 0;
+      let choices = 0;
+      let readsOverBroadcast = 0;
+      // an edit whose value the window may show or not for now: stored, then failed, and its stored value not read
+      // again yet
+      const unsettled = Symbol("unsettled");
+      try {
+        for (let schedule = 0; schedule < 300; schedule += 1) {
+          const label = `seed=${seed0} schedule=${schedule}`;
+          const initial = {
+            items: [model("m1", "m1-v0"), model("m2", "m2-v0")],
+            profiles: [
+              { id: "p1", name: "P-start", globalModelId: "m1" },
+              { id: "c", name: "C", kind: "composable", globalModelId: "m1", efforts: { main: "low" } },
+            ],
+            activeProfileId: "p1",
+          };
+          const backend = createModelSettingsBackend(initial, {
+            pause: () => random() < 0.5,
+            // a model save named "...-refused" is refused (a write that fails)
+            refuse: (change) => change.type === "upsertModel" && String(change.model.name).endsWith("-refused"),
+            // one named "...-stored-failed" is stored and then answered with an error, broadcasting nothing
+            failAfterStoring: (change) =>
+              change.type === "upsertModel" && String(change.model.name).endsWith("-stored-failed"),
+            slowRead: () => random() < 0.5,
+          });
+          (globalThis as any).window = {
+            gyshell: {
+              settings: backend.ipc,
+              uiSettings: { get: async () => ({}) },
+              skills: { getAll: async () => [], getEnabled: async () => [] },
+            },
+          };
+          const store = new AppStore();
+          store.settings = { models: JSON.parse(JSON.stringify(initial)) } as any;
+          let pending = 0;
+          let broadcasts = 0;
+          backend.onAnnounce((settings) => {
+            broadcasts += 1;
+            if (pending > 0) broadcastsOverPending += 1;
+            runInAction(() => (store as any).applyBackendSettingsBroadcast(settings));
+          });
+          const read = backend.ipc.get;
+          backend.ipc.get = async () => {
+            const before = broadcasts;
+            const copy = await read();
+            if (broadcasts !== before) readsOverBroadcast += 1;
+            return copy;
+          };
+          // every edit of this window, per thing it edits, in the order made, with its outcome once answered: the
+          // window shows the newest edit not refused (waiting or stored), or the initial value; one stored and then
+          // failed is shown once its stored value is read or broadcast again, so until a newer edit of the same thing
+          // it is checked only at the end
+          type EditRecord = { value: string; state: "waiting" | "stored" | "refused" | "stored, then failed" };
+          const edits = new Map<string, EditRecord[]>();
+          const initialValues: Record<string, string> = {
+            m1: "m1-v0",
+            m2: "m2-v0",
+            p1: "P-start",
+            active: "p1",
+            effort: "low",
+          };
+          const running: Promise<void>[] = [];
+          const track = (key: string, value: string, edit: Promise<void>) => {
+            const record: EditRecord = { value, state: "waiting" };
+            edits.set(key, [...(edits.get(key) ?? []), record]);
+            pending += 1;
+            running.push(
+              edit.then(
+                () => {
+                  record.state = "stored";
+                },
+                () => {
+                  if (value.endsWith("-stored-failed")) {
+                    record.state = "stored, then failed";
+                    storedThenFailed += 1;
+                  } else {
+                    record.state = "refused";
+                    refusals += 1;
+                  }
+                },
+              ).finally(() => {
+                pending -= 1;
+              }),
+            );
+          };
+          const expected = (key: string, atEnd = false): string | typeof unsettled => {
+            const newest = [...(edits.get(key) ?? [])].reverse().find((record) => record.state !== "refused");
+            if (!newest) return initialValues[key];
+            return newest.state === "stored, then failed" && !atEnd ? unsettled : newest.value;
+          };
+          const showsNewest = (when: string, atEnd = false) => {
+            const shown = (store.settings as any).models;
+            for (const id of ["m1", "m2"]) {
+              const item = shown.items.find((entry: any) => entry.id === id);
+              const value = expected(id, atEnd);
+              if (value === unsettled) continue;
+              assertEqual(item?.name, value === "deleted" ? undefined : value, `${label} ${when}: ${id} shows its newest edit`);
+            }
+            const profile = (id: string) => shown.profiles.find((entry: any) => entry.id === id);
+            assertEqual(profile("p1")?.name, expected("p1"), `${label} ${when}: the profile shows its newest edit`);
+            assertEqual(shown.activeProfileId, expected("active"), `${label} ${when}: the newest active profile choice`);
+            assertEqual(profile("c")?.efforts?.main, expected("effort"), `${label} ${when}: the newest effort choice`);
+          };
+          const steps = 6 + Math.floor(random() * 10);
+          for (let step = 1; step <= steps; step += 1) {
+            const kind = random();
+            const id = random() < 0.5 ? "m1" : "m2";
+            if (kind < 0.3) {
+              const outcome = random();
+              const name =
+                outcome < 0.2
+                  ? `${id}-v${step}-refused`
+                  : outcome < 0.35
+                    ? `${id}-v${step}-stored-failed`
+                    : `${id}-v${step}`;
+              track(id, name, store.saveModel(model(id, name) as any));
+            } else if (kind < 0.38) {
+              track(id, "deleted", store.deleteModel(id));
+            } else if (kind < 0.5) {
+              const name = `P-${step}`;
+              track("p1", name, store.saveProfile({ id: "p1", name, globalModelId: "m1" } as any));
+            } else if (kind < 0.58) {
+              const profileId = random() < 0.5 ? "p1" : "c";
+              choices += 1;
+              track("active", profileId, store.setActiveProfile(profileId));
+            } else if (kind < 0.66) {
+              const effort = (["low", "high", "off"] as const)[Math.floor(random() * 3)];
+              choices += 1;
+              track("effort", effort, store.setProfileEffort("c", "main", effort));
+            } else if (kind < 0.78) {
+              const other = `x${step}`;
+              backend.writeElsewhere((models) => ({ ...models, items: [...models.items, model(other, other)] }));
+              backend.announce();
+            } else if (kind < 0.9) {
+              // the window reads the settings itself (skills loaded)
+              running.push(store.loadSkills());
+            } else {
+              // a copy sent for something else (an Agent Setting operation, a skill switch)
+              backend.announce();
+            }
+            showsNewest(`after step ${step}`);
+            if (random() < 0.5) {
+              await tick();
+              showsNewest(`after the tick of step ${step}`);
+            }
+          }
+          await Promise.all(running);
+          // the settings read again after a refusal or a failure land too (a slow read answers a macrotask later)
+          await tick();
+          await tick();
+          showsNewest("at the end", true);
+          assertEqual(
+            JSON.stringify((store.settings as any).models),
+            JSON.stringify(backend.stored().models),
+            `${label}: the window shows what is stored`,
+          );
+        }
+        assertCondition(broadcastsOverPending > 0, `some broadcasts arrive while an edit waits (${broadcastsOverPending})`);
+        assertCondition(refusals > 0, `some edits are refused (${refusals})`);
+        assertCondition(storedThenFailed > 0, `some edits are stored and then fail (${storedThenFailed})`);
+        assertCondition(choices > 0, `some active profile and effort choices are made (${choices})`);
+        assertCondition(
+          readsOverBroadcast > 0,
+          `some reads are answered after a broadcast that arrived meanwhile (${readsOverBroadcast})`,
+        );
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "a model is saved with its API key in stored form; a key that cannot be sent is refused before the write and changes nothing",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const base = {
+        id: "m1",
+        name: "M",
+        model: "m",
+        maxTokens: 1000,
+        apiType: "openai-chat",
+      };
+      const initial = () => ({
+        items: [{ ...base, apiKey: "sk-old" }],
+        profiles: [{ id: "p", name: "P", globalModelId: "m1" }],
+        activeProfileId: "p",
+      });
+      const setup = () => {
+        const backend = createModelSettingsBackend(initial(), { pause: () => true });
+        (globalThis as any).window = {
+          gyshell: { settings: backend.ipc },
+        };
+        const store = new AppStore();
+        store.settings = { models: initial() } as any;
+        return { backend, store };
+      };
+      try {
+        for (const [entered, kept] of [
+          ["  sk-padded \n", "sk-padded"],
+          ["\tmy local key\r\n", "my local key"],
+          ["\u00a0sk-nbsp\ufeff", "sk-nbsp"],
+          [" \t\r\n ", ""],
+          ["", ""],
+          ["sk-clean", "sk-clean"],
+        ]) {
+          const { backend, store } = setup();
+          await store.saveModel({ ...base, apiKey: entered } as any);
+          const label = JSON.stringify(entered);
+          assertEqual(backend.writes[0].model.apiKey, kept, `${label}: the stored form is sent`);
+          assertEqual(backend.stored().models.items[0].apiKey, kept, `${label}: settings get the stored form`);
+          assertEqual((store.settings as any).models.items[0].apiKey, kept, `${label}: the window shows the stored form`);
+        }
+        // no key at all: saved without one
+        {
+          const { backend, store } = setup();
+          await store.saveModel({ ...base } as any);
+          assertCondition(!("apiKey" in backend.stored().models.items[0]), "no key: none is stored");
+        }
+        for (const entered of [
+          "sk-a\nX-Injected: yes",
+          " sk-a\r\nb ",
+          "sk-\u0000x",
+          "sk-\u007f",
+          "sk-\u0436",
+          "sk-a\u2028b",
+          "sk-\u00e9",
+        ]) {
+          const { backend, store } = setup();
+          // a save of the same model still waiting to be written is not affected by the refused one
+          const running = store.saveModel({ ...base, apiKey: "sk-running" } as any);
+          const label = JSON.stringify(entered);
+          const refused = store.saveModel({ ...base, apiKey: entered } as any);
+          let message = "";
+          await refused.catch((error: Error) => {
+            message = error.message;
+          });
+          assertEqual(message.indexOf("cannot be sent") !== -1, true, `${label}: refused (${message})`);
+          assertEqual(backend.log.join(","), "upsertModel", `${label}: only the running save is sent`);
+          assertEqual(
+            (store.settings as any).models.items[0].apiKey,
+            "sk-running",
+            `${label}: the window copy shows the running save, not the refused key`,
+          );
+          await running;
+          assertEqual(backend.stored().models.items[0].apiKey, "sk-running", `${label}: the running save is stored`);
+          assertEqual(backend.writes.length, 1, `${label}: the refused save writes nothing`);
+        }
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "a profile role's effort is one named change: sent in order, kept by a later profile save from an older copy, refused for a global profile's other roles",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const json = (value: unknown) => JSON.stringify(value);
+      const initial = () => ({
+        items: [
+          {
+            id: "m1",
+            name: "M",
+            model: "m",
+            apiKey: "k",
+            maxTokens: 1000,
+            apiType: "openai-chat",
+            reasoning: { efforts: { off: "none", low: "low", high: "high" }, defaultEffort: "low" },
+          },
+        ],
+        profiles: [
+          { id: "g", name: "G", kind: "global", globalModelId: "m1" },
+          { id: "c", name: "C", kind: "composable", globalModelId: "m1", efforts: { main: "low" } },
+        ],
+        activeProfileId: "g",
+      });
+      const setup = (pause?: () => boolean) => {
+        const backend = createModelSettingsBackend(initial(), { pause });
+        (globalThis as any).window = { gyshell: { settings: backend.ipc } };
+        const store = new AppStore();
+        store.settings = { models: initial() } as any;
+        const shown = (id: string) => (store.settings as any).models.profiles.find((p: any) => p.id === id);
+        const storedProfile = (id: string) => backend.stored().models.profiles.find((p: any) => p.id === id);
+        return { backend, store, shown, storedProfile };
+      };
+      try {
+        {
+          const { backend, store, shown, storedProfile } = setup();
+          await store.setProfileEffort("g", "main", "high");
+          assertEqual(
+            json(backend.writes),
+            json([{ type: "setProfileEffort", profileId: "g", role: "main", effort: "high" }]),
+            "one named change is sent",
+          );
+          assertEqual(json(storedProfile("g").efforts), json({ main: "high" }), "settings get the effort");
+          assertEqual(json(shown("g").efforts), json({ main: "high" }), "the window shows it at once");
+          assertEqual(json(storedProfile("c")), json(initial().profiles[1]), "other profiles untouched");
+          // a level the model does not offer is stored as chosen (calls clamp it)
+          await store.setProfileEffort("c", "thinking", "max");
+          assertEqual(json(storedProfile("c").efforts), json({ main: "low", thinking: "max" }), "stored as chosen");
+          // a profile saved from a copy taken before the effort keeps the effort
+          await store.saveProfile({ ...initial().profiles[1], name: "Renamed" } as any);
+          assertEqual(storedProfile("c").name, "Renamed", "the rename is saved");
+          assertEqual(json(storedProfile("c").efforts), json({ main: "low", thinking: "max" }), "the effort survives the rename");
+          assertEqual(json(shown("c").efforts), json({ main: "low", thinking: "max" }), "the window keeps it too");
+          // an effort set elsewhere (the phone, another window) survives a save from this window's copy
+          backend.writeElsewhere((models) => ({
+            ...models,
+            profiles: models.profiles.map((p: any) => (p.id === "c" ? { ...p, efforts: { ...p.efforts, action: "off" } } : p)),
+          }));
+          await store.saveProfile({ ...shown("c"), name: "Again" } as any);
+          assertEqual(json(storedProfile("c").efforts), json({ main: "low", thinking: "max", action: "off" }), "the other client's effort is kept");
+        }
+        {
+          // refused before anything is written: a global profile's other roles, an unknown profile
+          const { backend, store, shown } = setup();
+          for (const [profileId, role] of [["g", "thinking"], ["g", "action"], ["g", "compaction"], ["ghost", "main"]] as const) {
+            let message = "";
+            await store.setProfileEffort(profileId, role, "low").catch((error: Error) => {
+              message = error.message;
+            });
+            assertCondition(message.length > 0, `${profileId}/${role}: refused`);
+          }
+          assertEqual(backend.log.length, 0, "nothing is sent");
+          assertEqual(json(shown("g")), json(initial().profiles[0]), "the window copy is unchanged");
+          // a failed write rejects
+          backend.failNextWrites(1);
+          let failed = false;
+          await store.setProfileEffort("g", "main", "off").catch(() => {
+            failed = true;
+          });
+          assertEqual(failed, true, "a failed write rejects");
+        }
+        {
+          // changes reach the backend in the order they are made, also while earlier ones wait
+          const { backend, store, storedProfile } = setup(() => true);
+          const pending = [
+            store.setProfileEffort("c", "main", "high"),
+            store.saveProfile({ ...initial().profiles[1], name: "Later" } as any),
+            store.setProfileEffort("c", "main", "off"),
+            store.setActiveProfile("c"),
+          ];
+          await Promise.all(pending);
+          assertEqual(backend.log.join(","), "setProfileEffort,upsertProfile,setProfileEffort,setActiveProfile", "sent in order");
+          assertEqual(json(storedProfile("c").efforts), json({ main: "off" }), "the last effort wins");
+          assertEqual(storedProfile("c").name, "Later", "the save in between is kept");
+          assertEqual(backend.stored().models.activeProfileId, "c", "the active profile is chosen");
+        }
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "card edits of a profile with efforts, and a model saved from the window's copy, reach the backend: the copies the cards build hold the store's observable objects, which the IPC cannot clone",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const json = (value: unknown) => JSON.stringify(value);
+      const model = (id: string) => ({
+        id,
+        name: id.toUpperCase(),
+        model: id,
+        apiKey: "k",
+        maxTokens: 1000,
+        apiType: "openai-chat",
+        dialect: "openrouter",
+        capabilities: { imageInput: "forbidden", nativeReasoningReplay: "allowed" },
+        reasoning: { efforts: { off: "none", low: "low", high: "high" }, defaultEffort: "low" },
+        requestParameters: { top_p: 0.5 },
+      });
+      const initial = () => ({
+        items: [model("m1"), model("m2")],
+        profiles: [
+          { id: "g", name: "G", kind: "global", globalModelId: "m1", efforts: { main: "high" } },
+          { id: "c", name: "C", kind: "composable", globalModelId: "m1", actionModelId: "m2", efforts: { main: "low", action: "off" } },
+        ],
+        activeProfileId: "g",
+      });
+      const backend = createModelSettingsBackend(initial());
+      (globalThis as any).window = { gyshell: { settings: backend.ipc } };
+      try {
+        const store = new AppStore();
+        store.settings = { models: initial() } as any;
+        const shown = (id: string) => (store.settings as any).models.profiles.find((p: any) => p.id === id);
+        const shownModel = (id: string) => (store.settings as any).models.items.find((m: any) => m.id === id);
+        const storedProfile = (id: string) => backend.stored().models.profiles.find((p: any) => p.id === id);
+        const storedModel = (id: string) => backend.stored().models.items.find((m: any) => m.id === id);
+        assertCondition(isObservable(shown("g").efforts), "precondition: the window's profile holds an observable efforts object");
+        assertCondition(isObservable(shownModel("m1").reasoning), "precondition: the window's model holds an observable reasoning section");
+
+        // each edit as the profile card and the kind chooser build it (ModelProfileCards, SettingsView)
+        const edits: Array<[string, () => Promise<void>, (profile: any) => boolean]> = [
+          ["rename", () => store.saveProfile({ ...shown("g"), name: "G2" }), (p) => p.name === "G2"],
+          ["model", () => store.saveProfile({ ...shown("g"), globalModelId: "m2" }), (p) => p.globalModelId === "m2"],
+          ["to composable", () => store.saveProfile(asComposableProfile(shown("g"))), (p) => p.kind === "composable"],
+          ["role model", () => store.saveProfile(withRoleModel(shown("g"), "thinking", "m1")), (p) => p.thinkingModelId === "m1"],
+          ["to global", () => store.saveProfile(asGlobalProfile(shown("g"))), (p) => p.kind === "global" && p.thinkingModelId === undefined],
+        ];
+        for (const [label, edit, applied] of edits) {
+          await edit();
+          assertCondition(applied(storedProfile("g")), `${label}: stored`);
+          assertCondition(applied(shown("g")), `${label}: shown`);
+          assertEqual(json(storedProfile("g").efforts), json({ main: "high" }), `${label}: the stored effort is kept`);
+          assertEqual(json(shown("g").efforts), json({ main: "high" }), `${label}: the window keeps the effort`);
+        }
+        await store.saveProfile({ ...shown("c"), name: "C2" });
+        assertEqual(storedProfile("c").name, "C2", "a composable profile's rename is stored");
+        assertEqual(json(storedProfile("c").efforts), json({ main: "low", action: "off" }), "with its role efforts");
+
+        // a model saved from the window's copy (the editor opens on the stored model)
+        await store.saveModel({ ...shownModel("m1"), name: "M1 renamed" });
+        assertEqual(storedModel("m1").name, "M1 renamed", "the model save is stored");
+        assertEqual(json(storedModel("m1").reasoning), json(initial().items[0].reasoning), "its reasoning section is kept");
+        assertEqual(json(storedModel("m1").requestParameters), json({ top_p: 0.5 }), "its request parameters are kept");
+        assertEqual(backend.writes.length, 7, "every edit was written once");
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "saving a model stores its reasoning section as settings normalization stores it; no section, or one its API cannot use, is omitted",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const json = (value: unknown) => JSON.stringify(value);
+      const base = { id: "m1", name: "M", model: "m", apiKey: "k", maxTokens: 1000, apiType: "openai-chat" };
+      const backend = createModelSettingsBackend({ items: [base], profiles: [], activeProfileId: "" });
+      try {
+        (globalThis as any).window = { gyshell: { settings: backend.ipc } };
+        const store = new AppStore();
+        store.settings = { models: { items: [base], profiles: [], activeProfileId: "" } } as any;
+        const last = () => backend.writes[backend.writes.length - 1].model;
+        const cases: Array<[string, unknown, unknown]> = [
+          // unknown levels dropped, a default that is not offered clamped (max -> high)
+          ["openai-chat", { efforts: { off: "none", high: "high", bogus: "x" }, defaultEffort: "max" }, { efforts: { off: "none", high: "high" }, defaultEffort: "high" }],
+          ["anthropic-messages", { efforts: { off: null, low: 1024 }, defaultEffort: "low" }, { efforts: { off: null, low: 1024 }, defaultEffort: "low" }],
+          // a budget is Anthropic only: no level left, not a reasoning model
+          ["openai-chat", { efforts: { high: 4096 }, defaultEffort: "high" }, undefined],
+          ["openai-responses", { efforts: { high: 4096, low: "low" }, defaultEffort: "high" }, { efforts: { low: "low" }, defaultEffort: "low" }],
+          ["openai-chat", undefined, undefined],
+          ["openai-chat", null, undefined],
+          ["openai-chat", "high", undefined],
+        ];
+        for (const [apiType, reasoning, expected] of cases) {
+          const label = `${apiType} ${json(reasoning)}`;
+          await store.saveModel({ ...base, apiType, reasoning } as any);
+          if (expected === undefined) {
+            assertCondition(!("reasoning" in last()), `${label}: no reasoning key is written`);
+            assertCondition(!("reasoning" in (store.settings as any).models.items[0]), `${label}: the window shows none`);
+          } else {
+            assertEqual(json(last().reasoning), json(expected), `${label}: the stored form is sent`);
+            assertEqual(json((store.settings as any).models.items[0].reasoning), json(expected), `${label}: the window shows it`);
+          }
+          assertEqual(json(backend.stored().models.items[0].reasoning), json(expected), `${label}: settings get it`);
+        }
+        assertEqual(backend.writes.length, cases.length, "each save is one write");
       } finally {
         (globalThis as any).window = originalWindow;
       }
@@ -2167,6 +3575,75 @@ const run = async (): Promise<void> => {
         restoredSession?.messageIds.includes("msg-during-hydration"),
         "ui update emitted during hydration should be replayed after hydration",
       );
+    },
+  );
+
+  await runCase(
+    "AppStore bootstrap listens to the backend's settings broadcasts once it shows the settings, while the chats still load",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      let settingsUpdatedHandler: ((settings: any) => void) | null = null;
+      let hydrating = false;
+      let releaseHydration!: () => void;
+      const hydrationGate = new Promise<void>((resolve) => {
+        releaseHydration = resolve;
+      });
+      try {
+        installBootstrapWindowMock(buildPersistedTree({ focusedPanelId: "panel-chat-b" }), {
+          allChatHistory: [
+            { id: "chat-a", title: "Alpha Chat" },
+            { id: "chat-b", title: "Beta Chat" },
+            { id: "chat-c", title: "Gamma Chat" },
+          ],
+          onSettingsUpdatedRegister: (callback) => {
+            settingsUpdatedHandler = callback;
+          },
+          getUiMessages: async (sessionId: string) => {
+            if (sessionId === "chat-c") {
+              hydrating = true;
+              await hydrationGate;
+            }
+            return [];
+          },
+        });
+        const store = new AppStore();
+        (store.layout as any).bootstrap = () => {};
+        (store.layout as any).syncPanelBindings = () => {};
+        (store as any).loadTools = async () => {};
+        (store as any).loadSkills = async () => {};
+        (store as any).loadMemory = async () => {};
+        (store as any).loadCommandPolicyLists = async () => {};
+        (store as any).loadAccessTokens = async () => {};
+        (store as any).loadVersionState = async () => {};
+        (store as any).checkVersion = async () => {};
+
+        const bootstrapPromise = store.bootstrap();
+        for (let i = 0; i < 50 && !hydrating; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        assertCondition(hydrating, "precondition: the chats are still loading");
+        assertCondition(!!settingsUpdatedHandler, "the settings broadcasts are listened to while the chats load");
+        const models = {
+          items: [],
+          profiles: [{ id: "profile-elsewhere", name: "Elsewhere", globalModelId: "model-x" }],
+          activeProfileId: "profile-elsewhere",
+        };
+        settingsUpdatedHandler!({ models });
+        assertEqual(
+          (store.settings as any)?.models?.activeProfileId,
+          "profile-elsewhere",
+          "a broadcast while the chats load is shown",
+        );
+        releaseHydration();
+        await bootstrapPromise;
+        assertEqual(
+          (store.settings as any)?.models?.activeProfileId,
+          "profile-elsewhere",
+          "and still once the window has started",
+        );
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
     },
   );
 
@@ -4483,8 +5960,19 @@ const run = async (): Promise<void> => {
   );
 };
 
+// an operation that never settles (e.g. a write this spec holds) lets the event loop drain and the process exit 0 in the
+// middle of a case: that is a failure, not a pass
+let finished = false;
+process.on("exit", (code) => {
+  if (code === 0 && !finished) {
+    console.error("The AppStore spec stopped before its last case: an operation never settled.");
+    process.exitCode = 1;
+  }
+});
+
 void run()
   .then(() => {
+    finished = true;
     console.log("All AppStore extreme tests passed.");
   })
   .catch((error) => {

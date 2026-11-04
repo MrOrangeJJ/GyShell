@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { HistoryMigrationState } from "../../../backend/src/services/history/HistoryStorageMigration";
 import {
   buildHistoryStartupErrorState,
@@ -33,6 +35,7 @@ const createState = (
   active: true,
   blocking: false,
   detectedLegacy: false,
+  upgrading: false,
   phase: "detecting",
   title: "Preparing history storage",
   message: "Checking stored conversations.",
@@ -133,6 +136,44 @@ runCase(
   },
 );
 
+runCase(
+  "a finished upgrade of an existing database says so while finalizing and when ready, at 100%",
+  () => {
+    const upgraded = createState({
+      status: "done",
+      ready: true,
+      active: false,
+      upgrading: true,
+      phase: "done",
+      completedUnits: 0,
+      totalUnits: 0,
+      percent: 100,
+    });
+    const finalizing = normalizeHistoryMigrationStateForStartupBarrier(upgraded);
+    assertEqual(
+      finalizing.message,
+      "Conversation history upgrade finished. Finishing application startup.",
+      "the finalizing message names the upgrade",
+    );
+    assertEqual(finalizing.percent, 100, "the bar stays full while finalizing");
+    assertEqual(finalizing.upgrading, true, "the upgrade flag is kept for the overlay");
+    const ready = buildReadyHistoryStartupState(finalizing);
+    assertEqual(ready.message, "Conversation history upgrade finished.", "the ready message names the upgrade");
+    assertEqual(ready.percent, 100, "the ready bar is full");
+
+    // a legacy import that was then upgraded is still reported as the migration the user started with
+    const imported = normalizeHistoryMigrationStateForStartupBarrier({ ...upgraded, detectedLegacy: true });
+    assertEqual(
+      imported.message,
+      "Conversation history migration finished. Finishing application startup.",
+      "the legacy migration message wins over the upgrade message",
+    );
+    // a plain start (nothing to upgrade) keeps the neutral messages
+    const plain = buildReadyHistoryStartupState({ ...upgraded, upgrading: false });
+    assertEqual(plain.message, "History storage is ready.", "no upgrade, no upgrade message");
+  },
+);
+
 runCase("startup failure forces a blocking error state", () => {
   const errorState = buildHistoryStartupErrorState(
     createState({
@@ -173,5 +214,26 @@ runCase("startup failure forces a blocking error state", () => {
     "error message should reflect the mapped startup failure",
   );
 });
+
+runCase(
+  "the window controls answer during the history upgrade: registered once, before the startup run",
+  () => {
+    // Linux windows have no system frame: their title bar buttons call these. The upgrade's overlay says the user
+    // can quit, and a failed startup shows an error screen; neither waits for the startup run to finish.
+    const source = fs.readFileSync(
+      fileURLToPath(new URL("./startElectronMain.ts", import.meta.url)),
+      "utf8",
+    );
+    const startupRun = source.indexOf("const startRuntimeInitialization = ");
+    assertCondition(startupRun > 0, "the startup run is found");
+    for (const channel of ["window:minimize", "window:maximize", "window:close"]) {
+      const registration = `ipcMain.handle("${channel}"`;
+      const at = source.indexOf(registration);
+      assertCondition(at > 0, `${channel} is registered`);
+      assertEqual(source.indexOf(registration, at + 1), -1, `${channel} is registered once`);
+      assertCondition(at < startupRun, `${channel} is registered before the startup run`);
+    }
+  },
+);
 
 console.log("All history migration startup state extreme tests passed.");

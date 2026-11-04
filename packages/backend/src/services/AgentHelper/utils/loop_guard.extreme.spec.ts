@@ -15,6 +15,7 @@ import { LOOP_GUARD_INPUT_TAG } from "../prompts";
 import { isEphemeral } from "./common";
 import { ResponseLoopMonitor } from "./loop_guard";
 import { STREAM_TOOL_CALL_INTEGRITY_ERROR_KEY } from "./streamed_tool_call_integrity";
+import { createFakeSessionModelBinding } from "../../model/testing";
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -127,6 +128,16 @@ class ScriptedModel {
     private readonly invokeReplies: Array<() => AIMessage> = [],
   ) {}
 
+  // A chat model also streams and invokes unbound: the model layer uses the
+  // bare client when a pass has no tools.
+  stream(messages: BaseMessage[], options?: any) {
+    return this.bindTools().stream(messages, options);
+  }
+
+  invoke() {
+    return this.bindTools().invoke();
+  }
+
   bindTools() {
     const self = this;
     return {
@@ -174,13 +185,6 @@ class GuardShouldNotRunModel {
       },
     };
   }
-  withStructuredOutput() {
-    return {
-      invoke: async () => {
-        throw new Error("auxiliary model should not run");
-      },
-    };
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +197,8 @@ interface Harness {
   events: any[];
   sessionId: string;
   model: ScriptedModel;
+  /** request messages AgentService handed the model layer, per main-model call */
+  gateRequests: BaseMessage[][];
   runNode: (opts?: {
     loopGuardEnabled?: boolean;
     signal?: AbortSignal;
@@ -236,23 +242,33 @@ const createHarness = (
   });
   const model = new ScriptedModel(attempts, invokeReplies);
   const guard = new GuardShouldNotRunModel();
-  (agent as any).sessionModelBindings.set(sessionId, {
+  const binding = createFakeSessionModelBinding({
     profileId: "loop-guard-profile",
     model,
     actionModel: guard,
     thinkingModel: guard,
     compactionModel: guard,
-    actionModelSupportsStructuredOutput: true,
-    actionModelSupportsObjectToolChoice: false,
-    thinkingModelSupportsStructuredOutput: true,
-    thinkingModelSupportsObjectToolChoice: false,
-    compactionModelSupportsStructuredOutput: true,
-    compactionModelSupportsObjectToolChoice: false,
     readFileSupport: { image: false },
     toolsForModel: [],
     globalMaxTokens: 1000000,
     thinkingMaxTokens: 1000000,
     compactionMaxTokens: 1000000,
+  });
+  const gate = binding.gate;
+  const gateRequests: BaseMessage[][] = [];
+  (agent as any).sessionModelBindings.set(sessionId, {
+    ...binding,
+    gate: {
+      roles: gate.roles,
+      target: (role: any) => gate.target(role),
+      policy: (role: any, callSite: any) => gate.policy(role, callSite),
+      invokeDecision: (input: any) => gate.invokeDecision(input),
+      replayPreview: (input: any) => gate.replayPreview(input),
+      stream: (input: any) => {
+        gateRequests.push([...input.messages]);
+        return gate.stream(input);
+      },
+    },
   });
   return {
     agent,
@@ -260,6 +276,7 @@ const createHarness = (
     events,
     sessionId,
     model,
+    gateRequests,
     runNode: async (opts = {}) =>
       await (agent as any).createModelRequestNode().invoke(
         {
@@ -346,7 +363,16 @@ const run = async (): Promise<void> => {
     const retry = harness.model.requests[1];
     const notes = loopGuardNotes(retry);
     assertEqual(notes.length, 1, "the re-request carries exactly one hidden note");
-    assertCondition(isEphemeral(notes[0]), "the note is never persisted");
+    // the model layer sends copies stripped of app bookkeeping; the note
+    // AgentService hands it is the ephemeral (never persisted) one
+    const gateNotes = loopGuardNotes(harness.gateRequests[1]);
+    assertEqual(gateNotes.length, 1, "the re-request hands the model layer one note");
+    assertCondition(isEphemeral(gateNotes[0]), "the note is never persisted");
+    assertEqual(
+      Object.keys(notes[0].additional_kwargs ?? {}).length,
+      0,
+      "app bookkeeping never reaches the provider client",
+    );
     assertEqual(retry.at(-1), notes[0], "the note is the last request message");
     assertCondition(
       !textOf(notes[0]).includes("let me check again"),

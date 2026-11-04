@@ -4,7 +4,10 @@ import {
   findFirstApprovalSession,
   normalizeAgentSettingState,
   normalizeBuiltInTool,
+  profileEffortSelect,
+  profileEffortToStore,
   readExperimentalToolConfirmationRequired,
+  readProfilesFromSettings,
   type SessionStatusInfo,
 } from "./mobileControllerHelpers";
 import { createSessionState } from "../session-store";
@@ -477,6 +480,172 @@ runCase("all session status kinds form a closed set", () => {
   for (const kind of validKinds) {
     assertCondition(seen.has(kind), `kind ${kind} not exercised`);
   }
+});
+
+// settings as the backend broadcasts them (settings:get / settings:updated), schema v8
+const CHAT_REASONING = {
+  efforts: { off: "none", low: "low", medium: "medium", high: "high" },
+  defaultEffort: "medium",
+};
+const effortSettings = () =>
+  JSON.parse(
+    JSON.stringify({
+      models: {
+        items: [
+          { id: "m-chat", name: "Chat", model: "chat-1", apiKey: "k", apiType: "openai-chat", reasoning: CHAT_REASONING },
+          { id: "m-plain", name: "Plain", model: "plain-1", apiKey: "k", apiType: "openai-chat" },
+          {
+            id: "m-anth",
+            name: "Anth",
+            model: "anth-1",
+            apiKey: "k",
+            apiType: "anthropic-messages",
+            reasoning: { efforts: { off: null, low: 1024, high: 8192 }, defaultEffort: "high" },
+          },
+          { name: "no id" },
+          null,
+        ],
+        profiles: [
+          { id: "p-global", name: "Global", kind: "global", globalModelId: "m-chat", efforts: { main: "xhigh" } },
+          {
+            id: "p-mix",
+            name: "Mix",
+            kind: "composable",
+            globalModelId: "m-anth",
+            actionModelId: "m-chat",
+            efforts: { main: "medium", action: "off" },
+          },
+          { id: "p-plain", name: "Plain", kind: "composable", globalModelId: "m-plain", thinkingModelId: "m-chat" },
+          { id: "p-default", name: "Default", kind: "global", globalModelId: "m-chat" },
+          { id: "p-ghost", name: "Ghost", kind: "global", globalModelId: "m-deleted" },
+          { id: "", name: "no id" },
+          { id: "p-noname" },
+        ],
+        activeProfileId: "p-mix",
+      },
+    }),
+  ) as unknown;
+
+runCase("the phone reads each profile's kind and chat effort from settings, as the window's switch shows it", () => {
+  const read = readProfilesFromSettings(effortSettings());
+  assertEqual(read.activeProfileId, "p-mix", "active profile");
+  assertDeepEqual(
+    read.profiles.map((profile) => [profile.id, profile.kind, profile.effort, profile.effortOptions]),
+    [
+      // xhigh is not offered: calls run at high
+      ["p-global", "global", "high", ["off", "low", "medium", "high"]],
+      // composable: the main role's own effort (medium is not offered by m-anth: high)
+      ["p-mix", "composable", "high", ["off", "low", "high"]],
+      // the main model has no section (another role's model has one): no switch
+      ["p-plain", "composable", undefined, undefined],
+      // nothing stored: the model default
+      ["p-default", "global", "medium", ["off", "low", "medium", "high"]],
+      ["p-ghost", "global", undefined, undefined],
+    ],
+    "kind, effort and offered levels",
+  );
+  assertDeepEqual(
+    Object.keys(read.profiles[2]),
+    ["id", "name", "globalModelId", "modelName", "kind"],
+    "no effort keys without a switch",
+  );
+  // settings as 2.0.0 wrote them (no kind, no reasoning section): profiles as before, no effort
+  const old = readProfilesFromSettings({
+    models: {
+      items: [{ id: "m", name: "M", model: "m-1", apiKey: "k", requestParameters: { reasoning_effort: "high" } }],
+      profiles: [{ id: "p", name: "P", globalModelId: "m", actionModelId: "m" }],
+      activeProfileId: "p",
+    },
+  });
+  assertDeepEqual(old.profiles, [{ id: "p", name: "P", globalModelId: "m", modelName: "M" }], "2.0.0 settings");
+  // junk stays junk
+  for (const junk of [null, 3, "x", {}, { models: null }, { models: { profiles: "x", items: 4 } }]) {
+    assertDeepEqual(readProfilesFromSettings(junk), { profiles: [], activeProfileId: "" }, JSON.stringify(junk));
+  }
+});
+
+runCase("the phone's effort select: shown only for a profile with a valid level among the levels offered", () => {
+  const profile = (fields: Record<string, unknown>) =>
+    ({ id: "p", name: "P", globalModelId: "m", ...fields }) as Parameters<typeof profileEffortSelect>[0];
+  assertDeepEqual(
+    profileEffortSelect(profile({ effort: "low", effortOptions: ["off", "low", "high"] })),
+    { value: "low", options: ["off", "low", "high"] },
+    "a switch",
+  );
+  // the gateway's fields as sent: unknown levels are dropped
+  assertDeepEqual(
+    profileEffortSelect(profile({ effort: "high", effortOptions: ["off", "bogus", 3, "high"] })),
+    { value: "high", options: ["off", "high"] },
+    "junk options dropped",
+  );
+  for (const fields of [
+    {},
+    { effort: "low" },
+    { effortOptions: ["low"] },
+    { effort: "low", effortOptions: [] },
+    { effort: "low", effortOptions: ["high"] },
+    { effort: "bogus", effortOptions: ["bogus"] },
+    { effort: "low", effortOptions: "low" },
+    { effort: 1, effortOptions: [1] },
+  ]) {
+    assertEqual(profileEffortSelect(profile(fields)), undefined, JSON.stringify(fields));
+  }
+  assertEqual(profileEffortSelect(undefined), undefined, "no profile");
+});
+
+runCase("picking in the phone's effort select: the level shown and levels not offered write nothing", () => {
+  const select = { value: "high" as const, options: ["off" as const, "low" as const, "high" as const] };
+  assertEqual(profileEffortToStore(select, "high"), undefined, "the shown level");
+  assertEqual(profileEffortToStore(select, "low"), "low", "another offered level");
+  assertEqual(profileEffortToStore(select, "off"), "off", "off is a level");
+  for (const picked of ["medium", "max", "", "High", "bogus"]) {
+    assertEqual(profileEffortToStore(select, picked), undefined, picked);
+  }
+});
+
+runCase("a model's display names of its levels reach the phone's effort select; untrusted ones are dropped", () => {
+  // from settings: the main model's valid names of offered levels, only when it has some
+  const settings = effortSettings() as { models: { items: Array<Record<string, any>> } };
+  settings.models.items[0].reasoning = { ...CHAT_REASONING, names: { high: "Deep", medium: "Balanced", max: "Ultra" } };
+  const read = readProfilesFromSettings(settings);
+  const byId = new Map(read.profiles.map((profile) => [profile.id, profile]));
+  assertDeepEqual(byId.get("p-global")?.effortNames, { medium: "Balanced", high: "Deep" }, "max is not offered");
+  assertDeepEqual(byId.get("p-default")?.effortNames, { medium: "Balanced", high: "Deep" }, "same model");
+  assertEqual("effortNames" in (byId.get("p-mix") ?? {}), false, "its main model names none");
+  assertEqual("effortNames" in (byId.get("p-plain") ?? {}), false, "no switch, no names");
+  assertDeepEqual(profileEffortSelect(byId.get("p-global")), {
+    value: "high",
+    options: ["off", "low", "medium", "high"],
+    names: { medium: "Balanced", high: "Deep" },
+  }, "the select of a named model");
+  // from the gateway as sent: a name the model rule rejects, or of a level not offered, is dropped
+  const profile = (effortNames: unknown) =>
+    ({ id: "p", name: "P", globalModelId: "m", effort: "low", effortOptions: ["off", "low", "high"], effortNames }) as Parameters<
+      typeof profileEffortSelect
+    >[0];
+  assertDeepEqual(profileEffortSelect(profile({ high: "Deep", low: "Quick" }))?.names, { low: "Quick", high: "Deep" }, "canonical order");
+  for (const [names, kept] of [
+    [{ max: "Ultra", high: "Deep" }, { high: "Deep" }],
+    [{ high: " Deep" }, undefined],
+    [{ high: "" }, undefined],
+    [{ high: "x".repeat(25) }, undefined],
+    [{ high: "x".repeat(24) }, { high: "x".repeat(24) }],
+    [{ high: "a\u0007b" }, undefined],
+    [{ high: 7 }, undefined],
+    [{ bogus: "B" }, undefined],
+    ["Deep", undefined],
+    [["Deep"], undefined],
+    [null, undefined],
+    [undefined, undefined],
+  ] as const) {
+    const select = profileEffortSelect(profile(names));
+    assertDeepEqual(select?.names, kept, JSON.stringify(names));
+    assertEqual(select && "names" in select, kept !== undefined, `${JSON.stringify(names)}: no names member when none is left`);
+    assertDeepEqual(select?.options, ["off", "low", "high"], "names never change the levels offered");
+  }
+  // an inherited name is not the model's
+  const inherited = Object.create({ high: "Inherited" }) as Record<string, unknown>;
+  assertEqual(profileEffortSelect(profile(inherited))?.names, undefined, "own properties only");
 });
 
 console.log("\nAll mobileControllerHelpers extreme tests passed.");

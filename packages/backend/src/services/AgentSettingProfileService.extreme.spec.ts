@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve as resolvePath } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { BackendSettings } from '../types'
 import { NodeSettingsService } from '../adapters/node/NodeSettingsService'
 import { AgentSettingProfileService } from './AgentSettingProfileService'
 import { migrateBackendSettings } from './settings/migrations'
+import { createModelProfileBridge } from './settings/modelProfileBridge'
 import { deepMerge } from './settings/objectMerge'
 import {
   AGENT_RECURSION_LIMIT,
@@ -46,14 +48,19 @@ const assertRejects = async (
   pattern: RegExp,
   message: string,
 ): Promise<void> => {
+  let rejection: { error: unknown } | undefined
   try {
     await fn()
-    throw new Error(`${message}: expected rejection`)
   } catch (error) {
-    const actualMessage = error instanceof Error ? error.message : String(error)
-    if (!pattern.test(actualMessage)) {
-      throw new Error(`${message}: unexpected error "${actualMessage}"`)
-    }
+    rejection = { error }
+  }
+  if (!rejection) {
+    throw new Error(`${message}. expected=rejection actual=resolved`)
+  }
+  const actualMessage =
+    rejection.error instanceof Error ? rejection.error.message : String(rejection.error)
+  if (!pattern.test(actualMessage)) {
+    throw new Error(`${message}. expected=${String(pattern)} actual=${JSON.stringify(actualMessage)}`)
   }
 }
 
@@ -83,9 +90,7 @@ class MockSettingsService {
                 model: 'fast',
                 apiKey: 'key',
                 maxTokens: 200000,
-                structuredOutputMode: 'auto',
-                supportsStructuredOutput: false,
-                supportsObjectToolChoice: false,
+                apiType: 'openai-chat',
               },
               {
                 id: 'model-deep',
@@ -93,14 +98,12 @@ class MockSettingsService {
                 model: 'deep',
                 apiKey: 'key',
                 maxTokens: 200000,
-                structuredOutputMode: 'auto',
-                supportsStructuredOutput: false,
-                supportsObjectToolChoice: false,
+                apiType: 'openai-chat',
               },
             ],
             profiles: [
-              { id: 'profile-fast', name: 'Fast', globalModelId: 'model-fast' },
-              { id: 'profile-deep', name: 'Deep', globalModelId: 'model-deep' },
+              { id: 'profile-fast', name: 'Fast', kind: 'global', globalModelId: 'model-fast' },
+              { id: 'profile-deep', name: 'Deep', kind: 'global', globalModelId: 'model-deep' },
             ],
             activeProfileId: 'profile-fast',
           },
@@ -295,6 +298,8 @@ const createHarness = () => {
   const memoryService = new MockMemoryService()
   let settingsChangedCount = 0
   let activeProfileSnapshotChangedCount = 0
+  // each model settings announcement: the models it carries and the models stored when it is made
+  const modelSettingsAnnouncements: Array<{ announced: string; storedThen: string }> = []
   const service = new AgentSettingProfileService({
     settingsService,
     commandPolicyService,
@@ -307,6 +312,12 @@ const createHarness = () => {
     onActiveProfileSnapshotChanged: () => {
       activeProfileSnapshotChangedCount += 1
     },
+    onModelSettingsChanged: (settings) => {
+      modelSettingsAnnouncements.push({
+        announced: JSON.stringify(settings.models),
+        storedThen: JSON.stringify(settingsService.getSettings().models),
+      })
+    },
   })
   return {
     service,
@@ -315,6 +326,7 @@ const createHarness = () => {
     mcpToolService,
     skillService,
     memoryService,
+    modelSettingsAnnouncements,
     get settingsChangedCount() {
       return settingsChangedCount
     },
@@ -657,6 +669,7 @@ const run = async (): Promise<void> => {
             {
               id: 'profile-deep',
               name: 'Deep',
+              kind: 'global',
               globalModelId: 'model-deep',
             },
           ],
@@ -1089,6 +1102,420 @@ const run = async (): Promise<void> => {
           },
         },
       )
+    },
+  )
+
+  await runCase(
+    'a model settings change applies to what is stored when it runs, in the settings queue; the profile bridge chooses a profile the same way',
+    async () => {
+      const harness = createHarness()
+      const bridge = createModelProfileBridge({
+        settingsService: harness.settingsService,
+        agentSettingProfileService: harness.service,
+      })
+      const stored = () => harness.settingsService.getSettings().models
+      const model = (id: string, name: string) => ({
+        id,
+        name,
+        model: `${name}-model`,
+        apiKey: 'key',
+        maxTokens: 1000,
+        apiType: 'openai-chat' as const,
+      })
+
+      // a mutation already in the queue holds it; a model save and a profile choice wait behind it
+      let release: () => void = () => {}
+      const held = harness.service.applySettingsPatch(
+        { commandPolicyMode: 'safe' },
+        () => new Promise<void>((resolve) => (release = resolve)),
+      )
+      const save = harness.service.changeModelSettings({
+        type: 'upsertModel',
+        model: model('model-new', 'New'),
+      })
+      const choose = bridge.setActiveProfile('profile-deep')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assertEqual(stored().items.length, 2, 'nothing is applied while the queue is held')
+      release()
+      const [, , summary] = await Promise.all([held, save, choose])
+      assertDeepEqual(
+        stored().items.map((item) => item.id),
+        ['model-fast', 'model-deep', 'model-new'],
+        'the save queued before the profile choice is kept',
+      )
+      assertEqual(stored().activeProfileId, 'profile-deep', 'the profile choice is applied')
+      assertEqual(harness.settingsService.getSettings().commandPolicyMode, 'safe', 'the held mutation is kept')
+      assertEqual(summary.activeProfileId, 'profile-deep', 'the bridge reports the new active profile')
+      assertDeepEqual(
+        summary.profiles.map((profile) => [profile.id, profile.modelName]),
+        [
+          ['profile-fast', 'fast'],
+          ['profile-deep', 'deep'],
+        ],
+        'with the model name of each profile',
+      )
+      assertDeepEqual(bridge.getProfiles(), summary, 'listing shows the same')
+      assertEqual(harness.settingsChangedCount, 3, 'every change reaches the running agent')
+
+      // every kind, in call order; each from what the one before it stored
+      const before = harness.settingsChangedCount
+      await Promise.all([
+        harness.service.changeModelSettings({ type: 'upsertModel', model: model('model-new', 'New-v1') }),
+        harness.service.changeModelSettings({ type: 'upsertModel', model: model('model-new', 'New-v2') }),
+        harness.service.changeModelSettings({
+          type: 'upsertProfile',
+          profile: { id: 'profile-new', name: 'New', kind: 'global', globalModelId: 'model-new' },
+        }),
+        harness.service.changeModelSettings({ type: 'removeModel', id: 'model-fast' }),
+        harness.service.changeModelSettings({ type: 'setActiveProfile', id: 'profile-new' }),
+        harness.service.changeModelSettings({ type: 'removeProfile', id: 'profile-new' }),
+      ])
+      assertDeepEqual(
+        stored().items.map((item) => [item.id, item.name]),
+        [
+          ['model-deep', 'Deep'],
+          ['model-new', 'New-v2'],
+        ],
+        'the later save of a model wins; the delete is applied',
+      )
+      assertDeepEqual(
+        stored().profiles.map((profile) => profile.id),
+        ['profile-fast', 'profile-deep'],
+        'the new profile is added, then deleted',
+      )
+      assertEqual(stored().activeProfileId, 'profile-fast', 'deleting the active profile makes the first one left active')
+      assertEqual(harness.settingsChangedCount - before, 6, 'one change each')
+      // the saved item is normalized like any settings write
+      assertEqual(
+        stored().items.find((item) => item.id === 'model-new')?.apiType,
+        'openai-chat',
+        'normalized on write',
+      )
+
+      // a change that fails rejects alone; the queue goes on
+      await assertRejects(
+        () => harness.service.changeModelSettings({ type: 'bogus' } as never),
+        /Unknown model settings change/,
+        'an unknown change is refused',
+      )
+      await harness.service.changeModelSettings({ type: 'setActiveProfile', id: 'profile-deep' })
+      assertEqual(stored().activeProfileId, 'profile-deep', 'the next change still runs')
+      await assertRejects(
+        () => bridge.setActiveProfile('profile-missing'),
+        /Profile not found: profile-missing/,
+        'the bridge refuses a profile that does not exist',
+      )
+      assertEqual(stored().activeProfileId, 'profile-deep', 'and changes nothing')
+    },
+  )
+
+  await runCase(
+    "the profile bridge shows each profile's kind and chat effort, and sets an effort in the settings queue as the window does",
+    async () => {
+      const harness = createHarness()
+      const bridge = createModelProfileBridge({
+        settingsService: harness.settingsService,
+        agentSettingProfileService: harness.service,
+      })
+      const stored = () => harness.settingsService.getSettings().models
+      const storedProfile = (id: string) => stored().profiles.find((profile) => profile.id === id)
+      await harness.service.changeModelSettings({
+        type: 'upsertModel',
+        model: {
+          id: 'model-think',
+          name: 'Think',
+          model: 'think',
+          apiKey: 'key',
+          maxTokens: 1000,
+          apiType: 'openai-chat',
+          reasoning: { efforts: { off: 'none', low: 'low', high: 'high' }, defaultEffort: 'low' },
+        },
+      })
+      await harness.service.changeModelSettings({
+        type: 'upsertProfile',
+        profile: { id: 'profile-think', name: 'Think', kind: 'global', globalModelId: 'model-think' },
+      })
+      await harness.service.changeModelSettings({
+        type: 'upsertProfile',
+        profile: {
+          id: 'profile-mix',
+          name: 'Mix',
+          kind: 'composable',
+          globalModelId: 'model-fast',
+          actionModelId: 'model-think',
+        },
+      })
+
+      const listed = bridge.getProfiles()
+      assertDeepEqual(
+        listed.profiles.map((profile) => [profile.id, profile.kind, profile.effort, profile.effortOptions]),
+        [
+          ['profile-fast', 'global', undefined, undefined],
+          ['profile-deep', 'global', undefined, undefined],
+          ['profile-think', 'global', 'low', ['off', 'low', 'high']],
+          ['profile-mix', 'composable', undefined, undefined],
+        ],
+        'every profile has its kind; the effort (the model default here) only where the main model has levels',
+      )
+      assertDeepEqual(
+        Object.keys(listed.profiles[0]),
+        ['id', 'name', 'globalModelId', 'modelName', 'kind'],
+        'no effort fields at all without levels',
+      )
+
+      // in the queue: behind a held mutation, after a rename queued before it, both kept
+      let release: () => void = () => {}
+      const held = harness.service.applySettingsPatch(
+        { commandPolicyMode: 'safe' },
+        () => new Promise<void>((resolve) => (release = resolve)),
+      )
+      const rename = harness.service.changeModelSettings({
+        type: 'upsertProfile',
+        profile: { id: 'profile-think', name: 'Think renamed', kind: 'global', globalModelId: 'model-think' },
+      })
+      const set = bridge.setProfileEffort('profile-think', 'main', 'xhigh')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assertEqual(storedProfile('profile-think')?.efforts, undefined, 'nothing is applied while the queue is held')
+      const changesBefore = harness.settingsChangedCount
+      release()
+      const [, , summary] = await Promise.all([held, rename, set])
+      assertEqual(storedProfile('profile-think')?.name, 'Think renamed', 'the rename queued before is kept')
+      assertDeepEqual(storedProfile('profile-think')?.efforts, { main: 'xhigh' }, 'the level is stored as chosen')
+      assertEqual(harness.settingsChangedCount - changesBefore, 3, 'one settings change each')
+      assertDeepEqual(
+        summary.profiles.find((profile) => profile.id === 'profile-think'),
+        {
+          id: 'profile-think',
+          name: 'Think renamed',
+          globalModelId: 'model-think',
+          modelName: 'think',
+          kind: 'global',
+          effort: 'high',
+          effortOptions: ['off', 'low', 'high'],
+        },
+        'the reply shows the level calls run at (xhigh is not offered: high)',
+      )
+      assertDeepEqual(bridge.getProfiles(), summary, 'listing shows the same')
+
+      // a composable profile: a role whose model has levels
+      await bridge.setProfileEffort('profile-mix', 'action', 'off')
+      assertDeepEqual(storedProfile('profile-mix')?.efforts, { action: 'off' }, 'the action role of a composable profile')
+
+      // refused, and nothing changes
+      const before = JSON.stringify(stored())
+      const count = harness.settingsChangedCount
+      await assertRejects(
+        () => bridge.setProfileEffort('profile-missing', 'main', 'low'),
+        /^Profile not found: profile-missing$/,
+        'an unknown profile',
+      )
+      await assertRejects(
+        () => bridge.setProfileEffort('profile-fast', 'main', 'low'),
+        /^Profile profile-fast: the main model has no effort levels$/,
+        'a main model without levels',
+      )
+      await assertRejects(
+        () => bridge.setProfileEffort('profile-mix', 'main', 'high'),
+        /^Profile profile-mix: the main model has no effort levels$/,
+        'a composable profile whose main model has no levels',
+      )
+      await assertRejects(
+        () => bridge.setProfileEffort('profile-think', 'action', 'low'),
+        /is global: it has one effort, for role main/,
+        'a global profile has one effort',
+      )
+      await assertRejects(
+        () => bridge.setProfileEffort('profile-think', 'main', 'bogus' as never),
+        /Unknown reasoning effort: bogus/,
+        'an unknown level (the change refuses it)',
+      )
+      assertEqual(JSON.stringify(stored()), before, 'nothing changed')
+      assertEqual(harness.settingsChangedCount, count, 'no settings change reached the running agent')
+    },
+  )
+
+  await runCase(
+    "a model's display names of its levels are stored in normalized form and reach the profile summary of remote clients",
+    async () => {
+      const harness = createHarness()
+      const bridge = createModelProfileBridge({
+        settingsService: harness.settingsService,
+        agentSettingProfileService: harness.service,
+      })
+      const storedModel = () =>
+        harness.settingsService.getSettings().models.items.find((item) => item.id === 'model-named')
+      const save = (names: unknown) =>
+        harness.service.changeModelSettings({
+          type: 'upsertModel',
+          model: {
+            id: 'model-named',
+            name: 'Named',
+            model: 'named',
+            apiKey: 'key',
+            maxTokens: 1000,
+            apiType: 'openai-chat',
+            reasoning: {
+              efforts: { off: 'none', high: 'high', max: 'ultra' },
+              defaultEffort: 'high',
+              names,
+            } as never,
+          },
+        })
+      await save({ max: 'Ultra', medium: 'Mid', high: ' padded', off: 'Instant' })
+      await harness.service.changeModelSettings({
+        type: 'upsertProfile',
+        profile: { id: 'profile-named', name: 'Named', kind: 'global', globalModelId: 'model-named' },
+      })
+      await bridge.setProfileEffort('profile-named', 'main', 'max')
+      assertEqual(
+        JSON.stringify(storedModel()?.reasoning),
+        JSON.stringify({ efforts: { off: 'none', high: 'high', max: 'ultra' }, defaultEffort: 'high', names: { off: 'Instant', max: 'Ultra' } }),
+        'only valid names of offered levels are stored, in canonical order',
+      )
+      const summary = () => bridge.getProfiles().profiles.find((profile) => profile.id === 'profile-named')
+      assertDeepEqual(
+        summary(),
+        {
+          id: 'profile-named',
+          name: 'Named',
+          globalModelId: 'model-named',
+          modelName: 'named',
+          kind: 'global',
+          effort: 'max',
+          effortOptions: ['off', 'high', 'max'],
+          effortNames: { off: 'Instant', max: 'Ultra' },
+        },
+        'the summary carries the names with the levels',
+      )
+      await save({ max: 'Deep' })
+      assertDeepEqual(summary()?.effortNames, { max: 'Deep' }, 'a rename shows at once')
+      await save(undefined)
+      assertEqual(storedModel()?.reasoning && 'names' in storedModel()!.reasoning!, false, 'no names: no names member')
+      assertEqual(summary() && 'effortNames' in summary()!, false, 'and no names in the summary')
+    },
+  )
+
+  await runCase(
+    'every stored model settings change is announced once to every window and client, also with no Agent Setting profile active; a refused one is not',
+    async () => {
+      const harness = createHarness()
+      const bridge = createModelProfileBridge({
+        settingsService: harness.settingsService,
+        agentSettingProfileService: harness.service,
+      })
+      const said = harness.modelSettingsAnnouncements
+      const stored = () => harness.settingsService.getSettings().models
+      assertEqual(harness.settingsService.getSettings().agentSettings?.activeProfileId ?? null, null, 'no Agent Setting profile is active')
+
+      await harness.service.changeModelSettings({
+        type: 'upsertModel',
+        model: {
+          id: 'model-think',
+          name: 'Think',
+          model: 'think',
+          apiKey: 'key',
+          maxTokens: 1000,
+          apiType: 'openai-chat',
+          reasoning: { efforts: { off: 'none', low: 'low', high: 'high' }, defaultEffort: 'low' },
+        },
+      })
+      assertEqual(said.length, 1, 'a window change: one announcement')
+      assertEqual(said[0].announced, JSON.stringify(stored()), 'it carries the stored models')
+      assertEqual(said[0].storedThen, said[0].announced, 'made after they are stored')
+      assertEqual(JSON.parse(said[0].announced).items.some((item: { id: string }) => item.id === 'model-think'), true, 'the change is in it')
+      assertEqual(harness.activeProfileSnapshotChangedCount, 0, 'the snapshot path announces nothing here (what hid the change before)')
+
+      await harness.service.changeModelSettings({
+        type: 'upsertProfile',
+        profile: { id: 'profile-think', name: 'Think', kind: 'global', globalModelId: 'model-think' },
+      })
+      await bridge.setActiveProfile('profile-think')
+      assertEqual(said.length, 3, 'a remote profile choice: one more')
+      assertEqual(JSON.parse(said[2].announced).activeProfileId, 'profile-think', 'carrying the new active profile')
+      await bridge.setProfileEffort('profile-think', 'main', 'high')
+      assertEqual(said.length, 4, 'a remote effort: one more')
+      assertDeepEqual(
+        JSON.parse(said[3].announced).profiles.find((profile: { id: string }) => profile.id === 'profile-think').efforts,
+        { main: 'high' },
+        'carrying the new effort',
+      )
+      assertEqual(said[3].storedThen, said[3].announced, 'made after it is stored')
+
+      const count = said.length
+      await assertRejects(() => bridge.setProfileEffort('profile-missing', 'main', 'low'), /Profile not found/, 'unknown profile')
+      await assertRejects(() => bridge.setProfileEffort('profile-fast', 'main', 'low'), /has no effort levels/, 'no levels')
+      await assertRejects(() => bridge.setProfileEffort('profile-think', 'action', 'low'), /is global/, 'global, not main')
+      await assertRejects(() => bridge.setProfileEffort('profile-think', 'main', 'bogus' as never), /Unknown reasoning effort/, 'unknown level')
+      await assertRejects(() => bridge.setActiveProfile('profile-missing'), /Profile not found/, 'unknown active profile')
+      assertEqual(said.length, count, 'a refused change announces nothing')
+
+      // with an Agent Setting profile active the snapshot path announces too: the same stored settings, twice
+      await harness.service.saveCurrent()
+      const snapshots = harness.activeProfileSnapshotChangedCount
+      await bridge.setProfileEffort('profile-think', 'main', 'off')
+      assertEqual(said.length, count + 1, 'still one model announcement')
+      assertEqual(harness.activeProfileSnapshotChangedCount, snapshots + 1, 'and one snapshot announcement')
+    },
+  )
+
+  await runCase(
+    'a model settings change from a window or a remote client reaches changeModelSettings',
+    () => {
+      // the window IPC handler, the preload and the two runtimes need Electron or a whole backend to run: their
+      // wiring is read from the source
+      const here = dirname(fileURLToPath(import.meta.url))
+      const source = (relative: string) => readFileSync(resolvePath(here, relative), 'utf8')
+      const section = (text: string, start: string, end: string, label: string): string => {
+        const from = text.indexOf(start)
+        assertEqual(from >= 0, true, `${label}: found`)
+        assertEqual(text.indexOf(start, from + 1), -1, `${label}: only one`)
+        const to = text.indexOf(end, from + start.length)
+        assertEqual(to > from, true, `${label}: end found`)
+        return text.slice(from, to)
+      }
+
+      const ipc = section(
+        source('../../../electron/src/gateway/ElectronGatewayIpcAdapter.ts'),
+        'ipcMain.handle("settings:changeModels"',
+        'ipcMain.',
+        'window IPC handler',
+      )
+      for (const expected of [
+        'const change = parseModelSettingsChange(value);',
+        'if (!change) throw new Error("Invalid model settings change");',
+        'await this.agentSettingProfileService.changeModelSettings(',
+      ]) {
+        assertEqual(ipc.includes(expected), true, `window IPC handler: ${expected}`)
+      }
+      const preload = section(
+        source('../../../../apps/electron/src/preload/index.ts'),
+        'changeModels: (change) =>',
+        ',\n',
+        'preload',
+      )
+      assertEqual(
+        preload.includes('ipcRenderer.invoke("settings:changeModels", change)'),
+        true,
+        'the preload sends a change on that channel',
+      )
+
+      for (const [relative, label] of [
+        ['../runtimes/gybackend/startGyBackend.ts', 'headless backend'],
+        ['../../../electron/src/main/startElectronMain.ts', 'desktop app'],
+      ]) {
+        const bridge = section(source(relative), 'profileBridge: ', 'agentBridge: {', `${label} profile bridge`)
+        assertEqual(/^profileBridge: createModelProfileBridge\(\{/.test(bridge), true, `${label}: the shared profile bridge, as it is`)
+        for (const forbidden of ['setActiveProfile', 'getSettings', 'setSettings', 'applySettingsPatch', 'probeModel']) {
+          assertEqual(bridge.includes(forbidden), false, `${label}: no ${forbidden} of its own`)
+        }
+        // a stored model change goes to every window and client as the settings they already apply
+        const options = section(source(relative), 'new AgentSettingProfileService({', '});', `${label} settings service`)
+        assertEqual(
+          /\bonModelSettingsChanged: \(settings\) =>\s+gatewayService\.broadcastRaw\("settings:updated", settings\),/.test(options),
+          true,
+          `${label}: model settings changes are broadcast as settings:updated`,
+        )
+      }
     },
   )
 }

@@ -23,6 +23,7 @@ import type {
   RunBackgroundExecCommandRegistrar,
   UnfinishedRunBackgroundExecCommandProvider,
 } from "../AgentHelper/queuedInsertions";
+import { createFakeSessionModelBinding } from "../model/testing";
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -511,14 +512,14 @@ const run = async (): Promise<void> => {
       const events: any[] = [];
       let actionModelCalls = 0;
       agent.setEventPublisher((_sessionId, event) => events.push(event));
-      (agent as any).sessionModelBindings.set("session-write-stdin-precheck", {
+      (agent as any).sessionModelBindings.set("session-write-stdin-precheck", createFakeSessionModelBinding({
         actionModel: {
           async invoke() {
             actionModelCalls += 1;
             throw new Error("write_stdin action model should not be called");
           },
         },
-      });
+      }));
 
       const writeCall = {
         id: "call-write-stdin",
@@ -1532,9 +1533,9 @@ const run = async (): Promise<void> => {
       const agent = createAgentService();
       const events: any[] = [];
       agent.setEventPublisher((_sessionId, event) => events.push(event));
-      (agent as any).sessionModelBindings.set("session-wait-interrupt", {
+      (agent as any).sessionModelBindings.set("session-wait-interrupt", createFakeSessionModelBinding({
         actionModel: null,
-      });
+      }));
       (agent as any).activeAgentRunIdsBySession.set(
         "session-wait-interrupt",
         "agent-run-wait-interrupt",

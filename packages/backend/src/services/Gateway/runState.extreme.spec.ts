@@ -736,16 +736,36 @@ const run = async (): Promise<void> => {
   );
 
   await runCase("session deletion tombstones before waiting for stop", async () => {
-    const { gateway } = createGateway();
-    let releaseStop: () => void = () => {};
-    gateway.stopTask = async () => {
-      await new Promise<void>((resolve) => {
-        releaseStop = resolve;
+    const { gateway, agent } = createGateway();
+    agent.onRun = (_context, _input, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            const error = new Error("AbortError");
+            error.name = "AbortError";
+            reject(error);
+          },
+          { once: true },
+        );
       });
+    const running = gateway.dispatchTask("session-deleting", "Running");
+    // the delete's stop of the running run is held until released
+    let releaseStop: () => void = () => {};
+    const stopHeld = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+    const stopTask = gateway.stopTask.bind(gateway);
+    let stopCalls = 0;
+    gateway.stopTask = async (...args: Parameters<GatewayService["stopTask"]>) => {
+      stopCalls += 1;
+      await stopHeld;
+      await stopTask(...args);
     };
 
     const deletion = gateway.deleteChatSession("session-deleting");
     await Promise.resolve();
+    assertEqual(stopCalls, 1, "precondition: the delete waits for the running run to stop");
 
     let dispatchRejected = false;
     try {
@@ -761,6 +781,12 @@ const run = async (): Promise<void> => {
     );
     releaseStop();
     await deletion;
+    await running;
+    assertEqual(
+      gateway.getSession("session-deleting"),
+      undefined,
+      "the delete finished once the run stopped",
+    );
   });
 
   await runCase("failed persistence deletion rolls back the tombstone", async () => {
@@ -785,6 +811,15 @@ const run = async (): Promise<void> => {
   });
 };
 
+// a case left waiting forever (a dispatch that waits for a held stop instead of being refused) empties the event
+// loop with run() still pending: that fails the run instead of exiting 0
+let settled = false;
+process.once("beforeExit", () => {
+  if (settled) return;
+  console.error("A Gateway run-state case never settled.");
+  process.exitCode = 1;
+});
+
 run()
   .then(() => {
     console.log("All Gateway run-state extreme tests passed.");
@@ -792,4 +827,7 @@ run()
   .catch((error) => {
     console.error(error);
     process.exitCode = 1;
+  })
+  .finally(() => {
+    settled = true;
   });

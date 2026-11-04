@@ -52,7 +52,7 @@ runCase('migrates v3 settings to the current schema with empty agent settings', 
     memory: { enabled: false },
   })
 
-  assertEqual(migrated.schemaVersion, 6, 'schema version should be v6')
+  assertEqual(migrated.schemaVersion, BACKEND_SETTINGS_SCHEMA_VERSION, 'schema version should be the current one')
   assertDeepEqual(
     migrated.agentSettings,
     { profiles: [], activeProfileId: null },
@@ -89,7 +89,7 @@ runCase('normalizes model request parameters during schema migration', () => {
     },
   } as any)
 
-  assertEqual(migrated.schemaVersion, 6, 'model parameter migration should reach v6')
+  assertEqual(migrated.schemaVersion, BACKEND_SETTINGS_SCHEMA_VERSION, 'model parameter migration should reach the current schema')
   assertDeepEqual(
     migrated.models.items[0].requestParameters,
     { temperature: 0.65, max_completion_tokens: 2048 },

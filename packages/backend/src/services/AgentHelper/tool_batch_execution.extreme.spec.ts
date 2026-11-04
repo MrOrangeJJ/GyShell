@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   AIMessage,
+  AIMessageChunk,
   HumanMessage,
   ToolMessage,
   mapChatMessagesToStoredMessages,
@@ -19,6 +20,8 @@ import {
 } from './tools/command_output_contract'
 import { expireUnbackedStoredCommandOutputEnvelopes } from './utils/model_messages'
 import type { CommandExecutionState } from '@gyshell/shared'
+import { createFakeSessionModelBinding } from '../model/testing'
+import type { PartialTurn } from '../model/contracts'
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -641,7 +644,7 @@ await runCase('invalid streamed calls retain their IDs and receive explicit erro
   })
 })
 
-await runCase('stop during a multi-call stream preserves every call and cancelled result', () => {
+await runCase('stop during a multi-call stream preserves every call and cancelled result', async () => {
   const agent = createAgent()
   const rawChunks = [
     {
@@ -673,11 +676,54 @@ await runCase('stop during a multi-call stream preserves every call and cancelle
       ]
     }
   ]
+  // the user stops while the second call's arguments are still streaming: the model layer reconciles the partial
+  // stream (raw fragments are the source of truth) and the agent persists every call with a cancelled result
+  const controller = new AbortController()
+  const client = {
+    bindTools() {
+      return client
+    },
+    stream: async function* (_messages: unknown, options: { signal?: AbortSignal }) {
+      yield new AIMessageChunk({
+        content: 'partial assistant text',
+        tool_call_chunks: [
+          { index: 0, id: 'stop-complete', name: 'read_file', args: '{"filePath":"/tmp/complete.txt"}', type: 'tool_call_chunk' },
+          { index: 1, id: 'stop-partial', name: 'read_file', args: '{"filePath":"/tmp/partial', type: 'tool_call_chunk' }
+        ],
+        additional_kwargs: { __raw_response: rawChunks[0] }
+      })
+      controller.abort()
+      options.signal?.throwIfAborted()
+    }
+  }
+  const { gate } = createFakeSessionModelBinding({ model: client })
+  let partial: PartialTurn | undefined
+  let terminalType: string | undefined
+  for await (const event of gate.stream({
+    role: 'main',
+    callSite: 'main_turn',
+    messages: [new HumanMessage('read both files')],
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'read_file',
+          description: 'read a file',
+          parameters: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'] }
+        }
+      }
+    ],
+    run: { sessionId: 'stop-multi-call', turnId: 'stopped-assistant', physicalRunId: '', attemptId: '1' },
+    signal: controller.signal
+  })) {
+    if (event.type === 'cancelled' || event.type === 'failed' || event.type === 'completed') terminalType = event.type
+    if (event.type === 'cancelled') partial = event.partial
+  }
+  assert.equal(terminalType, 'cancelled')
+  assert.equal(partial?.partialText, 'partial assistant text')
   const messages = (agent as any).buildAbortedModelStreamMessages({
-    response: new AIMessage('partial assistant text'),
-    rawChunks,
-    contracts: new Map([['read_file', ['filePath']]]),
-    partialText: 'partial assistant text',
+    assistant: partial?.message ?? null,
+    partialText: partial?.partialText ?? '',
     messageId: 'stopped-assistant'
   })
 

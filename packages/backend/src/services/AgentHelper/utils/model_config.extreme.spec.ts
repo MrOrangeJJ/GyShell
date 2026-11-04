@@ -1,7 +1,21 @@
+import { migrateBackendSettings } from '../../settings/migrations'
 import { buildToolsForModel } from '../tools'
 import { buildBuiltInToolStatusSummary } from '../../Gateway/toolingSummary'
 import { BUILTIN_TOOL_INFO } from '../builtInToolMetadata'
-import { computeReadFileSupport, getEnabledBuiltInTools } from './model_config'
+import { computeReadFileSupportForModels, getEnabledBuiltInTools } from './model_config'
+
+/** the probe result a 2.0.0 settings file stored on a model (`profile`, removed since) */
+type ProbeProfile200 = { imageInputs?: boolean } | null
+
+/** d568392 computeReadFileSupport, verbatim: the rule an upgraded profile must keep */
+const legacyComputeReadFileSupport = (
+  ...profiles: Array<ProbeProfile200 | undefined>
+): { image: boolean } => {
+  const image = profiles
+    .filter((profile) => profile !== undefined)
+    .every((profile) => profile?.imageInputs === true)
+  return { image }
+}
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -32,11 +46,11 @@ const toolDescription = (tool: any): string =>
 
 const run = async (): Promise<void> => {
   await runCase('configured text-only model disables image visibility for the whole profile', () => {
-    const support = computeReadFileSupport(
-      { imageInputs: true },
-      { imageInputs: true },
-      { imageInputs: false }
-    )
+    const support = computeReadFileSupportForModels([
+      { capabilities: { imageInput: 'allowed' } },
+      { capabilities: { imageInput: 'allowed' } },
+      { capabilities: { imageInput: 'forbidden' } }
+    ])
     assertEqual(
       support.image,
       false,
@@ -45,16 +59,56 @@ const run = async (): Promise<void> => {
   })
 
   await runCase('unset optional models do not disable profile image visibility', () => {
-    const support = computeReadFileSupport(
-      { imageInputs: true },
-      undefined,
-      undefined
-    )
+    // only the bound models are passed; a model without an images switch (not yet normalized) does not restrict
+    assertEqual(computeReadFileSupportForModels([{ capabilities: { imageInput: 'allowed' } }]).image, true, 'one bound model')
     assertEqual(
-      support.image,
+      computeReadFileSupportForModels([{ capabilities: { imageInput: 'allowed' } }, {}]).image,
       true,
-      'missing optional models should not disable image visibility'
+      'a model without an images switch should not disable image visibility'
     )
+    assertEqual(computeReadFileSupportForModels([]).image, true, 'no bound model')
+  })
+
+  await runCase('the images switch decides for its model; a probe result left on a definition is not read', () => {
+    assertEqual(computeReadFileSupportForModels([{ capabilities: { imageInput: 'required' } }]).image, true, 'required takes images')
+    assertEqual(computeReadFileSupportForModels([{ capabilities: { imageInput: 'unknown' } }]).image, false, 'unknown fails closed')
+    assertEqual(computeReadFileSupportForModels([{ capabilities: { imageInput: 'maybe' } }]).image, true, 'an invalid switch is ignored (no switch)')
+    const textOnlyProbe = { profile: { imageInputs: false } }
+    const visionProbe = { profile: { imageInputs: true } }
+    assertEqual(computeReadFileSupportForModels([{ ...textOnlyProbe, capabilities: { imageInput: 'allowed' } }]).image, true, 'allowed: the probe result is not read')
+    assertEqual(computeReadFileSupportForModels([{ ...visionProbe, capabilities: { imageInput: 'forbidden' } }]).image, false, 'forbidden: the probe result is not read')
+    assertEqual(computeReadFileSupportForModels([textOnlyProbe as never]).image, true, 'no switch: the probe result is not read')
+  })
+
+  await runCase('upgrade: for every combination of 2.0.0 probe results, the upgraded models give the 2.0.0 result', () => {
+    const profiles: Array<ProbeProfile200 | undefined> = [undefined, { imageInputs: true }, { imageInputs: false }, {}, null]
+    let checked = 0
+    for (const a of profiles) {
+      for (const b of [undefined, ...profiles]) {
+        for (const c of [undefined, ...profiles]) {
+          // the legacy call passed `undefined` for an unbound role; the live one is given only bound models. A bound
+          // model without a probe result is "never probed" (no `profile` key) in 2.0.0.
+          const items = [a, b, c].flatMap((profile, index) =>
+            profile === undefined && index > 0
+              ? []
+              : [{ id: `m${index}`, name: `m${index}`, model: `m${index}`, ...(profile === undefined ? {} : { profile }) }]
+          )
+          const upgraded = migrateBackendSettings({
+            schemaVersion: 6,
+            models: { items, profiles: [{ id: 'p', name: 'p', globalModelId: 'm0' }], activeProfileId: 'p' }
+          }).models.items
+          assertEqual(upgraded.length, items.length, 'every model is kept')
+          assertEqual(upgraded.some((item) => 'profile' in item), false, 'no probe result is kept')
+          assertEqual(
+            computeReadFileSupportForModels(upgraded).image,
+            legacyComputeReadFileSupport(a, b, c).image,
+            `profiles ${JSON.stringify([a, b, c])}`
+          )
+          checked += 1
+        }
+      }
+    }
+    assertEqual(checked, 180, 'every combination was checked')
   })
 
   await runCase('file mutation capability exposes split model tools only', () => {

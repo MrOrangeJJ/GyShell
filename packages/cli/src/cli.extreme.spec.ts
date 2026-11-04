@@ -936,4 +936,197 @@ await runCase(
   },
 );
 
+await runCase(
+  "profile effort sets the active profile's main effort by default; flags pick the profile and the role",
+  async () => {
+    const client = new FakeClient();
+    client.responses.set("models:getProfiles", {
+      activeProfileId: "p-active",
+      profiles: [],
+    });
+    client.responses.set(
+      "models:setProfileEffort",
+      (params: Record<string, unknown>) => ({
+        activeProfileId: "p-active",
+        profiles: [{ id: params.profileId, effort: params.effort }],
+      }),
+    );
+    const result = await executeCommand(
+      args(["profile", "effort", "--level", "high"]),
+      client,
+      io().io,
+    );
+    assert.deepEqual(client.calls, [
+      { method: "models:getProfiles", params: {} },
+      {
+        method: "models:setProfileEffort",
+        params: { profileId: "p-active", role: "main", effort: "high" },
+      },
+    ]);
+    assert.deepEqual(result, {
+      command: "profile.effort",
+      data: {
+        activeProfileId: "p-active",
+        profiles: [{ id: "p-active", effort: "high" }],
+      },
+    });
+
+    const explicit = new FakeClient();
+    await executeCommand(
+      args([
+        "profile",
+        "effort",
+        "--level",
+        "off",
+        "--profile-id",
+        " p-2 ",
+        "--role",
+        "action",
+      ]),
+      explicit,
+      io().io,
+    );
+    assert.deepEqual(explicit.calls, [
+      {
+        method: "models:setProfileEffort",
+        params: { profileId: "p-2", role: "action", effort: "off" },
+      },
+    ]);
+
+    const none = new FakeClient();
+    none.responses.set("models:getProfiles", { activeProfileId: "", profiles: [] });
+    await assert.rejects(
+      () =>
+        executeCommand(args(["profile", "effort", "--level", "low"]), none, io().io),
+      /No model profile is active\. Pass --profile-id <id>\./,
+    );
+    assert.deepEqual(
+      none.calls.map((call) => call.method),
+      ["models:getProfiles"],
+      "nothing is set without a profile",
+    );
+  },
+);
+
+await runCase("profile effort rejects bad flags before connecting", () => {
+  const cases: Array<[string[], RegExp]> = [
+    [["profile", "effort"], /: --level is required\.$/],
+    [
+      ["profile", "effort", "--level", "High"],
+      /: --level must be one of: off, minimal, low, medium, high, xhigh, max\.$/,
+    ],
+    [
+      ["profile", "effort", "--level", "high", "--role", "global"],
+      /: --role must be one of: main, action, thinking, compaction\.$/,
+    ],
+    [
+      ["profile", "effort", "--level", "high", "--profile-id="],
+      /: --profile-id is required\.$/,
+    ],
+    [["profile", "effort", "high"], /Unexpected positional argument/],
+    [
+      ["profile", "effort", "--level", "high", "--profile", "p"],
+      /Unknown option\(s\): --profile\./,
+    ],
+  ];
+  for (const [argv, pattern] of cases) {
+    assert.throws(() => validateCommand(args(argv)), pattern, argv.join(" "));
+  }
+  // every level and role is accepted
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    for (const role of ["main", "action", "thinking", "compaction"]) {
+      validateCommand(
+        args(["profile", "effort", "--level", level, "--role", role]),
+      );
+    }
+  }
+});
+
+await runCase(
+  "profile effort against a GyShell without effort control (2.0.0) says so; other refusals pass through",
+  async () => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+    // a 2.0.0 gateway: profiles listed, the effort method unknown; a newer one refusing a profile without levels
+    server.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const payload = JSON.parse(raw.toString()) as {
+          id: string;
+          method: string;
+          params: Record<string, unknown>;
+        };
+        const reply = (body: Record<string, unknown>) =>
+          socket.send(
+            JSON.stringify({ type: "gateway:response", id: payload.id, ...body }),
+          );
+        if (payload.method === "models:getProfiles") {
+          reply({ ok: true, result: { activeProfileId: "p-old", profiles: [] } });
+        } else if (payload.params.profileId === "p-plain") {
+          reply({
+            ok: false,
+            error: {
+              code: "BAD_REQUEST",
+              message: "Profile p-plain: the main model has no effort levels",
+            },
+          });
+        } else {
+          reply({
+            ok: false,
+            error: {
+              code: "UNKNOWN_METHOD",
+              message: `Unsupported websocket method: ${payload.method}`,
+            },
+          });
+        }
+      });
+    });
+    const runAgainst = async (extra: string[]) => {
+      const streams = io();
+      const exitCode = await runCli({
+        argv: [
+          "profile",
+          "effort",
+          "--level",
+          "high",
+          ...extra,
+          "--url",
+          `ws://127.0.0.1:${address.port}`,
+        ],
+        env: {},
+        io: streams.io,
+      });
+      return {
+        exitCode,
+        stdout: streams.stdout.join(""),
+        error: JSON.parse(streams.stderr.join("")) as {
+          ok: boolean;
+          error: { code: string; message: string };
+        },
+      };
+    };
+    const old = await runAgainst([]);
+    assert.equal(old.exitCode, 4);
+    assert.equal(old.stdout, "");
+    assert.deepEqual(old.error, {
+      ok: false,
+      error: {
+        code: "UNKNOWN_METHOD",
+        message:
+          "UNKNOWN_METHOD: This GyShell version has no effort control. Update GyShell to set the effort from gyll.",
+      },
+    });
+    const refused = await runAgainst(["--profile-id", "p-plain"]);
+    assert.equal(refused.exitCode, 4);
+    assert.deepEqual(refused.error.error, {
+      code: "BAD_REQUEST",
+      message: "BAD_REQUEST: Profile p-plain: the main model has no effort levels",
+    });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  },
+);
+
 process.stdout.write("All GyShell CLI tests passed.\n");

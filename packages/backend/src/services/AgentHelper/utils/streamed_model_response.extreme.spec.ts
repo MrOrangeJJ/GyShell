@@ -25,6 +25,8 @@ import {
   formatInitialCommandOutput,
   parseCommandOutputEnvelopeContract,
 } from "../tools/command_output_contract";
+import { createFakeSessionModelBinding } from "../../model/testing";
+import { z } from "zod";
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -234,6 +236,16 @@ class FakeStreamingModel {
     invoke: () => Promise<any>;
   } {
     throw new Error("base streaming model should not run directly");
+  }
+
+  // A chat model also streams and invokes unbound: the model layer uses the
+  // bare client when a pass has no tools.
+  stream(messages?: any[], options?: any): any {
+    return (this.bindTools() as any).stream(messages, options);
+  }
+
+  invoke(messages?: any[], options?: any): any {
+    return (this.bindTools() as any).invoke(messages, options);
   }
 }
 
@@ -526,13 +538,68 @@ class GuardShouldNotRunModel extends FakeStreamingModel {
       },
     };
   }
+}
 
-  withStructuredOutput(): { invoke: () => Promise<never> } {
+class FakeProviderErrorModel extends FakeStreamingModel {
+  constructor(private readonly error: Error) {
+    super();
+  }
+
+  bindTools(): {
+    stream: () => AsyncGenerator<any>;
+    invoke: () => Promise<never>;
+  } {
     const self = this;
     return {
+      // eslint-disable-next-line require-yield
+      stream: async function* () {
+        self.streamCalls += 1;
+        throw self.error;
+      },
       invoke: async () => {
         self.invokeCalls += 1;
-        throw new Error("completion guard should not invoke structured output");
+        throw self.error;
+      },
+    };
+  }
+}
+
+/**
+ * Answers a decision with text only for its first `misses` requests, then with a call of the decision tool it was
+ * given (as a model that ignores the instruction once and follows it when asked again).
+ */
+class FakeMissingDecisionCallModel extends FakeStreamingModel {
+  public boundToolNames: string[][] = [];
+
+  constructor(private readonly misses: number) {
+    super();
+  }
+
+  bindTools(tools?: any[]): {
+    stream: (messages?: any[]) => AsyncGenerator<any>;
+    invoke: () => Promise<never>;
+  } {
+    const self = this;
+    const names = (tools ?? []).map((tool: any) => tool?.function?.name);
+    self.boundToolNames.push(names);
+    return {
+      stream: async function* (messages?: any[]) {
+        self.streamCalls += 1;
+        self.requests.push(messages ?? []);
+        if (self.streamCalls <= self.misses) {
+          yield new AIMessageChunk({ content: "The task looks complete." });
+          return;
+        }
+        yield new AIMessageChunk({
+          content: "",
+          tool_call_chunks: [
+            { index: 0, id: "call-1", name: names[0], args: JSON.stringify({ done: true }) },
+          ],
+        });
+      },
+      invoke: async () => {
+        self.invokeCalls += 1;
+        throw new Error("a decision is streamed");
       },
     };
   }
@@ -922,24 +989,18 @@ const run = async (): Promise<void> => {
         createTextAssistantMessage("Fallback answer."),
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       await agent.run(
         {
@@ -1006,24 +1067,18 @@ const run = async (): Promise<void> => {
         createTextAssistantMessage("Fallback answer."),
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       await agent.run(
         {
@@ -1101,24 +1156,18 @@ const run = async (): Promise<void> => {
         createReasoningOnlyMalformedAssistantChunk,
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       await agent.run(
         {
@@ -1332,24 +1381,18 @@ const run = async (): Promise<void> => {
       const guardModel = new GuardShouldNotRunModel();
       const sessionId = "stream-command-refresh-session";
       const profileId = "glm-profile";
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       await agent.run(
         {
@@ -1448,24 +1491,18 @@ const run = async (): Promise<void> => {
       const profileId = "gemini-profile";
       const mainModel = new FakeEmptyErrorThenTextModel();
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       await agent.run(
         {
@@ -1553,24 +1590,18 @@ const run = async (): Promise<void> => {
       const profileId = "unidentified-profile";
       const mainModel = new FakeUnidentifiedToolCallFallbackModel();
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       const modelState = await (
         agent as any
@@ -1649,24 +1680,18 @@ const run = async (): Promise<void> => {
       const profileId = "retry-profile";
       const mainModel = new FakePartialToolFailureThenTextModel();
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
       (agent as any).activePhysicalRunIds.add(physicalRunId);
 
       let observedFailedAttempt = false;
@@ -1767,24 +1792,18 @@ const run = async (): Promise<void> => {
         createReasoningOnlyMalformedAssistantChunk,
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, {
+      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
         thinkingModel: guardModel,
         compactionModel: guardModel,
-        actionModelSupportsStructuredOutput: true,
-        actionModelSupportsObjectToolChoice: false,
-        thinkingModelSupportsStructuredOutput: true,
-        thinkingModelSupportsObjectToolChoice: false,
-        compactionModelSupportsStructuredOutput: true,
-        compactionModelSupportsObjectToolChoice: false,
         readFileSupport: { image: false },
         toolsForModel: [],
         globalMaxTokens: 1000000,
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
-      });
+      }));
 
       await agent.run(
         {
@@ -1844,6 +1863,302 @@ const run = async (): Promise<void> => {
         false,
         "backend history should not persist repeated internal malformed responses",
       );
+    },
+  );
+
+  await runCase(
+    "a non-retryable provider error ends the main request after one stream; a 5xx is still retried",
+    async () => {
+      for (const [status, expectedStreams] of [
+        [401, 1],
+        [403, 1],
+        [500, 4],
+      ] as const) {
+        const tempDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "gyshell-stream-response-extreme-"),
+        );
+        const store = new HistorySqliteStore({
+          filePath: path.join(tempDir, "history.sqlite3"),
+        });
+        const chatHistory = new ChatHistoryService({ store });
+        const uiHistory = new UIHistoryService({ store });
+        const agent = createAgentService(chatHistory, uiHistory);
+        agent.setEventPublisher(() => {});
+        const sessionId = `provider-error-${status}`;
+        const physicalRunId = `${sessionId}-run`;
+        const providerError = Object.assign(
+          new Error(`${status} provider error`),
+          { status },
+        );
+        const mainModel = new FakeProviderErrorModel(providerError);
+        const guardModel = new GuardShouldNotRunModel();
+        (agent as any).sessionModelBindings.set(
+          sessionId,
+          createFakeSessionModelBinding({
+            profileId: "provider-error-profile",
+            model: mainModel,
+            actionModel: guardModel,
+            thinkingModel: guardModel,
+            compactionModel: guardModel,
+            readFileSupport: { image: false },
+            toolsForModel: [],
+            globalMaxTokens: 1000000,
+            thinkingMaxTokens: 1000000,
+            compactionMaxTokens: 1000000,
+          }),
+        );
+        (agent as any).activePhysicalRunIds.add(physicalRunId);
+        // the production retry loop and attempt limit, without the backoff waits
+        const helpers = (agent as any).helpers;
+        const productionRetry = helpers.invokeWithRetry.bind(helpers);
+        helpers.invokeWithRetry = (
+          operation: any,
+          maxRetries: number,
+          delays: number[],
+          signal?: AbortSignal,
+        ) =>
+          productionRetry(
+            operation,
+            maxRetries,
+            delays.map(() => 0),
+            signal,
+          );
+
+        const warn = console.warn;
+        console.warn = () => {};
+        let thrown: unknown;
+        try {
+          await (agent as any).createModelRequestNode().invoke(
+            {
+              sessionId,
+              physicalRunId,
+              messages: [new HumanMessage("hello")],
+              token_state: { current_tokens: 0, max_tokens: 1000000 },
+              modelRequestPassCount: 0,
+              runtimeThinkingCorrectionEnabled: false,
+              firstTurnThinkingModelEnabled: false,
+            },
+            { signal: new AbortController().signal },
+          );
+        } catch (error) {
+          thrown = error;
+        } finally {
+          console.warn = warn;
+        }
+
+        assertEqual(
+          thrown,
+          providerError,
+          `status ${status}: the request should fail with the provider error itself`,
+        );
+        assertEqual(
+          mainModel.streamCalls,
+          expectedStreams,
+          `status ${status}: main model stream requests`,
+        );
+        assertEqual(
+          guardModel.streamCalls + guardModel.invokeCalls,
+          0,
+          `status ${status}: no guard call after a failed request`,
+        );
+      }
+    },
+  );
+
+  await runCase(
+    "a non-retryable provider error ends a model decision after one request, with the provider error; a 5xx is still retried",
+    async () => {
+      for (const [status, expectedRequests] of [
+        [401, 1],
+        [400, 1],
+        [500, 4],
+      ] as const) {
+        const tempDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "gyshell-stream-response-extreme-"),
+        );
+        const store = new HistorySqliteStore({
+          filePath: path.join(tempDir, "history.sqlite3"),
+        });
+        const agent = createAgentService(
+          new ChatHistoryService({ store }),
+          new UIHistoryService({ store }),
+        );
+        const sessionId = `decision-provider-error-${status}`;
+        const providerError = Object.assign(
+          new Error(`${status} provider error`),
+          { status },
+        );
+        const thinkingModel = new FakeProviderErrorModel(providerError);
+        (agent as any).sessionModelBindings.set(
+          sessionId,
+          createFakeSessionModelBinding({
+            model: new GuardShouldNotRunModel(),
+            thinkingModel,
+            readFileSupport: { image: false },
+            toolsForModel: [],
+          }),
+        );
+        const helpers = (agent as any).helpers;
+        const productionRetry = helpers.invokeWithRetry.bind(helpers);
+        helpers.invokeWithRetry = (
+          operation: any,
+          maxRetries: number,
+          delays: number[],
+          signal?: AbortSignal,
+        ) =>
+          productionRetry(
+            operation,
+            maxRetries,
+            delays.map(() => 0),
+            signal,
+          );
+
+        const warn = console.warn;
+        const log = console.log;
+        console.warn = () => {};
+        console.log = () => {};
+        let thrown: unknown;
+        try {
+          await (agent as any).getThinkingModelDecision(
+            sessionId,
+            [new HumanMessage("is the task complete?")],
+            z.object({ done: z.boolean() }),
+            undefined,
+            "task_completion_guard",
+            "guard_task_completion",
+          );
+        } catch (error) {
+          thrown = error;
+        } finally {
+          console.warn = warn;
+          console.log = log;
+        }
+
+        const label = `status ${status}`;
+        assertEqual(
+          thrown,
+          providerError,
+          `${label}: the decision should fail with the provider error itself`,
+        );
+        assertEqual(
+          thinkingModel.streamCalls + thinkingModel.invokeCalls,
+          expectedRequests,
+          `${label}: decision requests`,
+        );
+      }
+    },
+  );
+
+  await runCase(
+    "a decision answered without its tool call logs 2.0.0's warning each time and is asked again",
+    async () => {
+      for (const [misses, expectedRequests] of [
+        [1, 2],
+        [4, 4],
+      ] as const) {
+        const tempDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "gyshell-stream-response-extreme-"),
+        );
+        const store = new HistorySqliteStore({
+          filePath: path.join(tempDir, "history.sqlite3"),
+        });
+        const agent = createAgentService(
+          new ChatHistoryService({ store }),
+          new UIHistoryService({ store }),
+        );
+        const sessionId = `decision-missing-call-${misses}`;
+        const thinkingModel = new FakeMissingDecisionCallModel(misses);
+        (agent as any).sessionModelBindings.set(
+          sessionId,
+          createFakeSessionModelBinding({
+            model: new GuardShouldNotRunModel(),
+            thinkingModel,
+            readFileSupport: { image: false },
+            toolsForModel: [],
+          }),
+        );
+        const helpers = (agent as any).helpers;
+        const productionRetry = helpers.invokeWithRetry.bind(helpers);
+        helpers.invokeWithRetry = (
+          operation: any,
+          maxRetries: number,
+          delays: number[],
+          signal?: AbortSignal,
+        ) =>
+          productionRetry(
+            operation,
+            maxRetries,
+            delays.map(() => 0),
+            signal,
+          );
+
+        const warnings: unknown[][] = [];
+        const warn = console.warn;
+        const log = console.log;
+        console.warn = (...args: unknown[]) => {
+          warnings.push(args);
+        };
+        console.log = () => {};
+        let result: unknown;
+        let thrown: unknown;
+        try {
+          result = await (agent as any).getThinkingModelDecision(
+            sessionId,
+            [new HumanMessage("is the task complete?")],
+            z.object({ done: z.boolean() }),
+            undefined,
+            "task_completion_guard",
+            "guard_task_completion",
+          );
+        } catch (error) {
+          thrown = error;
+        } finally {
+          console.warn = warn;
+          console.log = log;
+        }
+
+        const label = `${misses} missed`;
+        assertEqual(thinkingModel.streamCalls, expectedRequests, `${label}: decision requests`);
+        assertEqual(thinkingModel.invokeCalls, 0, `${label}: every request is streamed`);
+        assertEqual(
+          JSON.stringify(thinkingModel.boundToolNames[0]),
+          JSON.stringify(["decision_task_completion_guard"]),
+          `${label}: the one decision tool`,
+        );
+        assertEqual(
+          String(thinkingModel.requests[0].at(-1)?.content),
+          'You must return the decision by calling tool "decision_task_completion_guard".\nDo not return plain text. Return only one tool call.',
+          `${label}: 2.0.0's instruction ends the request`,
+        );
+        const decisionWarnings = warnings.filter(
+          ([message]) => message === "[AgentService_v2] No tool call returned for schema decision.",
+        );
+        assertEqual(decisionWarnings.length, misses, `${label}: one warning per missed call`);
+        assertEqual(
+          JSON.stringify(decisionWarnings[0][1]),
+          JSON.stringify({
+            decisionName: "task_completion_guard",
+            kind: "thinking",
+            modelToolName: "decision_task_completion_guard",
+            strategy: "plain_tool_call_without_tool_choice_stream",
+            responseText: "The task looks complete.",
+            parsedToolCalls: [],
+            rawToolCalls: [],
+            invalidToolCalls: [],
+          }),
+          `${label}: 2.0.0's warning details`,
+        );
+        if (misses < expectedRequests) {
+          assertEqual(thrown, undefined, `${label}: answered when asked again`);
+          assertEqual(JSON.stringify(result), JSON.stringify({ done: true }), `${label}: the decision`);
+        } else {
+          assertCondition(
+            thrown instanceof Error &&
+              thrown.message === "No tool call was returned for task_completion_guard",
+            `${label}: fails with 2.0.0's message after the last request (${String(thrown)})`,
+          );
+        }
+      }
     },
   );
 };
