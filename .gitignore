@@ -25,6 +25,8 @@ demo.md
 .codex-backups/
 apps/electron/cli-runtime/
 bun.lock
+tmp/
+.pi/
 
 # Local-only prompt RL harness, checkpoints, and generated evaluation artifacts.
 # The harness is intentionally kept in this checkout for reproducible experiments
