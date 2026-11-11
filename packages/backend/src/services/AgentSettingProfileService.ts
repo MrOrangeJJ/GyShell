@@ -1,3 +1,10 @@
+import {
+  ModelSettingsChangeRefusedError,
+  applyModelSettingsChange,
+  type ModelSettingsChange,
+  type ModelSettingsEntry,
+  type ModelSettingsProfileEntry,
+} from '@gyshell/shared'
 import type {
   AgentSettingProfile,
   AgentSettingSnapshot,
@@ -70,7 +77,20 @@ interface AgentSettingProfileServiceOptions {
   onActiveProfileSnapshotChanged?: (
     settings: BackendSettings,
   ) => void | Promise<void>
+  /**
+   * The stored settings after a model settings change (from a window, the phone or the CLI), so every window and
+   * client can show them. Called once per change that was stored, also when no Agent Setting profile is active (the
+   * snapshot callback above is not called then).
+   */
+  onModelSettingsChanged?: (settings: BackendSettings) => void | Promise<void>
 }
+
+/**
+ * The model settings change only through changeModelSettings, one named change at a time (a patch built from an
+ * older copy of the models would undo edits made meanwhile, and could set what a change refuses).
+ */
+export const SETTINGS_PATCH_MODELS_REFUSED =
+  'settings.models cannot be changed with settings:set. Use settings:changeModels with one change: upsertModel, removeModel, upsertProfile, removeProfile, setActiveProfile or setProfileEffort.'
 
 export class AgentSettingProfileService {
   private mutationQueue: Promise<unknown> = Promise.resolve()
@@ -439,6 +459,13 @@ export class AgentSettingProfileService {
     beforeCommit?: () => Promise<void>,
   ): Promise<BackendSettings> {
     return this.runMutation(async () => {
+      if (
+        settingsPatch &&
+        typeof settingsPatch === 'object' &&
+        Object.prototype.hasOwnProperty.call(settingsPatch, 'models')
+      ) {
+        throw new ModelSettingsChangeRefusedError(SETTINGS_PATCH_MODELS_REFUSED)
+      }
       assertSettingsPatchDoesNotEnableExperimentalTools(
         this.options.settingsService.getSettings().tools?.builtIn,
         settingsPatch,
@@ -448,12 +475,42 @@ export class AgentSettingProfileService {
         this.options.settingsService.getSettings().tools?.builtIn,
         settingsPatch,
       )
-      this.options.settingsService.setSettings(settingsPatch)
-      await this.updateActiveProfileSnapshot()
-      const nextSettings = this.options.settingsService.getSettings()
-      await this.options.onSettingsChanged?.(nextSettings)
+      return await this.commitSettingsPatch(settingsPatch)
+    })
+  }
+
+  /**
+   * Applies one change to the model settings as they are stored when it runs, in the same queue as every other
+   * settings mutation, so it keeps every edit made before it (a window writing back its whole copy of the models
+   * could undo an edit made meanwhile by another window or client). Reading the stored models and writing
+   * the changed ones back happen with nothing in between. A saved model or profile is plain data from any client,
+   * normalized as the settings are written. The stored settings then go to every window and client
+   * (`onModelSettingsChanged`); a refused change stores and announces nothing.
+   */
+  async changeModelSettings<
+    Model extends ModelSettingsEntry,
+    Profile extends ModelSettingsProfileEntry,
+  >(change: ModelSettingsChange<Model, Profile>): Promise<BackendSettings> {
+    return this.runMutation(async () => {
+      const models = applyModelSettingsChange<
+        ModelSettingsEntry,
+        ModelSettingsProfileEntry,
+        BackendSettings['models']
+      >(this.options.settingsService.getSettings().models, change)
+      const nextSettings = await this.commitSettingsPatch({ models })
+      await this.options.onModelSettingsChanged?.(nextSettings)
       return nextSettings
     })
+  }
+
+  private async commitSettingsPatch(
+    settingsPatch: Partial<BackendSettings>,
+  ): Promise<BackendSettings> {
+    this.options.settingsService.setSettings(settingsPatch)
+    await this.updateActiveProfileSnapshot()
+    const nextSettings = this.options.settingsService.getSettings()
+    await this.options.onSettingsChanged?.(nextSettings)
+    return nextSettings
   }
 
   private async runMutation<T>(operation: () => Promise<T>): Promise<T> {

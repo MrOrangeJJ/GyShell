@@ -1,3 +1,5 @@
+import type { ReasoningEffort } from "@gyshell/shared";
+
 export type MobileLocale = "en" | "zh-CN";
 
 export interface MobileTranslations {
@@ -69,6 +71,10 @@ export interface MobileTranslations {
     mentionTerminal: string;
     steerHint: string;
     selectProfile: string;
+    selectEffort: string;
+    effortLevels: Record<ReasoningEffort, string>;
+    effortTooltipGlobal: string;
+    effortTooltipComposable: string;
   };
   sessionBrowser: {
     searchPlaceholder: string;

@@ -475,6 +475,9 @@ export const App: React.FC = () => {
                 onUpdateProfile={(profileId) =>
                   void actions.updateProfile(profileId)
                 }
+                onUpdateProfileEffort={(profileId, effort) =>
+                  void actions.updateProfileEffort(profileId, effort)
+                }
                 mentionOptions={state.mentionOptions}
                 onPickMention={actions.pickMention}
               />

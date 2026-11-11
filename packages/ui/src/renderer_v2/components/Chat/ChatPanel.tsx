@@ -23,6 +23,11 @@ import { ChatHistoryPanel } from "./ChatHistoryPanel";
 import { ChatMessageList } from "./ChatMessageList";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
 import { Select } from "../../platform/Select";
+import { reasoningLevelLabel, type ReasoningEffort } from "@gyshell/shared";
+import {
+  profileEffortControl,
+  selectProfileEffort,
+} from "../../lib/modelProfileModel";
 import type { SelectHandle } from "../../platform/windows/WindowsSelect";
 import { QueueManager } from "./Queue/QueueManager";
 import { QueueModeSwitch } from "./Queue/QueueModeSwitch";
@@ -162,6 +167,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const panelRef = useRef<HTMLDivElement>(null);
     const richInputRef = useRef<RichInputHandle>(null);
     const profileSelectRef = useRef<SelectHandle>(null);
+    const effortSelectRef = useRef<SelectHandle>(null);
+    // the footer pills toggle their select on any click inside, so a mousedown there is not an outside click
+    const profilePillRef = useRef<HTMLDivElement>(null);
+    const effortPillRef = useRef<HTMLDivElement>(null);
     const [inputEmpty, setInputEmpty] = useState(true);
 
     const checkInputEmpty = useCallback((draft?: ComposerDraft) => {
@@ -172,7 +181,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       );
     }, []);
     const [showHistory, setShowHistory] = useState(false);
-    const [branchError, setBranchError] = useState<{
+    // a failed branch or rollback of a session, shown while that session is active
+    const [actionError, setActionError] = useState<{
       sessionId: string;
       message: string;
     } | null>(null);
@@ -460,6 +470,29 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const profileSelectorDisabled = Boolean(
       activeSession?.isSessionBusy && lockedProfileId,
     );
+    // effort switch: the shown profile's main effort, clamped to the main model; hidden when the main
+    // model has no reasoning section, disabled exactly when the profile selector is; a change applies from the next run
+    const shownProfile = profiles.find((p) => p.id === profileSelectorValue);
+    const mainEffort = shownProfile
+      ? profileEffortControl(
+          shownProfile,
+          store.settings?.models.items ?? [],
+          "main",
+        )
+      : undefined;
+    const effortTooltip =
+      shownProfile?.kind === "global"
+        ? t.chat.effortTooltips.global
+        : t.chat.effortTooltips.composable;
+    // the pill cuts a model's own (long) name of the level short: the hover text starts with the whole of it
+    const effortName =
+      mainEffort?.names &&
+      Object.prototype.hasOwnProperty.call(mainEffort.names, mainEffort.value)
+        ? mainEffort.names[mainEffort.value]
+        : undefined;
+    const effortTitle = effortName
+      ? `${effortName}\n${effortTooltip}`
+      : effortTooltip;
 
     const handleAskDecision = async (
       messageId: string,
@@ -486,12 +519,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       if (!rollbackTarget || !activeSession?.id) return;
       const backendMessageId = rollbackTarget.backendMessageId;
       if (!backendMessageId) return;
+      const sessionId = activeSession.id;
+      setActionError(null);
       try {
-        await window.gyshell.agent.rollbackToMessage(
-          activeSession.id,
+        const result = await window.gyshell.agent.rollbackToMessage(
+          sessionId,
           backendMessageId,
         );
-        store.chat.rollbackToMessage(activeSession.id, backendMessageId);
+        // a refused rollback (the history changed meanwhile, or the message is gone) cut nothing: keep the view
+        if (!result?.ok) {
+          setActionError({ sessionId, message: t.chat.rollback.failed });
+          return;
+        }
+        store.chat.rollbackToMessage(sessionId, backendMessageId);
         richInputRef.current?.setDraft({
           text: rollbackTarget.content || "",
           images: normalizeInputImages(
@@ -503,6 +543,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         setInputEmpty(false);
       } catch (error) {
         console.error("Failed to rollback message:", error);
+        setActionError({ sessionId, message: t.chat.rollback.failed });
       } finally {
         setRollbackTarget(null);
       }
@@ -511,7 +552,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const handleBranchFromMessage = async (message: ChatMessage) => {
       if (!activeSession?.id || !message.backendMessageId) return;
       const sourceSessionId = activeSession.id;
-      setBranchError(null);
+      setActionError(null);
       try {
         const result = await store.chat.branchFromMessage(
           sourceSessionId,
@@ -522,7 +563,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         onSelectSession(result.sessionId);
       } catch (error) {
         console.error("Failed to branch chat session:", error);
-        setBranchError({
+        setActionError({
           sessionId: sourceSessionId,
           message: error instanceof Error ? error.message : String(error),
         });
@@ -944,14 +985,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           </div>
         </div>
 
-        {branchError?.sessionId === activeSessionId && (
+        {actionError?.sessionId === activeSessionId && (
           <div className="chat-branch-error" role="alert">
-            <span>{branchError.message}</span>
+            <span>{actionError.message}</span>
             <button
               className="icon-btn-sm"
               title={t.common.close}
               aria-label={t.common.close}
-              onClick={() => setBranchError(null)}
+              onClick={() => setActionError(null)}
             >
               <X size={14} />
             </button>
@@ -1135,6 +1176,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
             <div className="input-footer">
               <div className="input-left-tools">
                 <div
+                  ref={profilePillRef}
                   className={`chat-profile-selector ${profileSelectorDisabled ? "is-disabled" : ""}`}
                   onClick={() => {
                     if (!profileSelectorDisabled) {
@@ -1150,7 +1192,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
                   </span>
                   <Select
                     ref={profileSelectRef}
+                    toggleArea={profilePillRef}
                     className="profile-dropdown"
+                    ariaLabel={t.settings.profileActive}
                     value={profileSelectorValue}
                     options={profiles.map((p) => ({
                       value: p.id,
@@ -1162,6 +1206,48 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
                     hideArrow
                   />
                 </div>
+                {shownProfile && mainEffort && (
+                  <div
+                    ref={effortPillRef}
+                    className={`chat-effort-selector ${profileSelectorDisabled ? "is-disabled" : ""}`}
+                    title={effortTitle}
+                    onClick={() => {
+                      if (!profileSelectorDisabled) {
+                        effortSelectRef.current?.toggle();
+                      }
+                    }}
+                  >
+                    <Select
+                      ref={effortSelectRef}
+                      toggleArea={effortPillRef}
+                      className="profile-dropdown"
+                      ariaLabel={t.settings.profileEffort}
+                      value={mainEffort.value}
+                      options={mainEffort.options.map((level) => ({
+                        value: level,
+                        label: reasoningLevelLabel(
+                          mainEffort.names,
+                          level,
+                          t.chat.effortLevels,
+                        ),
+                      }))}
+                      disabled={profileSelectorDisabled}
+                      title={effortTitle}
+                      onChange={(effort) => {
+                        selectProfileEffort(
+                          store,
+                          shownProfile.id,
+                          "main",
+                          mainEffort,
+                          effort as ReasoningEffort,
+                        ).catch((error) =>
+                          console.error("Failed to set the effort", error),
+                        );
+                      }}
+                      hideArrow
+                    />
+                  </div>
+                )}
               </div>
               <div className="input-actions">
                 <div className="input-actions-static">

@@ -118,6 +118,8 @@ gyll terminal buffer --terminal-id '<id>' --from-offset 0
 # Runtime configuration
 gyll profile list
 gyll profile use --profile-id '<id>'
+gyll profile effort --level high                      # the active profile's chat effort
+gyll profile effort --level off --profile-id '<id>' --role action
 gyll skill enable --name '<name>'
 gyll tool disable --kind mcp --name '<name>'
 gyll policy add --list asklist --rule 'git push*'

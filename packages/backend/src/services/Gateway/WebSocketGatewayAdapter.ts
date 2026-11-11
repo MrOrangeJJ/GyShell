@@ -1,4 +1,11 @@
-import { readOpaqueNonBlankWellFormedString } from "@gyshell/shared";
+import {
+  ModelSettingsChangeRefusedError,
+  isModelRole,
+  isReasoningEffort,
+  parseModelSettingsChange,
+  readOpaqueNonBlankWellFormedString,
+  type ModelSettingsChange,
+} from "@gyshell/shared";
 import type { TerminalActivitySnapshot } from "@gyshell/shared";
 import type {
   IGatewayRuntime,
@@ -9,12 +16,14 @@ import {
   WebSocketClientTransport,
   type IWebSocketConnectionLike,
 } from "./WebSocketClientTransport";
+import http from "node:http";
 import { WebSocketServer } from "ws";
 import type {
   FileTransferTaskSnapshot,
   ListFileTransfersOptions,
   StartFileTransferInput,
 } from "../FileTransferService";
+import type { ModelProfileBridge } from "../settings/modelProfileBridge";
 
 type WebSocketRpcMethod =
   | "gateway:ping"
@@ -55,7 +64,7 @@ type WebSocketRpcMethod =
   | "system:saveImageAttachment"
   | "models:getProfiles"
   | "models:setActiveProfile"
-  | "models:probe"
+  | "models:setProfileEffort"
   | "skills:reload"
   | "skills:getAll"
   | "skills:getEnabled"
@@ -72,6 +81,7 @@ type WebSocketRpcMethod =
   | "agentSettings:delete"
   | "settings:get"
   | "settings:set"
+  | "settings:changeModels"
   | "settings:getCommandPolicyLists"
   | "settings:addCommandPolicyRule"
   | "settings:deleteCommandPolicyRule"
@@ -296,37 +306,7 @@ export interface WebSocketGatewayAdapterOptions {
       targetPath: string,
     ) => Promise<void> | void;
   };
-  profileBridge?: {
-    getProfiles: () => {
-      activeProfileId: string;
-      profiles: Array<{
-        id: string;
-        name: string;
-        globalModelId: string;
-        modelName?: string;
-      }>;
-    };
-    setActiveProfile: (profileId: string) =>
-      | {
-          activeProfileId: string;
-          profiles: Array<{
-            id: string;
-            name: string;
-            globalModelId: string;
-            modelName?: string;
-          }>;
-        }
-      | Promise<{
-          activeProfileId: string;
-          profiles: Array<{
-            id: string;
-            name: string;
-            globalModelId: string;
-            modelName?: string;
-          }>;
-        }>;
-    probeModel?: (model: unknown) => unknown | Promise<unknown>;
-  };
+  profileBridge?: ModelProfileBridge;
   systemBridge?: {
     saveImageAttachment?: (payload: {
       dataBase64: string;
@@ -378,6 +358,7 @@ export interface WebSocketGatewayAdapterOptions {
   settingsBridge?: {
     getSettings?: () => unknown | Promise<unknown>;
     setSettings?: (settings: Record<string, any>) => unknown | Promise<unknown>;
+    changeModels?: (change: ModelSettingsChange) => unknown | Promise<unknown>;
   };
   commandPolicyBridge?: {
     getLists?: () => unknown | Promise<unknown>;
@@ -417,12 +398,54 @@ class WebSocketRpcError extends Error {
   }
 }
 
+/**
+ * A refused model settings change is the client's own mistake (BAD_REQUEST); any other failure of one, such as the
+ * settings not being written, stays an INTERNAL_ERROR.
+ */
+function asModelSettingsRefusal(error: unknown): unknown {
+  return error instanceof ModelSettingsChangeRefusedError
+    ? new WebSocketRpcError("BAD_REQUEST", error.message)
+    : error;
+}
+
+/** A plain HTTP request (no websocket upgrade) is answered 426 Upgrade Required, as ws's own server answers it. */
+function answerUpgradeRequired(
+  _request: http.IncomingMessage,
+  response: http.ServerResponse,
+): void {
+  const body = http.STATUS_CODES[426] ?? "Upgrade Required";
+  response.writeHead(426, {
+    "Content-Length": Buffer.byteLength(body),
+    "Content-Type": "text/plain",
+  });
+  response.end(body);
+}
+
+/**
+ * The ws server runs on an HTTP server of its own that closing ends at once: every websocket client, signed in or
+ * not, and every connection still sending its request. Left alone, an HTTP server waits for each of them to leave,
+ * which may be never, and quitting the app waits on the close.
+ */
 export function createDefaultWebSocketServerFactory(): WebSocketServerFactory {
   return ({ host, port }) => {
-    return new WebSocketServer({
-      host,
-      port,
-    }) as unknown as IWebSocketServerLike;
+    const httpServer = http.createServer(answerUpgradeRequired);
+    const server = new WebSocketServer({ server: httpServer });
+    httpServer.listen(port, host);
+    return {
+      on: (
+        event: "connection" | "error",
+        listener: (...args: any[]) => void,
+      ) => {
+        server.on(event, listener);
+      },
+      close: (callback?: (error?: Error) => void) => {
+        for (const client of server.clients) client.terminate();
+        server.close();
+        // an HTTP server that never listened (its port was taken) has nothing to close
+        httpServer.close(() => callback?.());
+        httpServer.closeAllConnections();
+      },
+    };
   };
 }
 
@@ -468,7 +491,7 @@ export class WebSocketGatewayAdapter {
     if (!this.server) return;
     const server = this.server;
     this.server = null;
-    await new Promise<void>((resolve, reject) => {
+    const closed = new Promise<void>((resolve, reject) => {
       server.close((error?: Error) => {
         if (error) {
           reject(error);
@@ -477,6 +500,14 @@ export class WebSocketGatewayAdapter {
         resolve();
       });
     });
+    // A client (a phone, a watching CLI) may stay for good, and quitting the app waits on this: end each signed-in
+    // client and tell the gateway it left. The server's close ends every other connection, and a client still
+    // signing in is ended when its check returns.
+    for (const socket of [...this.transportIdBySocket.keys()]) {
+      this.cleanupSocket(socket);
+      this.endSocket(socket);
+    }
+    await closed;
     this.transportIdBySocket.clear();
     this.logger.info("[WebSocketGatewayAdapter] Stopped.");
   }
@@ -530,6 +561,7 @@ export class WebSocketGatewayAdapter {
     pendingMessages: unknown[],
   ): Promise<void> {
     const remote = request?.socket?.remoteAddress || "unknown";
+    const server = this.server;
 
     // Check IP filter first (for lan/custom modes)
     const ipFilterError = this.resolveIpFilterError(remote);
@@ -550,6 +582,11 @@ export class WebSocketGatewayAdapter {
       return;
     }
     if (state.closed) {
+      return;
+    }
+    if (this.server !== server) {
+      // the gateway stopped (or restarted) while this client was signing in
+      this.endSocket(socket);
       return;
     }
 
@@ -774,6 +811,19 @@ export class WebSocketGatewayAdapter {
       }
     } catch {
       // noop
+    }
+  }
+
+  /** Ends a client's connection at once, without a closing handshake. */
+  private endSocket(socket: IWebSocketConnectionLike): void {
+    try {
+      if (typeof socket.terminate === "function") {
+        socket.terminate();
+      } else {
+        socket.close?.(1001, "Server stopped");
+      }
+    } catch {
+      // already closed
     }
   }
 
@@ -1559,21 +1609,41 @@ export class WebSocketGatewayAdapter {
         try {
           return await this.options.profileBridge.setActiveProfile(profileId);
         } catch (error) {
-          const message =
-            error instanceof Error
-              ? error.message
-              : "Failed to set active profile.";
-          throw new WebSocketRpcError("BAD_REQUEST", message);
+          throw asModelSettingsRefusal(error);
         }
       }
-      case "models:probe": {
-        if (!this.options.profileBridge?.probeModel) {
+      case "models:setProfileEffort": {
+        // the chat effort switch of the phone and the CLI: the same settings change as the window's selects
+        if (!this.options.profileBridge) {
           throw new WebSocketRpcError(
             "METHOD_NOT_FOUND",
-            "models:probe is not available on this websocket gateway.",
+            "Model profile APIs are not available on this websocket gateway.",
           );
         }
-        return await this.options.profileBridge.probeModel(params.model);
+        const profileId = this.readStringParam(params, "profileId");
+        const role = params.role ?? "main";
+        if (!isModelRole(role)) {
+          throw new WebSocketRpcError(
+            "BAD_REQUEST",
+            "Missing or invalid parameter: role",
+          );
+        }
+        const effort = params.effort;
+        if (!isReasoningEffort(effort)) {
+          throw new WebSocketRpcError(
+            "BAD_REQUEST",
+            "Missing or invalid parameter: effort",
+          );
+        }
+        try {
+          return await this.options.profileBridge.setProfileEffort(
+            profileId,
+            role,
+            effort,
+          );
+        } catch (error) {
+          throw asModelSettingsRefusal(error);
+        }
       }
       case "skills:reload": {
         if (!this.options.skillBridge?.reload) {
@@ -1749,7 +1819,32 @@ export class WebSocketGatewayAdapter {
           );
         }
         const settings = this.readObjectParam(params, "settings");
-        return await this.options.settingsBridge.setSettings(settings);
+        try {
+          return await this.options.settingsBridge.setSettings(settings);
+        } catch (error) {
+          throw asModelSettingsRefusal(error);
+        }
+      }
+      case "settings:changeModels": {
+        // the one way to change the model settings, as the window's settings:changeModels
+        if (!this.options.settingsBridge?.changeModels) {
+          throw new WebSocketRpcError(
+            "METHOD_NOT_FOUND",
+            "settings:changeModels is not available on this websocket gateway.",
+          );
+        }
+        const change = parseModelSettingsChange(params.change);
+        if (!change) {
+          throw new WebSocketRpcError(
+            "BAD_REQUEST",
+            "Missing or invalid parameter: change",
+          );
+        }
+        try {
+          return await this.options.settingsBridge.changeModels(change);
+        } catch (error) {
+          throw asModelSettingsRefusal(error);
+        }
       }
       case "settings:getCommandPolicyLists": {
         if (!this.options.commandPolicyBridge?.getLists) {

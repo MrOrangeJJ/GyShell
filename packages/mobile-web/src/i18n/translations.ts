@@ -71,6 +71,19 @@ export const mobileTranslations: Record<MobileLocale, MobileTranslations> = {
       steerHint:
         "Your message will be queued and inserted into the running task.",
       selectProfile: "Select profile",
+      selectEffort: "Select effort",
+      effortLevels: {
+        off: "Off",
+        minimal: "Min",
+        low: "Low",
+        medium: "Medium",
+        high: "High",
+        xhigh: "XHigh",
+        max: "Max",
+      },
+      effortTooltipGlobal: "Effort for every call",
+      effortTooltipComposable:
+        "Effort of the global model. Set other roles on the profile card.",
     },
     sessionBrowser: {
       searchPlaceholder: "Search sessions",
@@ -327,6 +340,18 @@ export const mobileTranslations: Record<MobileLocale, MobileTranslations> = {
       mentionTerminal: "终端",
       steerHint: "你的消息将排队并插入到正在运行的任务中。",
       selectProfile: "选择 Profile",
+      selectEffort: "选择强度",
+      effortLevels: {
+        off: "关闭",
+        minimal: "极低",
+        low: "低",
+        medium: "中",
+        high: "高",
+        xhigh: "超高",
+        max: "最高",
+      },
+      effortTooltipGlobal: "每一次调用的强度",
+      effortTooltipComposable: "全局模型的强度。其他角色请在 Profile 卡片上设置。",
     },
     sessionBrowser: {
       searchPlaceholder: "搜索会话",

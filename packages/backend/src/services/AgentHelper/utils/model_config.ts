@@ -1,24 +1,10 @@
-import { ChatOpenAI } from '@langchain/openai'
-import type { BackendSettings, ModelDefinition } from '../../../types'
-import { createOpenAIClientConfiguration } from '../../openaiRequestParameters'
+import { DEFAULT_MODEL_MAX_TOKENS, modelImageInputSupport, type ModelImageInputSource } from '@gyshell/shared'
+import type { BackendSettings } from '../../../types'
 import { resolveBuiltInToolCapabilityName } from '../tool_capabilities'
 import { BUILTIN_TOOL_INFO } from '../builtInToolMetadata'
 
-export function createChatModel(item: ModelDefinition, temperature: number): ChatOpenAI {
-  return new ChatOpenAI({
-    model: item.model,
-    apiKey: item.apiKey,
-    configuration: createOpenAIClientConfiguration(item),
-    __includeRawResponse: true,
-    temperature,
-    maxRetries: 0,
-    modelKwargs: {}
-  })
-}
-
 export function getMaxTokensForModel(modelName: string, settings: BackendSettings | null): number {
-  const DEFAULT_MAX_TOKENS = 200000
-  if (!settings || !modelName || modelName === 'unknown') return DEFAULT_MAX_TOKENS
+  if (!settings || !modelName || modelName === 'unknown') return DEFAULT_MODEL_MAX_TOKENS
 
   const modelItem = settings.models.items.find((m) => m.model === modelName)
   if (typeof modelItem?.maxTokens === 'number') return modelItem.maxTokens
@@ -26,16 +12,15 @@ export function getMaxTokensForModel(modelName: string, settings: BackendSetting
   const modelItemByName = settings.models.items.find((m) => m.name === modelName)
   if (typeof modelItemByName?.maxTokens === 'number') return modelItemByName.maxTokens
 
-  return DEFAULT_MAX_TOKENS
+  return DEFAULT_MODEL_MAX_TOKENS
 }
 
-export function computeReadFileSupport(
-  ...profiles: Array<ModelDefinition['profile'] | undefined>
-): { image: boolean } {
-  const image = profiles
-    .filter((profile) => profile !== undefined)
-    .every((profile) => profile?.imageInputs === true)
-  return { image }
+/**
+ * read_file image support of the models a profile binds: images are offered only when no bound model refuses them
+ * (modelImageInputSupport: each model's images switch; a model without one does not restrict).
+ */
+export function computeReadFileSupportForModels(models: readonly ModelImageInputSource[]): { image: boolean } {
+  return { image: models.every((model) => modelImageInputSupport(model) !== false) }
 }
 
 export function getEnabledBuiltInTools(allTools: any[], enabledMap: Record<string, boolean>) {

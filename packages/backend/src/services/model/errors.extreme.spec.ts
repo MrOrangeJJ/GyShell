@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { isAbortError, isContextWindowExceededError } from '../AgentHelper/utils/runtime'
+import { isAbortError, isContextWindowExceededError } from '../llmCore/error_predicates'
 import { CallPolicyError } from './callPolicy'
 import type { ErrorClassification, ErrorContext, ErrorKind } from './contracts'
 import {
@@ -201,7 +201,7 @@ runCase('empty responses, LangChain retry stamps and unknown errors', () => {
   const stampedFalse = new Error('weird')
   Object.defineProperty(stampedFalse, Symbol.for('langchain.errors.retryable'), { value: false })
   assert.deepEqual([classify(stampedFalse).kind, classify(stampedFalse).retryable], ['unknown', false])
-  // unknown errors stay retryable, as before the gate
+  // unknown errors are retryable
   assert.deepEqual([classify(new TypeError('x is not a function')).kind, classify(new TypeError('x')).retryable], ['unknown', true])
 })
 
@@ -275,7 +275,7 @@ runCase('a ModelCallError keeps its own classification', () => {
   assert.equal(classify(error, { stage: 'streaming' }), own)
 })
 
-runCase('legacy helpers keep working on gate errors', () => {
+runCase('the error predicates see through gate errors', () => {
   const origin = { role: 'main' as const, callSite: 'compaction' as const, callId: 'c1' }
   const cancelled = new ModelCallCancelledError('caller_abort', 'streaming', origin)
   assert.equal(isAbortError(cancelled), true)

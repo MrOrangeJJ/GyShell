@@ -6,7 +6,15 @@ import {
   consumeMentionBackspace,
   type MentionOption,
 } from "../../lib/mentions";
-import type { GatewayProfileSummary } from "../../types";
+import {
+  reasoningLevelLabel,
+  type ProfileSummary,
+  type ReasoningEffort,
+} from "@gyshell/shared";
+import {
+  profileEffortSelect,
+  profileEffortToStore,
+} from "../../hooks/mobileControllerHelpers";
 import { MentionSuggestions } from "./MentionSuggestions";
 
 interface ComposerBarProps {
@@ -27,11 +35,12 @@ interface ComposerBarProps {
   onStop: () => void;
   canSend: boolean;
   isRunning: boolean;
-  profiles: GatewayProfileSummary[];
+  profiles: ProfileSummary[];
   activeProfileId: string;
   lockedProfileId: string | null;
   tokenUsagePercent: number | null;
   onUpdateProfile: (profileId: string) => void;
+  onUpdateProfileEffort: (profileId: string, effort: ReasoningEffort) => void;
   mentionOptions: MentionOption[];
   onPickMention: (option: MentionOption) => void;
 }
@@ -54,6 +63,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   lockedProfileId,
   tokenUsagePercent,
   onUpdateProfile,
+  onUpdateProfileEffort,
   mentionOptions,
   onPickMention,
 }) => {
@@ -86,6 +96,13 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   const profileLocked = Boolean(isRunning && lockedProfileId);
   const profileValue =
     lockedProfileId || activeProfileId || profiles[0]?.id || "";
+  // effort switch (as the window's): the shown profile's main effort; hidden without one, locked with the profile
+  const shownProfile = profiles.find((profile) => profile.id === profileValue);
+  const effortSelect = profileEffortSelect(shownProfile);
+  const effortTooltip =
+    shownProfile?.kind === "global"
+      ? t.composer.effortTooltipGlobal
+      : t.composer.effortTooltipComposable;
 
   return (
     <footer className="composer-modern">
@@ -201,6 +218,36 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
               ))}
             </select>
           </div>
+          {shownProfile && effortSelect ? (
+            <div
+              className={`composer-effort-selector ${profileLocked ? "locked" : ""}`}
+              title={effortTooltip}
+            >
+              <select
+                aria-label={t.composer.selectEffort}
+                title={effortTooltip}
+                value={effortSelect.value}
+                disabled={profileLocked}
+                onChange={(event) => {
+                  const effort = profileEffortToStore(
+                    effortSelect,
+                    event.target.value,
+                  );
+                  if (effort) onUpdateProfileEffort(shownProfile.id, effort);
+                }}
+              >
+                {effortSelect.options.map((level) => (
+                  <option key={level} value={level}>
+                    {reasoningLevelLabel(
+                      effortSelect.names,
+                      level,
+                      t.composer.effortLevels,
+                    )}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
           {tokenUsagePercent !== null ? (
             <span className="composer-token-label">{tokenUsagePercent}%</span>
           ) : null}

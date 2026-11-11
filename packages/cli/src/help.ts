@@ -38,6 +38,8 @@ Commands:
   terminal close    --terminal-id <id>
 
   profile list | profile use --profile-id <id>
+  profile effort --level off|minimal|low|medium|high|xhigh|max [--profile-id <id>]
+                 [--role main|action|thinking|compaction]
   skill list | skill reload | skill enable|disable --name <name>
   tool list | tool reload
   tool enable --kind mcp|built-in --name <name> [--ack-experimental-risk]
@@ -49,7 +51,10 @@ Commands:
   policy list
   policy add|delete --list allowlist|denylist|asklist --rule <rule>
   settings get [--include-secrets]
-  settings set (--json <object> | --file <path> | --stdin)
+  settings set (--json <object> | --file <path> | --stdin)   (refuses "models")
+  settings change-models (--json <change> | --file <path> | --stdin)
+                 one change: upsertModel, removeModel, upsertProfile, removeProfile,
+                 setActiveProfile or setProfileEffort
   rpc <method> [--params <object> | --file <path> | --stdin]
 
 Environment:

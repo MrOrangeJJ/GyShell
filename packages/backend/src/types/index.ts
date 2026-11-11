@@ -2,7 +2,13 @@ import type {
   CommandCaptureMetadata,
   CommandExecutionState,
   CommandOutputContractV1,
+  ModelApiType,
+  ModelCapabilityOverrides,
+  ModelDialectId,
+  ModelProfileKind,
+  ModelReasoning,
   ModelRequestParameters,
+  ProfileEfforts,
   TerminalConnectionCapabilities,
   TerminalConnectionStatus,
   TerminalConnectionStatusLine,
@@ -27,38 +33,42 @@ export interface ModelDefinition {
   apiKey?: string
   /** Optional override for Base URL */
   baseUrl?: string
-  /** Max tokens for context management */
+  /** Context window in tokens (context management; the model target's contextWindow) */
   maxTokens: number
+  /** API contract the endpoint speaks (settings v7). Items written before v7 are 'openai-chat'. */
+  apiType: ModelApiType
+  /** Provider id override. Absent = resolved from apiType + baseUrl (resolveModelEndpoint in @gyshell/shared). */
+  provider?: string
+  /** OpenAI Chat dialect override. Absent = resolved from the base URL host; 'none' turns dialect handling off. */
+  dialect?: ModelDialectId
+  /** Output token cap sent with each request. Absent = provider default (nothing sent). */
+  maxOutputTokens?: number
+  /**
+   * User capability switches. After settings normalization (v8) `imageInput` is always set (`allowed` / `forbidden`).
+   */
+  capabilities?: ModelCapabilityOverrides
+  /** Reasoning levels the model offers (settings v8). Absent = not a reasoning model: no reasoning field is sent. */
+  reasoning?: ModelReasoning
   /** Optional OpenAI-compatible request body overrides applied to every POST request */
   requestParameters?: ModelRequestParameters
-  /** Structured output mode: auto probe or manual override */
-  structuredOutputMode?: 'auto' | 'on' | 'off'
-  /** Whether this model supports OpenAI JSON Schema structured output */
-  supportsStructuredOutput: boolean
-  /** Whether this model accepts object-style tool_choice payloads */
-  supportsObjectToolChoice: boolean
-  /** Cached capability profile detected by backend */
-  profile?: {
-    imageInputs?: boolean
-    textOutputs?: boolean
-    testedAt?: number
-    ok?: boolean
-    error?: string
-  }
 }
 
 export interface ModelProfile {
   id: string
   name: string
   /**
-   * Current app only uses one model (global).
-   * We keep this structure to support multi-model agents in the future.
+   * `global`: the global model serves every call at one effort. `composable`: each role may name a model and an
+   * effort of its own. Settings normalization works it out for a profile stored without one (settings v8).
    */
+  kind: ModelProfileKind
+  /** Model of the main role, and of every role that names none */
   globalModelId: string
-  // reserved for future:
+  /** composable only (normalization drops them on a global profile) */
   actionModelId?: string
   thinkingModelId?: string
   compactionModelId?: string
+  /** Effort chosen per role; a global profile stores only `main`. A role without one uses its model's default. */
+  efforts?: ProfileEfforts
 }
 
 export interface ExperimentalFlags {
@@ -185,7 +195,7 @@ export interface WsGatewaySettings {
 
 export interface BackendSettings {
   /** Settings schema version, used for migrations */
-  schemaVersion: 6
+  schemaVersion: 8
 
   /** Command policy mode */
   commandPolicyMode: CommandPolicyMode

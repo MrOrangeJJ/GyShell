@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { APIUserAbortError } from '@anthropic-ai/sdk'
-import { ChatAnthropic } from '@langchain/anthropic'
+import { APIUserAbortError, Anthropic } from '@anthropic-ai/sdk'
 import { ContextOverflowError } from '@langchain/core/errors'
 import { AIMessage, ChatMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import { z } from 'zod'
-import type { ModelReasoning, ReasoningEffort } from '@gyshell/shared'
+import type { ModelCapabilityStates, ModelReasoning, ModelRole, ReasoningEffort } from '@gyshell/shared'
 import type { ModelDefinition } from '../../../types'
 import { callThinks, resolveCallPolicy } from '../callPolicy'
 import { digestOf } from '../canonical'
-import type { CallSite, CapabilityMap, ModelRole, PreparedRequest, StreamDecoder, TargetIdentity, TurnResult } from '../contracts'
+import type { CallSite, PreparedRequest, StreamDecoder, TargetIdentity, TurnResult } from '../contracts'
 import { ModelGateError, classifyModelError } from '../errors'
 import { messageContentHash, validateSidecarDraft, type NativeSidecarRecord } from '../nativeSidecar'
 import { TargetProjectionError, computePrefixDigests, prepareForTarget, withNativeReplay } from '../prepareForTarget'
@@ -28,7 +27,6 @@ import {
   anthropicThinkingBudget,
   buildAnthropicBody,
   createAnthropicClient,
-  createAnthropicMessagesTransport,
   normalizeAnthropicUsage,
   projectAnthropicMessages
 } from './anthropicMessages'
@@ -45,7 +43,7 @@ const ADAPTIVE: ModelReasoning = { efforts: { off: null, low: 'low', high: 'high
 const BUDGET: ModelReasoning = { efforts: { off: null, high: 8000 }, defaultEffort: 'high' }
 const ALWAYS_THINKS: ModelReasoning = { efforts: { low: 'low', high: 'high' }, defaultEffort: 'high' }
 
-const target = (capabilities: Partial<CapabilityMap> = {}, overrides: Partial<TargetIdentity> = {}): TargetIdentity => {
+const target = (capabilities: Partial<ModelCapabilityStates> = {}, overrides: Partial<TargetIdentity> = {}): TargetIdentity => {
   const fields = {
     apiType: 'anthropic-messages' as const,
     provider: 'anthropic',
@@ -234,12 +232,14 @@ const isUnsupported = (pattern: RegExp) => (error: unknown) =>
 const STREAMING = { stage: 'streaming' as const, aborted: false }
 
 const fakeTransport = (events: readonly unknown[], bodies: Array<Record<string, unknown>> = [], signals: unknown[] = []) => ({
-  createStreamWithRetry: async (body: Record<string, unknown>, options: { signal?: AbortSignal }) => {
-    bodies.push(body)
-    signals.push(options.signal)
-    return (async function* () {
-      yield* events
-    })()
+  messages: {
+    create: async (body: Record<string, unknown>, options: { signal?: AbortSignal }) => {
+      bodies.push(body)
+      signals.push(options.signal)
+      return (async function* () {
+        yield* events
+      })()
+    }
   }
 })
 
@@ -567,7 +567,7 @@ const main = async () => {
     assert.ok(Object.isFrozen(REG))
     assert.equal(REG.apiType, 'anthropic-messages')
     assert.equal(REG.adapterVersion, ANTHROPIC_MESSAGES_ADAPTER_VERSION)
-    assert.equal(REG.createTransport, createAnthropicMessagesTransport)
+    assert.equal(REG.createTransport, createAnthropicClient)
     assert.deepEqual(REG.defaultCapabilities, {
       imageInput: 'unknown',
       midHistorySystem: 'unknown',
@@ -604,7 +604,7 @@ const main = async () => {
 
   await runCase('body: max_tokens, thinking and caching follow the target and the call site; no call sends a temperature', () => {
     const body = (t: TargetIdentity, options: PrepareOptions = {}) => buildAnthropicBody(prepare(history(), { t, ...options }))
-    const decisionBody = (capabilities: Partial<CapabilityMap>, reasoning?: ModelReasoning) =>
+    const decisionBody = (capabilities: Partial<ModelCapabilityStates>, reasoning?: ModelReasoning) =>
       buildAnthropicBody(decision(target(capabilities, reasoning ? { reasoning } : {}), [toolNamed('decide')]))
     const reasoned = (reasoning: ModelReasoning, overrides: Partial<TargetIdentity> = {}) => target({}, { reasoning, ...overrides })
     assert.equal(body(target({}, { maxOutputTokens: 4000 })).max_tokens, 4000, 'the definition cap wins')
@@ -626,7 +626,7 @@ const main = async () => {
     // a model that cannot turn thinking off thinks even when off is asked
     const always = body(reasoned(ALWAYS_THINKS), { effort: 'off' })
     assert.deepEqual([always.thinking, always.output_config], [{ type: 'adaptive', display: 'summarized' }, { effort: 'low' }])
-    // a number: a token budget clamped below max_tokens (pi: min(v, max_tokens - 1024), 1024 when that leaves none)
+    // a number: a token budget clamped below max_tokens (min(v, max_tokens - 1024), 1024 when that leaves none)
     assert.deepEqual(body(reasoned(BUDGET, { maxOutputTokens: 4000 })).thinking, { type: 'enabled', budget_tokens: 2976, display: 'summarized' })
     assert.deepEqual(body(reasoned(BUDGET, { maxOutputTokens: 16384 })).thinking, { type: 'enabled', budget_tokens: 8000, display: 'summarized' })
     assert.deepEqual(body(reasoned(BUDGET, { maxOutputTokens: 1024 })).thinking, { type: 'enabled', budget_tokens: 1024, display: 'summarized' })
@@ -770,13 +770,9 @@ const main = async () => {
       assert.equal(keyless.authToken, null, 'ANTHROPIC_AUTH_TOKEN is never read')
       assert.equal(keyless.webhookKey, null, 'ANTHROPIC_WEBHOOK_SIGNING_KEY is never read')
       assert.equal(keyless.logLevel, 'warn', 'ANTHROPIC_LOG is never read (debug logging prints request headers)')
-      const transport = createAnthropicMessagesTransport(definitionFor(undefined, { apiKey: undefined, maxOutputTokens: 2048 }))
-      assert.ok(transport instanceof ChatAnthropic)
-      assert.equal(transport.apiUrl, ANTHROPIC_DEFAULT_BASE_URL, 'ANTHROPIC_API_URL is never read')
-      assert.equal(transport.apiKey, '', 'LangChain never falls back to ANTHROPIC_API_KEY')
-      assert.equal(transport.maxTokens, 2048)
-      assert.equal(transport.temperature, undefined, 'no temperature of its own: LangChain sends none')
-      assert.equal(transport.streaming, true)
+      const transport = REG.createTransport(definitionFor(undefined, { apiKey: undefined }))
+      assert.ok(transport instanceof Anthropic, 'the transport is the SDK client itself')
+      assert.deepEqual([transport.baseURL, transport.apiKey, transport.authToken, transport.maxRetries], [ANTHROPIC_DEFAULT_BASE_URL, '', null, 0])
     })
   })
 
@@ -806,7 +802,7 @@ const main = async () => {
       new AIMessage({ content: '', tool_calls: [call('c3', {})] }),
       new ToolMessage({ content: 'cloudy', tool_call_id: 'c3' })
     ]
-    const project = (midHistorySystem: CapabilityMap['midHistorySystem']) =>
+    const project = (midHistorySystem: ModelCapabilityStates['midHistorySystem']) =>
       projectAnthropicMessages({ messages, nativeReplay: [], target: target({ midHistorySystem }) })
     const before = JSON.stringify(messages)
     const wrapped = project('unknown')
@@ -1407,7 +1403,7 @@ const main = async () => {
       assert.deepEqual(projection.skipped.map((item) => item.reason), expected)
       assert.equal(JSON.stringify(buildAnthropicBody(withNativeReplay(p, projection.prepared.nativeReplay))).includes(SIGNATURE), false)
     }
-    const withTarget = (overrides: Partial<TargetIdentity>, capabilities: Partial<CapabilityMap> = {}) =>
+    const withTarget = (overrides: Partial<TargetIdentity>, capabilities: Partial<ModelCapabilityStates> = {}) =>
       prepare(followUp(r1), { t: target(capabilities, overrides) })
     check(withTarget({ model: 'claude-sonnet-4-5' }), [record], ['replay_key'])
     check(withTarget({ credentialRef: 'acct0002' }), [record], ['replay_key'])
@@ -1547,7 +1543,7 @@ const main = async () => {
     const chat = target({}, { apiType: 'openai-chat' })
     assert.deepEqual(names(chat, { ...policy, targetFingerprint: chat.targetFingerprint }), ['policy'])
     // temperature is not a capability: a sampling state left in stored capabilities (normalization drops it) refuses nothing
-    const legacy = target({ sampling: 'forbidden' } as unknown as Partial<CapabilityMap>)
+    const legacy = target({ sampling: 'forbidden' } as unknown as Partial<ModelCapabilityStates>)
     assert.deepEqual(names(legacy, policy), ['policy'], 'the policy of another target')
     assert.deepEqual(names(legacy, { ...policy, targetFingerprint: legacy.targetFingerprint }), [])
     const thinks = target({}, { reasoning: ALWAYS_THINKS })
@@ -1558,7 +1554,7 @@ const main = async () => {
 
   await runCase('transport shape checks fail as invalid_transport before any request; the signal reaches the transport', async () => {
     const p = prepare(history())
-    for (const transport of [null, {}, { stream() {} }, { createStreamWithRetry: 'x' }, { completionWithRetry: async () => [] }]) {
+    for (const transport of [null, 'x', {}, { stream() {} }, { messages: null }, { messages: { create: 'x' } }, { createStreamWithRetry: async () => [] }]) {
       assert.throws(() => REG.buildRequest({ prepared: p, transport }), isGateError('invalid_transport'))
     }
     const bodies: Array<Record<string, unknown>> = []
@@ -1574,12 +1570,12 @@ const main = async () => {
     assert.ok(REG.decodeStream(p) instanceof AnthropicStreamDecoder)
   })
 
-  await runCase('real ChatAnthropic: POST /v1/messages with the adapter body and one credential; the shell environment never leaks', async () => {
+  await runCase('real SDK client: POST /v1/messages with the adapter body and one credential; the shell environment never leaks', async () => {
     const events = turnEvents()
     await withEnv(HOSTILE_ENV, async () => {
       for (const suffix of ['', '/v1', '/v1/']) {
         await withServer([sse(events)], async (root, requests) => {
-          const transport = createAnthropicMessagesTransport(definitionFor(`${root}${suffix}`))
+          const transport = createAnthropicClient(definitionFor(`${root}${suffix}`))
           const p = prepare(history())
           const request = REG.buildRequest({ prepared: p, transport })
           const decoder = REG.decodeStream(p)
@@ -1599,7 +1595,7 @@ const main = async () => {
         })
       }
       await withServer([sse(events)], async (root, requests) => {
-        const transport = createAnthropicMessagesTransport(definitionFor(root, { apiKey: undefined }))
+        const transport = createAnthropicClient(definitionFor(root, { apiKey: undefined }))
         await drain(await REG.buildRequest({ prepared: prepare(history()), transport }).open())
         assert.equal(requests.length, 1, 'a keyless endpoint (a local proxy) is still called')
         for (const name of ['x-api-key', 'authorization', 'x-leak']) assert.equal(requests[0].headers[name], undefined, name)
@@ -1608,7 +1604,7 @@ const main = async () => {
     })
   })
 
-  await runCase('real ChatAnthropic: configured request parameters (a temperature too) apply; system, model, stream, tools, tool_choice and output_config.format stay', async () => {
+  await runCase('real SDK client: configured request parameters (a temperature too) apply; system, model, stream, tools, tool_choice and output_config.format stay', async () => {
     const requestParameters = {
       system: 'injected system',
       model: 'claude-opus-5',
@@ -1624,7 +1620,7 @@ const main = async () => {
       cache_control: { type: 'ephemeral', ttl: '1h' }
     }
     await withServer([sse(turnEvents()), sse(turnEvents({ blocks: [toolBlock(['{"done":true}'], 'toolu_d', 'decide')] }))], async (root, requests) => {
-      const transport = createAnthropicMessagesTransport(definitionFor(root, { requestParameters }))
+      const transport = createAnthropicClient(definitionFor(root, { requestParameters }))
       const p = prepare(history())
       await drain(await REG.buildRequest({ prepared: p, transport }).open())
       assert.deepEqual(requests[0].body, {
@@ -1650,7 +1646,26 @@ const main = async () => {
     })
   })
 
-  await runCase('real ChatAnthropic: one request per call; HTTP and in-stream errors classify by status and error type', async () => {
+  await runCase('real SDK client: a reasoning section owns thinking and output_config.effort', async () => {
+    const requestParameters = {
+      thinking: { type: 'enabled', budget_tokens: 1024 },
+      output_config: { effort: 'low', format: { type: 'json_schema', schema: { type: 'object' } } },
+      temperature: 1
+    }
+    await withServer([sse(turnEvents())], async (root, requests) => {
+      const definition = definitionFor(root, { requestParameters, reasoning: ADAPTIVE })
+      const transport = createAnthropicClient(definition)
+      const p = prepare(history(), { t: target({}, { reasoning: ADAPTIVE }) })
+      const runtime = buildAnthropicBody(p)
+      assert.notDeepEqual(runtime.thinking, requestParameters.thinking, 'GyShell sends its own thinking')
+      assert.deepEqual(runtime.output_config, { effort: 'high' }, 'and its own effort')
+      await drain(await REG.buildRequest({ prepared: p, transport }).open())
+      assert.deepEqual(requests[0].body, { ...runtime, temperature: 1 }, 'only the free parameter applies')
+      assert.equal(requests.length, 1)
+    })
+  })
+
+  await runCase('real SDK client: one request per call; HTTP and in-stream errors classify by status and error type', async () => {
     const httpCases: Array<[Responder, string, number, boolean]> = [
       [json(500, apiError('api_error', 'boom')), 'server', 500, true],
       [json(529, apiError('overloaded_error', 'Overloaded')), 'server', 529, true],
@@ -1664,7 +1679,7 @@ const main = async () => {
     ]
     for (const [responder, kind, status, retryable] of httpCases) {
       await withServer([responder], async (root, requests) => {
-        const transport = createAnthropicMessagesTransport(definitionFor(root))
+        const transport = createAnthropicClient(definitionFor(root))
         const error = await REG.buildRequest({ prepared: prepare(history()), transport })
           .open()
           .then(() => null, (caught: unknown) => caught)
@@ -1684,7 +1699,7 @@ const main = async () => {
     ] as const) {
       const message = type === 'invalid_request_error' ? 'prompt is too long: 201000 tokens > 200000 maximum' : 'stream failed'
       await withServer([sse([...turnEvents().slice(0, 3), apiError(type, message)])], async (root) => {
-        const transport = createAnthropicMessagesTransport(definitionFor(root))
+        const transport = createAnthropicClient(definitionFor(root))
         const p = prepare(history())
         const decoder = new AnthropicStreamDecoder(p)
         let caught: unknown
@@ -1744,7 +1759,7 @@ const main = async () => {
 
     await withServer([silent], async (root, requests) => {
       const controller = new AbortController()
-      const transport = createAnthropicMessagesTransport(definitionFor(root))
+      const transport = createAnthropicClient(definitionFor(root))
       const opened = REG.buildRequest({ prepared: prepare(history()), transport, signal: controller.signal }).open()
       await until(() => requests.length === 1, 'the request to arrive')
       controller.abort()
@@ -1754,7 +1769,7 @@ const main = async () => {
 
     await withServer([hold(partial)], async (root, requests) => {
       const controller = new AbortController()
-      const transport = createAnthropicMessagesTransport(definitionFor(root))
+      const transport = createAnthropicClient(definitionFor(root))
       const p = prepare(history())
       const request = REG.buildRequest({ prepared: p, transport, signal: controller.signal })
       const decoder = REG.decodeStream(p) as AnthropicStreamDecoder
@@ -1774,7 +1789,7 @@ const main = async () => {
 
     await withServer([hold(partial)], async (root, requests) => {
       const controller = new AbortController()
-      const transport = createAnthropicMessagesTransport(definitionFor(root))
+      const transport = createAnthropicClient(definitionFor(root))
       const deciding = REG.invokeDecision(
         { prepared: decision(target(), [toolNamed('decide')]), transport, signal: controller.signal },
         { schema: z.object({ done: z.boolean() }), decisionName: 'task_completion', toolName: 'decide' }
@@ -1829,7 +1844,7 @@ const main = async () => {
     const realTurn = async (responder: Responder) => {
       const turns: Array<{ result: TurnResult; decoder: AnthropicStreamDecoder }> = []
       await withServer([responder], async (root, requests) => {
-        const transport = createAnthropicMessagesTransport(definitionFor(root))
+        const transport = createAnthropicClient(definitionFor(root))
         const p = prepare(history())
         const request = REG.buildRequest({ prepared: p, transport })
         const decoder = REG.decodeStream(p) as AnthropicStreamDecoder

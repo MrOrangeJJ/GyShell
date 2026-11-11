@@ -479,7 +479,7 @@ runCase('negative control: the request model catches a conversion that changes w
 
 runCase('reasoning: only the upgrade step moves raw keys; a usable section is kept; an invalid one is replaced', () => {
   const raw = { id: 'm', name: 'm', model: 'm', baseUrl: URLS.none, maxTokens: 1000, requestParameters: { reasoning_effort: 'low' } }
-  // a v8 file: raw keys stay free without a section (plan 3.4)
+  // a v8 file: raw keys stay free without a section
   const current = migrateBackendSettings({ schemaVersion: 8, models: { items: [raw], profiles: [], activeProfileId: '' } }).models.items[0]
   assert.equal(current.reasoning, undefined)
   assert.deepEqual(current.requestParameters, { reasoning_effort: 'low' })
@@ -702,7 +702,7 @@ runCase('every write path stores v8 shapes: settings:set, model and profile chan
       const entry = stored.models.items.find((candidate: Json) => candidate.id === id)
       for (const field of PRE_V8_MODEL_FIELDS) assert.equal(field in entry, false, `${id}.${field}`)
       assert.equal(entry.capabilities.imageInput, 'forbidden', `${id}: its probe saw no images`)
-      // a write is not an upgrade: the raw thinking parameter stays raw (plan 3.4)
+      // a write is not an upgrade: the raw thinking parameter stays raw
       assert.deepEqual(entry.requestParameters, { thinking: { type: 'disabled' } })
       assert.equal(entry.reasoning, undefined)
     }
@@ -912,7 +912,7 @@ runCase('headless upgrade: one byte-exact backup of the older file, none on the 
   withDataDir('fresh', (dir) => {
     quietly(() => new NodeSettingsService(dir))
     assert.deepEqual(backupsIn(dir), [], 'a fresh install has nothing to keep')
-    assert.equal(backupSettingsFileBeforeUpgrade(path.join(dir, 'missing.json'), undefined, 8), undefined)
+    assert.equal(backupSettingsFileBeforeUpgrade(path.join(dir, 'missing.json'), {}, 8), undefined)
   })
 })
 
@@ -963,9 +963,10 @@ runCase('a failed backup does not stop the upgrade; a file that cannot be moved 
   })
 })
 
-runCase('desktop order: the backup is taken from the bytes on disk before the store rewrites the file', () => {
-  // ElectronAppSettingsMigration.run(): backupSettingsFileBeforeUpgrade(file, parsed) then `new Store` (conf writes
-  // defaults merged with the file at construction) and the migrated store. Modelled with the same calls on a file.
+runCase('desktop order (modelled): the backup keeps the bytes on disk; a file that does not parse is not copied', () => {
+  // ElectronAppSettingsMigration.run() calls backupSettingsFileBeforeUpgrade(file, parsed or undefined), then
+  // `new Store` (conf writes defaults merged with the file at construction) and the migrated store. Modelled here
+  // with the same calls on a file (the migration needs Electron).
   withDataDir('desktop', (dir) => {
     const file = path.join(dir, 'gyshell-backend-settings.json')
     const original = JSON.stringify(store200(), null, '\t')
@@ -975,11 +976,14 @@ runCase('desktop order: the backup is taken from the bytes on disk before the st
     fs.writeFileSync(file, json(migrateBackendSettings(JSON.parse(fs.readFileSync(file, 'utf8')))))
     assert.ok(backup)
     assert.equal(fs.readFileSync(backup!, 'utf8'), original)
-    // a file that cannot be parsed is read as schema 0: it is copied too, before the store refuses it
+    assert.equal(backupsIn(dir).length, 1)
+    // the desktop store refuses a file that does not parse and leaves it as it is: starting again must not copy it
+    // again and again
     fs.writeFileSync(file, '{ broken', 'utf8')
-    const broken = quietly(() => backupSettingsFileBeforeUpgrade(file, undefined, BACKEND_SETTINGS_SCHEMA_VERSION)).result
-    assert.equal(fs.readFileSync(broken!, 'utf8'), '{ broken')
-    assert.equal(backupsIn(dir).length, 2)
+    for (let start = 0; start < 2; start += 1) {
+      assert.equal(backupSettingsFileBeforeUpgrade(file, undefined, BACKEND_SETTINGS_SCHEMA_VERSION), undefined)
+    }
+    assert.equal(backupsIn(dir).length, 1)
   })
 })
 

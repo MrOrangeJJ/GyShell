@@ -35,10 +35,12 @@ const normalizeProgressBounds = (
   };
 };
 
-const buildFinalizingMessage = (detectedLegacy: boolean): string =>
-  detectedLegacy
+const buildFinalizingMessage = (state: HistoryMigrationState): string =>
+  state.detectedLegacy
     ? "Conversation history migration finished. Finishing application startup."
-    : "History storage is ready. Finishing application startup.";
+    : state.upgrading
+      ? "Conversation history upgrade finished. Finishing application startup."
+      : "History storage is ready. Finishing application startup.";
 
 export const INITIAL_HISTORY_STARTUP_STATE: HistoryMigrationState = {
   status: "idle",
@@ -46,6 +48,7 @@ export const INITIAL_HISTORY_STARTUP_STATE: HistoryMigrationState = {
   active: false,
   blocking: true,
   detectedLegacy: false,
+  upgrading: false,
   phase: "idle",
   title: "Preparing history storage",
   message: "Checking stored conversations.",
@@ -82,7 +85,7 @@ export const normalizeHistoryMigrationStateForStartupBarrier = (
       blocking: true,
       phase: "finalizing",
       title: STARTUP_PREPARATION_TITLE,
-      message: buildFinalizingMessage(state.detectedLegacy),
+      message: buildFinalizingMessage(state),
       error: undefined,
     };
   }
@@ -115,7 +118,9 @@ export const buildReadyHistoryStartupState = (
     title: "History storage ready",
     message: state.detectedLegacy
       ? "Conversation history migration finished."
-      : "History storage is ready.",
+      : state.upgrading
+        ? "Conversation history upgrade finished."
+        : "History storage is ready.",
     error: undefined,
   };
 };

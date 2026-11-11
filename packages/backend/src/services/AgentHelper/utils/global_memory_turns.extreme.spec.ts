@@ -32,6 +32,10 @@ import {
   needsGlobalMemoryMessage,
   readGlobalMemoryDigest,
 } from "./global_memory_message";
+import {
+  findCompactionInsertionIndexAfterLatestMarker,
+  findProtectedNormalRoundCutIndex,
+} from "./compaction_plan";
 
 // The agent run with a byte-stable system prompt and memory as its own message, end to
 // end through AgentService_v2, the model gate and the SQLite transcript.
@@ -418,8 +422,8 @@ const run = async (): Promise<void> => {
         user("three", "r3"),
         ai("c", "ra3"),
       ];
-      assert.equal(agent.findProtectedNormalRoundCutIndex(roundsWithMemoryLate, 1), 3);
-      assert.equal(agent.findCompactionInsertionIndexAfterLatestMarker(roundsWithMemoryLate), 3);
+      assert.equal(findProtectedNormalRoundCutIndex(roundsWithMemoryLate, 1), 3);
+      assert.equal(findCompactionInsertionIndexAfterLatestMarker(roundsWithMemoryLate), 3);
       const candidate = agent.buildCompactionCandidate({
         messages,
         insertionIndex: 4,
@@ -439,7 +443,7 @@ const run = async (): Promise<void> => {
       assert.deepEqual(runtime.map((message) => (message as any).additional_kwargs._gyshellMessageId).slice(0, 1), [GYSHELL_SYSTEM_PROMPT_MESSAGE_ID]);
       assert.equal(shapeOf(runtime), "shmuaua");
       assert.equal(needsGlobalMemoryMessage(runtime, alpha.digest), false);
-      assert.equal(agent.findCompactionInsertionIndexAfterLatestMarker(runtime), -1, "two protected rounds remain");
+      assert.equal(findCompactionInsertionIndexAfterLatestMarker(runtime), -1, "two protected rounds remain");
 
       // token-budget cuts over many turns, each with a memory message before its input
       const long: BaseMessage[] = [messages[0]];

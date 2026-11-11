@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict'
-import { REASONING_EFFORTS, clampReasoningEffort, type ModelReasoning, type ReasoningEffort } from '@gyshell/shared'
+import {
+  MODEL_CAPABILITY_NAMES,
+  MODEL_CAPABILITY_STATES,
+  MODEL_ROLES,
+  REASONING_EFFORTS,
+  clampReasoningEffort,
+  type ModelCapabilityStates,
+  type ModelReasoning,
+  type ModelRole,
+  type ReasoningEffort
+} from '@gyshell/shared'
 import { OPENAI_CHAT_DESCRIPTOR } from './adapters/openaiChat'
 import {
   CALL_SITE_SPECS,
@@ -9,23 +19,14 @@ import {
   resolveCallPolicy
 } from './callPolicy'
 import { digestOf } from './canonical'
-import {
-  CALL_SITES,
-  CAPABILITY_NAMES,
-  CAPABILITY_STATES,
-  MODEL_ROLES,
-  type CallSite,
-  type CapabilityMap,
-  type ModelRole,
-  type TargetIdentity
-} from './contracts'
+import { CALL_SITES, type CallSite, type TargetIdentity } from './contracts'
 
 const runCase = (name: string, fn: () => void): void => {
   fn()
   console.log(`PASS ${name}`)
 }
 
-const target = (capabilities: Partial<CapabilityMap> = {}, reasoning?: ModelReasoning): TargetIdentity => {
+const target = (capabilities: Partial<ModelCapabilityStates> = {}, reasoning?: ModelReasoning): TargetIdentity => {
   const fields = {
     ...(reasoning ? { reasoning } : {}),
     apiType: 'openai-chat' as const,
@@ -78,8 +79,8 @@ runCase('no call sends a temperature of its own: no policy has one, on any targe
         // a hand-built target with a leftover `sampling` state (allowed/required once sent a temperature; a resolved
         // target never has one, resolveCapabilities keeps the known names only, see registry spec): it changes
         // nothing but the target fingerprint
-        for (const sampling of CAPABILITY_STATES) {
-          const stale = target({ sampling } as Partial<CapabilityMap>, section)
+        for (const sampling of MODEL_CAPABILITY_STATES) {
+          const stale = target({ sampling } as Partial<ModelCapabilityStates>, section)
           const policy = resolveCallPolicy({ ...combo, effort, target: stale })
           assert.equal('temperature' in policy, false, `${label} sampling=${sampling}`)
           assert.deepEqual(policy, { ...plain, targetFingerprint: stale.targetFingerprint }, `${label} sampling=${sampling}`)
@@ -94,8 +95,8 @@ runCase('no call sends a temperature of its own: no policy has one, on any targe
 runCase('every decision is one plain tool call and a free-form call carries the session tools, on every capability state', () => {
   for (const combo of combinations()) {
     const kind = CALL_SITE_SPECS[combo.callSite].kind
-    for (const name of CAPABILITY_NAMES) {
-      for (const state of CAPABILITY_STATES) {
+    for (const name of MODEL_CAPABILITY_NAMES) {
+      for (const state of MODEL_CAPABILITY_STATES) {
         const policy = resolveCallPolicy({ ...combo, target: target({ [name]: state }) })
         assert.equal(policy.tools, kind === 'free_form' ? 'session' : 'decision', `${combo.callSite} ${name}=${state}`)
         // nothing else describes how a call answers: no output format, no forced tool
@@ -107,7 +108,7 @@ runCase('every decision is one plain tool call and a free-form call carries the 
       }
     }
   }
-  // as in 2.0.0: the main turn is the only free-form call; every other call site is a decision
+  // the main turn is the only free-form call; every other call site is a decision
   assert.deepEqual(
     CALL_SITES.filter((callSite) => CALL_SITE_SPECS[callSite].kind === 'free_form'),
     ['main_turn']
@@ -126,7 +127,7 @@ function* reasoningSections(): Generator<ModelReasoning> {
 runCase('reasoning: none without a section, whatever effort is asked; the reasoning switches change nothing', () => {
   for (const combo of combinations()) {
     for (const effort of [undefined, ...REASONING_EFFORTS]) {
-      for (const state of CAPABILITY_STATES) {
+      for (const state of MODEL_CAPABILITY_STATES) {
         const policy = resolveCallPolicy({ ...combo, effort, target: target({ nativeReasoningReplay: state }) })
         assert.equal(policy.reasoning, null, `${combo.callSite} ${effort} ${state}`)
         assert.equal(callThinks(policy), false)
@@ -153,7 +154,7 @@ runCase('reasoning: the requested effort (else the model default) clamped to the
     }
   }
   assert.ok(cases > 30000, `${cases} cases`)
-  // pi's table: xhigh with high/max offered gives max; with only low offered, low
+  // the clamp table: xhigh with high/max offered gives max; with only low offered, low
   const at = (efforts: ModelReasoning['efforts'], effort: ReasoningEffort) =>
     resolveCallPolicy({
       callSite: 'main_turn',

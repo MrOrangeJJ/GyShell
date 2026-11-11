@@ -1,4 +1,8 @@
-import { getStreamToolCallIntegrityError } from './utils/streamed_tool_call_integrity'
+import { INVALID_TOOL_CALL_NAME, preserveOpaqueNonBlankString, type ModelToolCall } from '../llmCore/tool_call_repair'
+import { getStreamToolCallIntegrityError } from '../llmCore/streamed_tool_call_integrity'
+
+export { normalizeToolCallIds, normalizeToolCallNames } from '../llmCore/tool_call_repair'
+export type { ModelToolCall } from '../llmCore/tool_call_repair'
 
 export type ToolCallExecutionStatus =
   | 'completed'
@@ -6,13 +10,6 @@ export type ToolCallExecutionStatus =
   | 'not_executed'
   | 'cancelled'
   | 'unknown_outcome'
-
-export interface ModelToolCall {
-  id?: string
-  name?: string
-  args?: unknown
-  [key: string]: unknown
-}
 
 export interface ToolCallExecutionMetadata {
   ordinal: number
@@ -106,23 +103,6 @@ export interface PlannedToolCall extends ModelToolCall {
   _gyshellExecution: ToolCallExecutionMetadata
 }
 
-export interface ToolCallIdRepair {
-  ordinal: number
-  previousId: string | null
-  repairedId: string
-  reason: 'empty' | 'duplicate'
-}
-
-export interface NormalizeToolCallIdsResult {
-  toolCalls: ModelToolCall[]
-  repairs: ToolCallIdRepair[]
-}
-
-export interface NormalizeToolCallNamesResult {
-  toolCalls: ModelToolCall[]
-  repairedOrdinals: number[]
-}
-
 export interface ToolBatchPlanningEnvironment {
   isToolEnabled(toolName: string): boolean
   isMcpTool(toolName: string): boolean
@@ -180,16 +160,11 @@ const TERMINAL_MUTATION_TOOL_NAMES = new Set([
   'copy_between_tabs'
 ])
 const MAX_PARALLEL_TOOL_CALLS = 4
-export const INVALID_TOOL_CALL_NAME = 'gyshell_invalid_tool_call'
 
 function normalizeNonEmptyString(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const normalized = value.trim()
   return normalized.length > 0 ? normalized : null
-}
-
-function preserveOpaqueNonBlankString(value: unknown): string | null {
-  return typeof value === 'string' && value.trim().length > 0 ? value : null
 }
 
 function parseArgs(args: unknown): Record<string, unknown> {
@@ -387,64 +362,6 @@ function planCrossMachineExecParallelGroups(
     assignParallelGroup(group, environment)
     if (group.length === 0) index += 1
   }
-}
-
-/**
- * Repair only protocol-invalid ids. Existing non-empty, unique ids are never
- * changed or removed.
- */
-export function normalizeToolCallIds(
-  toolCalls: ModelToolCall[],
-  createId: () => string
-): NormalizeToolCallIdsResult {
-  const reservedIds = new Set(
-    toolCalls
-      .map((call) => preserveOpaqueNonBlankString(call.id))
-      .filter((id): id is string => id !== null)
-  )
-  const seenIds = new Set<string>()
-  const repairs: ToolCallIdRepair[] = []
-  const normalized = toolCalls.map((toolCall, ordinal) => {
-    // Tool-call ids are opaque protocol values. Preserve every non-empty id
-    // byte-for-byte; trimming here can both corrupt an id and invent a duplicate.
-    const existingId = preserveOpaqueNonBlankString(toolCall.id)
-    if (existingId && !seenIds.has(existingId)) {
-      seenIds.add(existingId)
-      return { ...toolCall, id: existingId }
-    }
-
-    let repairedId = ''
-    do {
-      repairedId = `gyshell_repaired_${createId()}`
-    } while (reservedIds.has(repairedId) || seenIds.has(repairedId))
-    reservedIds.add(repairedId)
-    seenIds.add(repairedId)
-    repairs.push({
-      ordinal,
-      previousId: existingId,
-      repairedId,
-      reason: existingId ? 'duplicate' : 'empty'
-    })
-    return { ...toolCall, id: repairedId }
-  })
-
-  return { toolCalls: normalized, repairs }
-}
-
-/** Repair only missing/blank function names so the stored assistant message is
- * serializable while retaining the original call id and ordinal. */
-export function normalizeToolCallNames(
-  toolCalls: ModelToolCall[]
-): NormalizeToolCallNamesResult {
-  const repairedOrdinals: number[] = []
-  const normalized = toolCalls.map((toolCall, ordinal) => {
-    if (typeof toolCall.name === 'string' && toolCall.name.trim().length > 0) {
-      return toolCall
-    }
-    repairedOrdinals.push(ordinal)
-    return { ...toolCall, name: INVALID_TOOL_CALL_NAME }
-  })
-  return { toolCalls: normalized, repairedOrdinals }
 }
 
 /**

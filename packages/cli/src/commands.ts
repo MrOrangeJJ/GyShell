@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { readOpaqueNonBlankWellFormedString } from "@gyshell/shared";
+import {
+  MODEL_ROLES,
+  readOpaqueNonBlankWellFormedString,
+  REASONING_EFFORTS,
+} from "@gyshell/shared";
 import {
   assertAllowedFlags,
   enumFlag,
@@ -13,8 +17,8 @@ import {
   sessionIdFlag,
   terminalIdFlag,
 } from "./arguments";
-import { CliUsageError } from "./errors";
-import { readJsonSource, readTextSource } from "./io";
+import { CliError, CliUsageError } from "./errors";
+import { invalidJsonMessage, readJsonSource, readTextSource } from "./io";
 import { buildSavedSshConfig } from "./ssh-config";
 import type {
   CliIo,
@@ -119,6 +123,10 @@ const COMMANDS: Record<string, CommandDefinition> = {
   "terminal.close": { flags: ["terminal-id"], handler: terminalClose },
   "profile.list": { flags: [], handler: profileList },
   "profile.use": { flags: ["profile-id"], handler: profileUse },
+  "profile.effort": {
+    flags: ["level", "profile-id", "role"],
+    handler: profileEffort,
+  },
   "skill.list": { flags: [], handler: skillList },
   "skill.reload": { flags: [], handler: skillReload },
   "skill.enable": { flags: ["name"], handler: skillEnable },
@@ -151,6 +159,10 @@ const COMMANDS: Record<string, CommandDefinition> = {
   "policy.delete": { flags: ["list", "rule"], handler: policyDelete },
   "settings.get": { flags: ["include-secrets"], handler: settingsGet },
   "settings.set": { flags: ["json", "file", "stdin"], handler: settingsSet },
+  "settings.change-models": {
+    flags: ["json", "file", "stdin"],
+    handler: settingsChangeModels,
+  },
   rpc: { flags: ["params", "file", "stdin"], handler: rawRpc },
 };
 
@@ -198,6 +210,7 @@ const REQUIRED_FLAGS_BY_COMMAND: Record<string, string[]> = {
   "terminal.reconnect": ["terminal-id"],
   "terminal.close": ["terminal-id"],
   "profile.use": ["profile-id"],
+  "profile.effort": ["level"],
   "skill.enable": ["name"],
   "skill.disable": ["name"],
   "tool.enable": ["kind", "name"],
@@ -218,6 +231,12 @@ function validateCommandOptions(command: string, args: ParsedArguments): void {
     } else {
       requiredFlag(args, name);
     }
+  }
+
+  if (command === "profile.effort") {
+    enumFlag(args, "level", REASONING_EFFORTS);
+    enumFlag(args, "role", MODEL_ROLES, "main");
+    if (hasFlag(args, "profile-id")) requiredFlag(args, "profile-id");
   }
 
   if (command === "chat.send") {
@@ -346,6 +365,12 @@ function validateCommandOptions(command: string, args: ParsedArguments): void {
     return;
   }
 
+  if (command === "settings.change-models") {
+    validateInputSources(args, ["json", "file"], false, true, "Model settings change");
+    validateJsonFlag(args, "json", "Model settings change");
+    return;
+  }
+
   if (command === "rpc") {
     validateInputSources(args, ["params", "file"], false, false, "RPC params");
     validateJsonFlag(args, "params", "RPC params");
@@ -388,14 +413,14 @@ function validateJsonFlag(
 ): void {
   const raw = getFlag(args, name);
   if (raw === undefined) return;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("must be an object");
-    }
+    parsed = JSON.parse(raw);
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new CliUsageError(`${label} must be valid JSON: ${detail}`);
+    throw new CliUsageError(invalidJsonMessage(label, error));
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new CliUsageError(`${label} must be a JSON object.`);
   }
 }
 
@@ -731,6 +756,47 @@ async function profileUse(
   });
 }
 
+/**
+ * Sets a profile's effort, as the chat effort switch does (the active profile's main role by default). A GyShell
+ * without effort control (2.0.0) does not know the method; that is reported as such, not as a raw RPC error.
+ */
+async function profileEffort(
+  args: ParsedArguments,
+  client: RpcClient,
+): Promise<unknown> {
+  const effort = enumFlag(args, "level", REASONING_EFFORTS);
+  const role = enumFlag(args, "role", MODEL_ROLES, "main");
+  let profileId = getFlag(args, "profile-id")?.trim();
+  if (!profileId) {
+    const listed = await client.request<{ activeProfileId?: unknown }>(
+      "models:getProfiles",
+      {},
+    );
+    if (typeof listed?.activeProfileId !== "string" || !listed.activeProfileId) {
+      throw new CliUsageError(
+        "No model profile is active. Pass --profile-id <id>.",
+      );
+    }
+    profileId = listed.activeProfileId;
+  }
+  try {
+    return await client.request("models:setProfileEffort", {
+      profileId,
+      role,
+      effort,
+    });
+  } catch (error) {
+    if (error instanceof CliError && error.code === "UNKNOWN_METHOD") {
+      throw new CliError(
+        "UNKNOWN_METHOD",
+        "UNKNOWN_METHOD: This GyShell version has no effort control. Update GyShell to set the effort from gyll.",
+        error.exitCode,
+      );
+    }
+    throw error;
+  }
+}
+
 async function skillList(
   _args: ParsedArguments,
   client: RpcClient,
@@ -985,6 +1051,24 @@ async function settingsSet(
     label: "Settings patch",
   });
   const result = await client.request("settings:set", { settings });
+  return redactSecrets(result);
+}
+
+/**
+ * One change to the model settings, the only way they change (settings set refuses `models`). The answer is the
+ * stored settings, credentials redacted as by settings get.
+ */
+async function settingsChangeModels(
+  args: ParsedArguments,
+  client: RpcClient,
+  io: CliIo,
+): Promise<unknown> {
+  const change = await readJsonSource(args, io, {
+    flag: "json",
+    fileFlag: "file",
+    label: "Model settings change",
+  });
+  const result = await client.request("settings:changeModels", { change });
   return redactSecrets(result);
 }
 

@@ -4,10 +4,25 @@ import {
   webUtils,
   type IpcRendererEvent,
 } from "electron";
+import type {
+  ModelApiType,
+  ModelCapabilityOverrides,
+  ModelDialectId,
+  ModelProfileKind,
+  ModelReasoning,
+  ModelRequestParameters,
+  ModelSettingsChange,
+  PanelTabDisplayModePreference,
+  ProfileEfforts,
+  TerminalActivitySnapshot,
+  TerminalColorScheme,
+  TerminalConnectionStatus,
+  TerminalSessionBoundary,
+} from "@gyshell/shared";
 import { subscribeToElectronGatewayAgentEvents } from "../../../../packages/electron/src/gateway/electronGatewayEventAdmission";
 
-// Types (duplicated to avoid cross-project imports)
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+// The types the renderer reads. The ones @gyshell/shared owns are imported (type-only: nothing is bundled); the others
+// are copies of their backend or Electron owners, because the web project type-checks this file and compiles neither.
 
 interface SSHConnectionEntry {
   id: string;
@@ -26,7 +41,7 @@ interface SSHConnectionEntry {
 }
 
 interface BackendSettings {
-  schemaVersion: 6;
+  schemaVersion: 8;
   commandPolicyMode: "safe" | "standard" | "smart";
   memory?: {
     enabled: boolean;
@@ -44,27 +59,23 @@ interface BackendSettings {
       apiKey?: string;
       baseUrl?: string;
       maxTokens: number;
-      requestParameters?: Record<string, JsonValue>;
-      structuredOutputMode?: "auto" | "on" | "off";
-      supportsStructuredOutput: boolean;
-      supportsObjectToolChoice: boolean;
-      profile?: {
-        imageInputs?: boolean;
-        textOutputs?: boolean;
-        supportsStructuredOutput?: boolean;
-        supportsObjectToolChoice?: boolean;
-        testedAt?: number;
-        ok?: boolean;
-        error?: string;
-      };
+      apiType: ModelApiType;
+      provider?: string;
+      dialect?: ModelDialectId;
+      maxOutputTokens?: number;
+      capabilities?: ModelCapabilityOverrides;
+      reasoning?: ModelReasoning;
+      requestParameters?: ModelRequestParameters;
     }>;
     profiles: Array<{
       id: string;
       name: string;
+      kind: ModelProfileKind;
       globalModelId: string;
       actionModelId?: string;
       thinkingModelId?: string;
       compactionModelId?: string;
+      efforts?: ProfileEfforts;
     }>;
     activeProfileId: string;
   };
@@ -128,6 +139,12 @@ interface BackendSettings {
   };
 }
 
+/** One change to the model settings, of the models and profiles this file's settings type has. */
+type BackendModelSettingsChange = ModelSettingsChange<
+  BackendSettings["models"]["items"][number],
+  BackendSettings["models"]["profiles"][number]
+>;
+
 interface UiSettings {
   uiSchemaVersion: 1;
   language: "en" | "zh-CN";
@@ -145,7 +162,7 @@ interface UiSettings {
     commandDraftShortcut: string;
   };
   panelTabs: {
-    displayMode: "auto" | "expanded" | "select";
+    displayMode: PanelTabDisplayModePreference;
   };
   commandDraft: {
     profileId: string;
@@ -363,17 +380,6 @@ interface CreateAccessTokenResult extends AccessTokenSummary {
   token: string;
 }
 
-interface TerminalColorScheme {
-  name: string;
-  foreground: string;
-  background: string;
-  cursor: string;
-  colors: string[];
-  selection?: string;
-  selectionForeground?: string;
-  cursorAccent?: string;
-}
-
 interface VersionCheckResult {
   status: "up-to-date" | "update-available" | "error";
   currentVersion: string;
@@ -391,12 +397,14 @@ interface HistoryMigrationState {
   active: boolean;
   blocking: boolean;
   detectedLegacy: boolean;
+  upgrading: boolean;
   phase:
     | "idle"
     | "detecting"
     | "reading"
     | "migrating-backend"
     | "migrating-ui"
+    | "upgrading"
     | "finalizing"
     | "done"
     | "error";
@@ -443,47 +451,6 @@ interface TerminalSummary {
   monitorIdentity?: string;
   /** Transient connection progress/failure; runtime metadata only. */
   connectionStatus?: TerminalConnectionStatus;
-}
-
-interface TerminalConnectionStatus {
-  phase: "connecting" | "failed";
-  lines: Array<{
-    level: "info" | "success" | "warning" | "error";
-    text: string;
-    at: number;
-  }>;
-  updatedAt: number;
-}
-
-interface TerminalActivitySnapshot {
-  id: string;
-  terminalId: string;
-  kind: "command";
-  actor: "user" | "agent";
-  origin: "interactive-shell" | "agent-exec-command";
-  status: "running" | "succeeded" | "failed" | "aborted" | "outcome-unknown";
-  revision: number;
-  startedAt: number;
-  updatedAt: number;
-  endedAt?: number;
-  command?: string;
-  intent?: string;
-  exitCode?: number;
-  startOffset: number;
-  endOffset?: number;
-  runtimeGeneration?: number;
-  shellSequence?: number;
-  sessionId?: string;
-  messageId?: string;
-}
-
-interface TerminalSessionBoundary {
-  id: string;
-  terminalId: string;
-  resumedAt: number;
-  offset: number;
-  lastCommand?: string;
-  exitCode?: number;
 }
 
 // Connection Config Types
@@ -648,6 +615,8 @@ export interface GyShellAPI {
   settings: {
     get: () => Promise<BackendSettings>;
     set: (settings: Partial<BackendSettings>) => Promise<void>;
+    /** applies one change to the model settings as they are stored when it runs */
+    changeModels: (change: BackendModelSettingsChange) => Promise<void>;
     setSync: (settings: SyncSettingsPatch) => void;
     setWsGatewayAccess: (
       access: BackendSettings["gateway"]["ws"]["access"],
@@ -970,19 +939,6 @@ export interface GyShellAPI {
     ) => Promise<void>;
   };
 
-  // Models
-  models: {
-    probe: (model: BackendSettings["models"]["items"][number]) => Promise<{
-      imageInputs: boolean;
-      textOutputs: boolean;
-      supportsStructuredOutput: boolean;
-      supportsObjectToolChoice: boolean;
-      testedAt: number;
-      ok: boolean;
-      error?: string;
-    }>;
-  };
-
   // Tools
   tools: {
     openMcpConfig: () => Promise<void>;
@@ -1157,6 +1113,8 @@ const api: GyShellAPI = {
   settings: {
     get: () => ipcRenderer.invoke("settings:get"),
     set: (settings) => ipcRenderer.invoke("settings:set", settings),
+    changeModels: (change) =>
+      ipcRenderer.invoke("settings:changeModels", change),
     setSync: (settings) => {
       const result = ipcRenderer.sendSync("settings:setSync", settings);
       if (result?.ok === false) {
@@ -1525,9 +1483,6 @@ const api: GyShellAPI = {
       ipcRenderer.invoke("agent:renameSession", sessionId, newTitle),
     replyCommandApproval: (approvalId, decision) =>
       ipcRenderer.invoke("agent:replyCommandApproval", approvalId, decision),
-  },
-  models: {
-    probe: (model) => ipcRenderer.invoke("models:probe", model),
   },
   tools: {
     openMcpConfig: () => ipcRenderer.invoke("tools:openMcpConfig"),

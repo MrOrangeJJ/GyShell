@@ -4,17 +4,21 @@ import type { AddressInfo } from 'node:net'
 import { AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import { ChatOpenAICompletions } from '@langchain/openai'
 import { z } from 'zod'
-import type { ModelReasoning, ReasoningEffort } from '@gyshell/shared'
+import {
+  CHAT_DIALECT_REASONING,
+  MODEL_DIALECT_IDS,
+  type ModelCapabilityStates,
+  type ModelDialectId,
+  type ModelReasoning,
+  type ReasoningEffort
+} from '@gyshell/shared'
 import type { ModelDefinition } from '../../../types'
-import { createModelRequestFetch, createOpenAIClientConfiguration } from '../../openaiRequestParameters'
 import { ChatStreamDecoder, OPENAI_CHAT_ADAPTER_VERSION, OPENAI_CHAT_DESCRIPTOR, OPENAI_CHAT_REGISTRATION } from '../adapters/openaiChat'
+import type { CallRunContext } from '../callGate'
 import { resolveCallPolicy } from '../callPolicy'
 import { deepFreeze, digestOf } from '../canonical'
-import type { CallRunContext } from '../callGate'
 import type {
   CallReasoning,
-  CapabilityMap,
-  DialectId,
   NativeReplayEntry,
   PreparedRequest,
   ProviderRegistrationV1,
@@ -32,6 +36,7 @@ import {
 import { computePrefixDigests, prepareForTarget } from '../prepareForTarget'
 import { createSingleModelGate } from '../profileGate'
 import { createProviderRegistrationRegistry } from '../registry'
+import { createModelRequestFetch, createOpenAIClientConfiguration } from '../requestParameters'
 import {
   CHAT_DIALECT_RULES,
   ChatReasoningCapture,
@@ -50,9 +55,9 @@ const runCase = async (name: string, fn: () => Promise<void> | void): Promise<vo
   console.log(`PASS ${name}`)
 }
 
-const DIALECTS: readonly DialectId[] = ['none', 'deepseek', 'kimi', 'glm', 'openrouter']
+const DIALECTS: readonly ModelDialectId[] = ['none', 'deepseek', 'kimi', 'glm', 'openrouter']
 
-const target = (dialect: DialectId, overrides: Partial<TargetIdentity> = {}, capabilities: Partial<CapabilityMap> = {}): TargetIdentity => {
+const target = (dialect: ModelDialectId, overrides: Partial<TargetIdentity> = {}, capabilities: Partial<ModelCapabilityStates> = {}): TargetIdentity => {
   const fields = {
     apiType: 'openai-chat' as const,
     provider: dialect === 'none' ? 'custom' : dialect,
@@ -117,7 +122,7 @@ const prepare = (
   return { ...prepared, nativeReplay }
 }
 
-const payload = (dialect: DialectId, value: unknown = 'stored reasoning', field?: ChatDialectSidecarPayloadV1['field']): ChatDialectSidecarPayloadV1 => ({
+const payload = (dialect: ModelDialectId, value: unknown = 'stored reasoning', field?: ChatDialectSidecarPayloadV1['field']): ChatDialectSidecarPayloadV1 => ({
   dialect,
   field: field ?? (Array.isArray(value) ? 'reasoning_details' : dialect === 'openrouter' ? 'reasoning' : 'reasoning_content'),
   value
@@ -133,15 +138,15 @@ const OFF: CallReasoning = { effort: 'off', value: null }
 const OFF_NONE: CallReasoning = { effort: 'off', value: 'none' }
 const HIGH: CallReasoning = { effort: 'high', value: 'v-high' }
 
-/** Request fields of the model-flow plan's table (section 3.3), written out independently of the rule table. */
-const EXPECTED_EFFORT: Record<DialectId, (value: string) => Record<string, unknown>> = {
+/** Request fields per dialect, written out independently of the rule table. */
+const EXPECTED_EFFORT: Record<ModelDialectId, (value: string) => Record<string, unknown>> = {
   none: (value) => ({ reasoning_effort: value }),
   deepseek: (value) => ({ thinking: { type: 'enabled' }, reasoning_effort: value }),
   kimi: () => ({ thinking: { type: 'enabled' } }),
   glm: () => ({ thinking: { type: 'enabled' } }),
   openrouter: (value) => ({ reasoning: { effort: value } })
 }
-const EXPECTED_OFF: Record<DialectId, (value: string | null) => Record<string, unknown>> = {
+const EXPECTED_OFF: Record<ModelDialectId, (value: string | null) => Record<string, unknown>> = {
   none: (value) => (value === null ? {} : { reasoning_effort: value }),
   deepseek: () => ({ thinking: { type: 'disabled' } }),
   kimi: () => ({ thinking: { type: 'disabled' } }),
@@ -159,7 +164,7 @@ const withReplayFields = (fields: Record<string, unknown>, replay: Record<string
 }
 
 /** Replay request fields per dialect for the targets below (kimi-k2.6 opts in with keep: all). */
-const EXPECTED_REPLAY: Record<DialectId, Record<string, unknown>> = {
+const EXPECTED_REPLAY: Record<ModelDialectId, Record<string, unknown>> = {
   none: {},
   deepseek: {},
   kimi: { thinking: { type: 'enabled', keep: 'all' } },
@@ -173,7 +178,7 @@ const main = async () => {
     assert.deepEqual(chatDialectReplayFields('none'), ['reasoning_content', 'reasoning', 'reasoning_details'])
     for (const dialect of ['deepseek', 'kimi', 'glm'] as const) assert.deepEqual(chatDialectReplayFields(dialect), ['reasoning_content'])
     assert.deepEqual(chatDialectReplayFields('openrouter'), ['reasoning_details', 'reasoning'])
-    assert.deepEqual(chatDialectReplayFields('gemini' as DialectId), [])
+    assert.deepEqual(chatDialectReplayFields('gemini' as ModelDialectId), [])
     assert.ok(Object.isFrozen(CHAT_DIALECT_RULES) && Object.isFrozen(CHAT_DIALECT_RULES.deepseek))
     for (const dialect of DIALECTS) {
       const rule = CHAT_DIALECT_RULES[dialect]
@@ -188,6 +193,25 @@ const main = async () => {
       assert.deepEqual(kimi(model), { thinking: { type: 'enabled', keep: 'all' } }, model)
     }
     for (const model of ['kimi-k2.60', 'kimi-k2.7-code', 'kimi-k3', 'kimi-k2', 'k2.6', 'my-kimi-k2.6']) assert.equal(kimi(model), undefined, model)
+  })
+
+  await runCase('rule table: each dialect sends the reasoning fields the shared table names', () => {
+    // the settings editor and the request merge read CHAT_DIALECT_REASONING; requests are built from CHAT_DIALECT_RULES
+    assert.deepEqual(Object.keys(CHAT_DIALECT_REASONING).sort(), [...MODEL_DIALECT_IDS].sort())
+    for (const dialect of MODEL_DIALECT_IDS) {
+      const { thinking, effort } = CHAT_DIALECT_REASONING[dialect]
+      const rule = CHAT_DIALECT_RULES[dialect]
+      const atLevel = (value: string): Record<string, unknown> => ({
+        ...(thinking ? { thinking: { type: 'enabled' } } : {}),
+        ...(effort === 'reasoning_effort' ? { reasoning_effort: value } : {}),
+        ...(effort === 'reasoning.effort' ? { reasoning: { effort: value } } : {})
+      })
+      assert.deepEqual(rule.effortFields('low'), atLevel('low'), dialect)
+      for (const value of [null, 'none']) {
+        const atOff = thinking ? { thinking: { type: 'disabled' } } : value === null ? {} : atLevel(value)
+        assert.deepEqual(rule.offFields(value), atOff, `${dialect} off ${value}`)
+      }
+    }
   })
 
   await runCase('wire plan: dialect x reasoning x tools x replay (the whole matrix)', () => {
@@ -359,7 +383,7 @@ const main = async () => {
     }) as unknown as typeof fetch
     const url = 'https://api.deepseek.com/chat/completions'
     const init = { method: 'POST', body: JSON.stringify(wireBody()), headers: { 'content-length': '10', 'x-a': '1' } }
-    const plain = createModelRequestFetch(undefined, delegate, chatWirePatchOfCurrentCall)
+    const plain = createModelRequestFetch(undefined, { delegate, runtimePatch: chatWirePatchOfCurrentCall })
     await plain(url, init)
     assert.equal(seen[0].init, init, 'outside a plan scope the original init is passed on')
     await runWithChatWirePlan(null, () => plain(url, init))
@@ -381,13 +405,13 @@ const main = async () => {
     assert.equal(seen[5].init, init)
 
     // configured parameters merge after the plan: configured members win one level deep, messages stay the runtime's
-    const configured = createModelRequestFetch({ thinking: { keep: 'all' }, messages: [], top_k: 3 } as any, delegate, chatWirePatchOfCurrentCall)
+    const configured = createModelRequestFetch({ thinking: { keep: 'all' }, messages: [], top_k: 3 } as any, { delegate, runtimePatch: chatWirePatchOfCurrentCall })
     await runWithChatWirePlan(plan, () => configured(url, init))
     const merged = JSON.parse(seen[6].init.body)
     assert.deepEqual(merged.thinking, { type: 'disabled', keep: 'all' })
     assert.equal(merged.top_k, 3)
     assert.equal(merged.messages[3].reasoning_content, 'why', 'messages is protected: the patched runtime value is sent')
-    const replaced = createModelRequestFetch({ thinking: 'raw' } as any, delegate, chatWirePatchOfCurrentCall)
+    const replaced = createModelRequestFetch({ thinking: 'raw' } as any, { delegate, runtimePatch: chatWirePatchOfCurrentCall })
     await runWithChatWirePlan(plan, () => replaced(url, init))
     assert.equal(JSON.parse(seen[7].init.body).thinking, 'raw', 'a configured non-object replaces the planned value')
     // the plan is a Chat Completions patch: a request to another model endpoint in the same scope is passed on as it was
@@ -411,7 +435,7 @@ const main = async () => {
       bodies.set(body.messages[5].content, body)
       return new Response('{}')
     }) as unknown as typeof fetch
-    const shared = createModelRequestFetch(undefined, delegate, chatWirePatchOfCurrentCall)
+    const shared = createModelRequestFetch(undefined, { delegate, runtimePatch: chatWirePatchOfCurrentCall })
     const send = (tag: string) => {
       const body = wireBody()
       return runWithChatWirePlan(planFor([{}, { reasoning_content: `why-${tag}` }]), async () => {
@@ -487,7 +511,7 @@ const main = async () => {
     assert.equal(onlyDetails.select('deepseek'), null)
     assert.deepEqual(onlyDetails.select('none'), { dialect: 'none', field: 'reasoning_details', value: details })
     for (const dialect of DIALECTS) assert.equal(capture({ content: 'text', reasoning_content: '' }).select(dialect), null, dialect)
-    assert.equal(capture({}).select('gemini' as DialectId), null)
+    assert.equal(capture({}).select('gemini' as ModelDialectId), null)
     // the selected value is a copy: storing it cannot change what the capture holds
     const selected = onlyDetails.select('openrouter')!
     ;(selected.value as any[])[0].text = 'changed'
@@ -908,7 +932,7 @@ const main = async () => {
         assert.equal('thinking' in requests[1].body, false)
         assert.equal('reasoning_effort' in requests[1].body, false)
         assert.deepEqual(assistants(requests[1].body), [{ role: 'assistant', content: 'old answer', reasoning_content: '' }])
-        // a role without an effort runs at the model default: the decision thinks, like 2.0.0 left it to the provider
+        // a role without an effort runs at the model default, so the decision thinks
         assert.deepEqual(await decide({ reasoning: section(null) }), { done: true })
         assert.deepEqual([requests[2].body.thinking, requests[2].body.reasoning_effort], [{ type: 'enabled' }, 'high'])
         assert.deepEqual(assistants(requests[2].body), [{ role: 'assistant', content: 'old answer', reasoning_content: '' }])

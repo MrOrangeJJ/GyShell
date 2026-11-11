@@ -1,8 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { DEFAULT_MODEL_MAX_TOKENS } from '@gyshell/shared'
 import type { BackendSettings } from '../../types'
-import { migrateBackendSettings } from '../../services/settings/migrations'
+import { BACKEND_SETTINGS_SCHEMA_VERSION, migrateBackendSettings } from '../../services/settings/migrations'
 import { deepMerge } from '../../services/settings/objectMerge'
+import {
+  backupSettingsFileBeforeUpgrade,
+  moveUnreadableSettingsFile
+} from '../../services/settings/settingsFileSafety'
 
 function bootstrapPatchFromEnv(): Partial<BackendSettings> {
   const modelName = (process.env.GYBACKEND_MODEL || '').trim()
@@ -28,22 +33,30 @@ function bootstrapPatchFromEnv(): Partial<BackendSettings> {
           model: modelName,
           apiKey,
           baseUrl,
-          maxTokens: 200000,
-          structuredOutputMode: 'auto',
-          supportsStructuredOutput: false,
-          supportsObjectToolChoice: false
+          maxTokens: DEFAULT_MODEL_MAX_TOKENS,
+          apiType: 'openai-chat'
         }
       ],
       profiles: [
         {
           id: profileId,
           name: 'Default Profile',
+          kind: 'global',
           globalModelId: modelId
         }
       ],
       activeProfileId: profileId
     }
   }
+}
+
+/**
+ * Why settings.json could not be read, for the log. A JSON syntax error message can quote the start of the file
+ * text, which may be an API key, so only its kind is logged.
+ */
+function describeReadError(error: unknown): string {
+  if (error instanceof SyntaxError) return 'it is not valid JSON'
+  return error instanceof Error ? error.message : String(error)
 }
 
 export class NodeSettingsService {
@@ -86,16 +99,25 @@ export class NodeSettingsService {
       return
     }
 
+    let parsed: unknown
     try {
-      const raw = fs.readFileSync(this.settingsPath, 'utf8')
-      const parsed = JSON.parse(raw)
+      parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8'))
       this.settings = this.normalize(parsed)
-      this.persist()
     } catch (error) {
-      console.warn('[NodeSettingsService] Failed to parse settings.json, fallback to defaults:', error)
+      // never write the defaults over a file that could not be read: it is moved aside first (this throws, and the
+      // backend does not start, when it cannot be moved)
+      const movedTo = moveUnreadableSettingsFile(this.settingsPath)
+      console.warn(
+        `[NodeSettingsService] settings.json could not be read (${describeReadError(error)}); ` +
+          `it was moved to ${movedTo} and the defaults are used.`
+      )
       this.settings = this.normalize(undefined)
       this.persist()
+      return
     }
+    // the first write of a newer schema replaces the file an older version wrote: keep a copy of it once
+    backupSettingsFileBeforeUpgrade(this.settingsPath, parsed, BACKEND_SETTINGS_SCHEMA_VERSION)
+    this.persist()
   }
 
   private persist(): void {

@@ -107,7 +107,7 @@ const context = (apiType: ModelApiType, dialect: ModelDialectId, reasoning: bool
   reasoningAdded: reasoning && reasoningAdded,
 });
 
-/** The switches a model should show (plan 3.6): images always; mid-chat system messages on Anthropic; replay with reasoning. */
+/** The switches a model should show: images always; mid-chat system messages on Anthropic; replay with reasoning. */
 const expectedShown = (name: ModelCapabilityName, apiType: ModelApiType, reasoning: boolean): boolean => {
   if (name === "midHistorySystem") return apiType === "anthropic-messages";
   if (name === "nativeReasoningReplay") return reasoning;
@@ -191,7 +191,7 @@ runCase("a switch shows the stored state (allowed/required on, forbidden/unknown
       }
     }
   }
-  // the defaults behind the switches (plan 2.4): mid-chat system messages off on Anthropic;
+  // the defaults behind the switches: mid-chat system messages off on Anthropic;
   // replay on for the vendor dialects and Anthropic
   const shown = (apiType: ModelApiType, dialect: ModelDialectId, name: ModelCapabilityName) =>
     capabilitySwitchOn(undefined, name, context(apiType, dialect, true));
@@ -848,13 +848,13 @@ runCase("reasoning table: an untouched section is kept only on the API and diale
   assert.deepEqual(reasoningFromTable(openRouterTable, "openai-chat", "openrouter", fromOpenRouter).reasoning, normalizeModelReasoning(openRouter, "openai-chat"));
   assert.deepEqual(reasoningFromTable(openRouterTable, "openai-chat", "deepseek", fromOpenRouter).reasoning, { efforts: { off: null, high: "high" }, defaultEffort: "high" });
   // the editor passes the stored section with the endpoint the model resolved to when it opened
-  const view = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "SettingsView.tsx"), "utf8").replace(/\s+/g, " ");
+  const editor = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ModelEditor.tsx"), "utf8").replace(/\s+/g, " ");
   for (const expected of [
     "const endpoint = existing ? resolveModelEndpoint(existing) : undefined;",
     "openedReasoning: endpoint ? { reasoning: existing?.reasoning, apiType: endpoint.apiType, dialect: endpoint.dialect, } : undefined,",
     "reasoningFromTable( reasoningTable, endpoint.apiType, endpoint.dialect, opened.openedReasoning, );",
   ]) {
-    assert.equal(view.split(expected).length - 1, 1, `SettingsView: ${expected}`);
+    assert.equal(editor.split(expected).length - 1, 1, `ModelEditor: ${expected}`);
   }
 });
 
@@ -907,7 +907,7 @@ runCase("property: any table without issues saves a valid section with the offer
   assert.ok(counts.ok > 1000 && counts.noLevels > 0 && counts.budget > 100 && counts.names > 500 && counts.named > 300 && counts.standardClash > 200, JSON.stringify(counts));
 });
 
-runCase("request parameters: the reasoning section's fields are taken while it is on (plan 3.4); presets naming them are hidden", () => {
+runCase("request parameters: the reasoning section's fields are taken while it is on; presets naming them are hidden", () => {
   const expected: Record<string, string[]> = {
     "openai-chat/none": ["reasoning_effort"],
     "openai-chat/deepseek": ["thinking", "reasoning_effort"],
@@ -1502,11 +1502,15 @@ runCase("a model or profile stored without a string name: the cards still render
 
 runCase("the Settings window has no model test, structured output, forced tool, thinking or temperature control left", () => {
   const dir = path.dirname(fileURLToPath(import.meta.url));
-  const view = readFileSync(path.resolve(dir, "SettingsView.tsx"), "utf8");
-  // the editor, the model and profile cards and the reasoning table: every file the model settings render from
-  const views = ["SettingsView.tsx", "ModelCard.tsx", "ModelProfileCards.tsx", "ModelReasoningEditor.tsx"].map(
-    (file) => [file, readFileSync(path.resolve(dir, file), "utf8")] as const,
-  );
+  const read = (file: string) => [file, readFileSync(path.resolve(dir, file), "utf8")] as const;
+  // the Settings view and its model editor
+  const view = ["SettingsView.tsx", "ModelEditor.tsx"].map(read);
+  // with the model and profile cards, the reasoning table and the request parameters: every file the model settings
+  // render from
+  const views = [
+    ...view,
+    ...["ModelCard.tsx", "ModelProfileCards.tsx", "ModelReasoningEditor.tsx", "ModelRequestParametersEditor.tsx"].map(read),
+  ];
   for (const gone of [
     "structuredOutputMode",
     "supportsStructuredOutput",
@@ -1532,7 +1536,7 @@ runCase("the Settings window has no model test, structured output, forced tool, 
     for (const [file, source] of views) assert.equal(source.includes(gone), false, `${file}: ${gone}`);
   }
   for (const gone of ["TriSwitch", "tri-switch", "switchAuto", "SWITCH_MODES", "computeTagColumnWidth", "modelMetaColumnVars", "models-list"]) {
-    assert.equal(view.includes(gone), false, `SettingsView: ${gone}`);
+    for (const [file, source] of view) assert.equal(source.includes(gone), false, `${file}: ${gone}`);
   }
   const scss = readFileSync(path.resolve(dir, "settings.scss"), "utf8");
   for (const gone of [".model-test-note", ".model-error", ".tag.structured", "--model-meta-col", ".tri-switch", ".models-list", ".model-item", ".tag.ghost"]) {
@@ -1573,7 +1577,7 @@ runCase("the API key: Save is refused only for a key that cannot be sent; no key
   // reasoning table's issues block Save too. An invalid key or max output shows why on a line under the field, and
   // the input points at that line (aria-describedby). A Select's row is not a <label> (its click would reopen the
   // list) and the Select is named instead.
-  const view = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "SettingsView.tsx"), "utf8").replace(/\s+/g, " ");
+  const editor = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ModelEditor.tsx"), "utf8").replace(/\s+/g, " ");
   for (const expected of [
     "const apiKeyValid = apiKeyCanBeSaved(draft.apiKey);",
     "const canSave = requestParametersValid && maxOutputTokensValid && apiKeyValid && reasoningResult.issues.length === 0;",
@@ -1590,13 +1594,13 @@ runCase("the API key: Save is refused only for a key that cannot be sent; no key
     'select > <Select className="editor-select" ariaLabel={t.settings.modelFields.apiType}',
     'select > <Select className="editor-select" ariaLabel={t.settings.modelFields.dialect}',
   ]) {
-    assert.equal(view.split(expected).length - 1, 1, `SettingsView: ${expected}`);
+    assert.equal(editor.split(expected).length - 1, 1, `ModelEditor: ${expected}`);
   }
   // every Select row of the editor's fields is marked, so no <label> wraps a Select
-  const fields = view.slice(view.indexOf('<div className="editor-fields">'), view.indexOf('<div className="editor-switches">'));
+  const fields = editor.slice(editor.indexOf('<div className="editor-fields">'), editor.indexOf('<div className="editor-switches">'));
   assert.ok(fields.includes("<EditorField"), "the editor's fields");
   assert.equal(fields.split("<Select ").length - 1, 2, "the API and dialect selects");
-  assert.equal(fields.split(" select > <Select ").length - 1, 2, "SettingsView: a Select row without `select`");
+  assert.equal(fields.split(" select > <Select ").length - 1, 2, "ModelEditor: a Select row without `select`");
 });
 
 runCase("the reasoning list renders the added levels only (place, name, value, default, remove) and one add button per other level", () => {

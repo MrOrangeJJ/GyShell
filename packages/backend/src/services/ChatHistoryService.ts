@@ -1,10 +1,14 @@
 import type { ChatSession } from "../types";
+import type { NativeSidecarRecord } from "./model/nativeSidecar";
 import type {
+  ChatSessionMergeOptions,
+  ChatSessionRewriteOptions,
   ChatSessionSummaryRecord,
   StoredChatMessageRecord,
   StoredChatSessionRecord,
 } from "./history/historyTypes";
 import { HistorySqliteStore } from "./history/HistorySqliteStore";
+import type { IChatHistoryRuntime } from "./runtimeContracts";
 
 export type StoredChatSession = StoredChatSessionRecord;
 
@@ -19,6 +23,33 @@ interface ChatHistoryServiceOptions {
 const isCompactionMarker = (message: StoredChatMessageRecord): boolean =>
   message.data?.data?.additional_kwargs?.last_compaction === true ||
   message.data?.additional_kwargs?.last_compaction === true;
+
+/**
+ * Stored message data that names its own row: a message saved without `_gyshellMessageId` (older system prompts,
+ * any other id-less message) gets its row id back on load, so the next save updates that row instead of adding a
+ * copy under a fresh random id. Returns the input when nothing changes; never mutates it.
+ */
+const withRowMessageId = (rowId: string, data: any): any => {
+  const inner = data?.data;
+  if (!rowId || !inner || typeof inner !== "object" || Array.isArray(inner)) {
+    return data;
+  }
+  const kwargs =
+    inner.additional_kwargs &&
+    typeof inner.additional_kwargs === "object" &&
+    !Array.isArray(inner.additional_kwargs)
+      ? inner.additional_kwargs
+      : undefined;
+  const current = kwargs?._gyshellMessageId;
+  if (typeof current === "string" && current.length > 0) return data;
+  return {
+    ...data,
+    data: {
+      ...inner,
+      additional_kwargs: { ...(kwargs || {}), _gyshellMessageId: rowId },
+    },
+  };
+};
 
 const isSystemMessage = (message: StoredChatMessageRecord): boolean =>
   message.data?.type === "system";
@@ -48,7 +79,7 @@ const buildRuntimeMessageWindow = (
   ];
 };
 
-export class ChatHistoryService {
+export class ChatHistoryService implements IChatHistoryRuntime {
   private readonly store: HistorySqliteStore;
 
   constructor(options?: ChatHistoryServiceOptions) {
@@ -57,9 +88,16 @@ export class ChatHistoryService {
 
   /**
    * Authoritative replacement used by explicit history rewrites such as
-   * rollback and branch creation.
+   * rollback and branch creation. A branch passes its source session so the
+   * native records of the copied messages are copied in the same write.
+   * expectedRevision fences the rewrite (StaleChatSessionWriteError, nothing
+   * written): the revision of the snapshot being rewritten (see
+   * loadSessionSnapshot), or null for a session that must not exist yet.
    */
-  saveSession(session: ChatSession): void {
+  saveSession(
+    session: ChatSession,
+    options?: ChatSessionRewriteOptions,
+  ): void {
     const header = this.store.loadChatSessionHeader(session.id);
     const now = Date.now();
     const messages = this.serializeSessionMessages(session);
@@ -71,14 +109,29 @@ export class ChatHistoryService {
       lastProfileMaxTokens: session.lastProfileMaxTokens,
       createdAt: header?.createdAt || now,
       updatedAt: now,
-    });
+    }, options);
+  }
+
+  /**
+   * Starts a writer epoch for a run (see HistorySqliteStore.claimChatSessionRevision); pass the returned revision to
+   * saveRuntimeSession so a save from a superseded run is refused.
+   */
+  claimSessionRevision(sessionId: string): number {
+    return this.store.claimChatSessionRevision(sessionId);
   }
 
   /**
    * Merge a bounded runtime checkpoint into the append-preserving transcript,
-   * then replace only the small runtime context materialization.
+   * then replace only the small runtime context materialization. With
+   * expectedRevision the merge throws StaleChatSessionWriteError (writing
+   * nothing) once the session moved to another revision. nativeRecords are
+   * written in the same transaction as the messages they belong to.
    */
-  saveRuntimeSession(session: ChatSession, rawSession?: ChatSession): void {
+  saveRuntimeSession(
+    session: ChatSession,
+    rawSession?: ChatSession,
+    options?: ChatSessionMergeOptions,
+  ): void {
     const header = this.store.loadChatSessionHeader(session.id);
     const now = Date.now();
     const runtimeMessages = this.serializeSessionMessages(session);
@@ -97,7 +150,7 @@ export class ChatHistoryService {
       updatedAt: now,
     };
     const rawRecord = { ...record, messages: rawMessages };
-    this.store.mergeChatSessionTranscript(rawRecord);
+    this.store.mergeChatSessionTranscript(rawRecord, options);
   }
 
   private serializeSessionMessages(
@@ -117,9 +170,33 @@ export class ChatHistoryService {
     }));
   }
 
+  /**
+   * Stored native sidecars of some messages of a session, re-validated on
+   * read; `invalid` counts the records that no longer validate (skipped).
+   */
+  loadNativeSidecars(
+    sessionId: string,
+    messageIds?: readonly string[],
+  ): { records: NativeSidecarRecord[]; invalid: number } {
+    return this.store.loadNativeSidecars(sessionId, messageIds);
+  }
+
   loadSession(sessionId: string): ChatSession | null {
     const storedSession = this.store.loadChatSession(sessionId);
     return storedSession ? this.mapStoredSession(storedSession) : null;
+  }
+
+  /** The session and the revision it was read at, for a fenced authoritative rewrite (saveSession). */
+  loadSessionSnapshot(
+    sessionId: string,
+  ): { session: ChatSession; revision: number } | null {
+    const snapshot = this.store.loadChatSessionSnapshot(sessionId);
+    return snapshot
+      ? {
+          session: this.mapStoredSession(snapshot.session),
+          revision: snapshot.revision,
+        }
+      : null;
   }
 
   loadRuntimeSession(sessionId: string): ChatSession | null {
@@ -164,7 +241,7 @@ export class ChatHistoryService {
   private mapStoredSession(storedSession: StoredChatSessionRecord): ChatSession {
     const messages = new Map<string, any>();
     for (const message of storedSession.messages) {
-      messages.set(message.id, message.data);
+      messages.set(message.id, withRowMessageId(message.id, message.data));
     }
     return {
       id: storedSession.id,

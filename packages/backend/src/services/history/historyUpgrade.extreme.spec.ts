@@ -7,7 +7,8 @@ import { Worker, type WorkerOptions } from "node:worker_threads";
 import { openBetterSqlite3Database } from "./betterSqlite3Runtime";
 import { HistorySqliteStore } from "./HistorySqliteStore";
 import { HISTORY_V2_PLAN, readHistorySchemaVersion } from "./historySchemaV2";
-import { runHistoryUpgradeInline, upgradeHistoryDatabase } from "./historyUpgrade";
+import { runHistoryUpgradeInThisThread } from "./HistoryStorageMigration";
+import { upgradeHistoryDatabase } from "./historyUpgrade";
 import {
   HISTORY_UPGRADE_STAGE_WEIGHTS,
   HistoryUpgradeProgressTracker,
@@ -15,12 +16,12 @@ import {
   type HistoryUpgradeProgress,
   type HistoryUpgradeRunner,
 } from "./historyUpgradeProgress";
+import { createWorkerHistoryUpgradeRunner } from "./historyUpgradeWorkerClient";
 import {
-  createWorkerHistoryUpgradeRunner,
   describeWorkerError,
   type HistoryUpgradeWorkerError,
   type HistoryUpgradeWorkerMessage,
-} from "./historyUpgradeWorkerClient";
+} from "./historyUpgradeWorkerProtocol";
 
 // The startup upgrade of an existing history database: one forward-only progress bar over its stages, the upgrade
 // itself (progress, outcome), and the runner that does it in a worker thread (with its fallback to the calling
@@ -426,7 +427,7 @@ const run = async (): Promise<void> => {
     createV1Database(filePath, 3, 5);
     let calls = 0;
     const outcome = await quietly(() =>
-      runHistoryUpgradeInline(filePath, () => {
+      runHistoryUpgradeInThisThread(filePath, () => {
         calls += 1;
         throw new Error("listener broke");
       }),
@@ -661,7 +662,7 @@ const run = async (): Promise<void> => {
       }
       return links;
     };
-    const inline = await settle(quietly(() => runHistoryUpgradeInline(refusingSteps(), () => {})));
+    const inline = await settle(quietly(() => runHistoryUpgradeInThisThread(refusingSteps(), () => {})));
     const inWorker = await settle(
       quietly(() => createWorkerHistoryUpgradeRunner(createWorker, fallback)(refusingSteps(), () => {})),
     );

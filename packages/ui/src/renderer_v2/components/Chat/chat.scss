@@ -10,7 +10,8 @@
 
 .panel-chat {
   --panel-find-offset-top: calc(var(--panel-tab-header-height) + 8px);
-  --chat-footer-profile-selector-width: 160px;
+  /* the profile and effort switches get at least this much, and every pixel the actions leave free */
+  --chat-footer-tools-min-width: 160px;
   --chat-footer-actions-width: 99px;
   --chat-footer-group-gap: 8px;
   --chat-footer-content-min-width: 291px;
@@ -772,14 +773,19 @@ body.chat-drag-selection-suppressed * {
   min-width: var(--chat-footer-content-min-width);
   padding: 4px 12px 8px 12px;
   border-top: 1px solid color-mix(in srgb, var(--fg) 5%, transparent);
+  container: chat-footer / inline-size;
 }
 
+/*
+ * Profile and effort switches, read as one control: "❯_ PROFILE │ EFFORT". The group takes the width the actions
+ * leave; the effort keeps its natural width (the standard labels are short; a model's own name is capped) and the
+ * profile name gets the rest, so a name is cut only when the panel is too narrow to show it.
+ */
 .input-left-tools {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 0 0 auto;
+  min-width: var(--chat-footer-tools-min-width);
+  flex: 1 1 auto;
 }
 
 .token-progress-bar {
@@ -826,30 +832,60 @@ body.chat-drag-selection-suppressed * {
   }
 }
 
-.chat-profile-selector {
+.chat-profile-selector,
+.chat-effort-selector {
   display: inline-flex;
   align-items: center;
-  gap: 6px; /* Restore a comfortable gap */
-  padding: 4px 8px; /* Symmetric left and right padding */
+  padding: 4px 8px;
   border-radius: 2px;
   background: transparent;
   cursor: pointer;
-  width: var(--chat-footer-profile-selector-width);
-  min-width: var(--chat-footer-profile-selector-width);
-  max-width: var(--chat-footer-profile-selector-width);
-  flex: 0 0 var(--chat-footer-profile-selector-width);
+  min-width: 0;
+
+  &:hover {
+    background: var(--control-bg-hover);
+  }
+
+  /* the keyboard reaches the select inside; the pill shows it */
+  &:has(.win-select-trigger:focus-visible) {
+    background: var(--control-bg-hover);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  &.is-disabled {
+    cursor: not-allowed;
+
+    &:hover {
+      background: transparent;
+    }
+  }
 }
 
-.chat-profile-selector:hover {
-  background: var(--control-bg-hover);
+.chat-profile-selector {
+  gap: 6px;
+  flex: 0 1 auto;
 }
 
-.chat-profile-selector.is-disabled {
-  cursor: not-allowed;
-}
+/*
+ * Not cut by the profile; a model's long name of a level ends in an ellipsis at 128px, or at 45% of the group when
+ * the panel is narrow (the standard labels fit even then), so the profile name keeps the rest. The rule before it
+ * joins it to the profile.
+ */
+.chat-effort-selector {
+  position: relative;
+  flex: 0 0 auto;
+  max-width: min(128px, 45%);
+  margin-left: 1px;
 
-.chat-profile-selector.is-disabled:hover {
-  background: transparent;
+  &::before {
+    content: "";
+    position: absolute;
+    left: -1px;
+    top: 5px;
+    bottom: 5px;
+    width: 1px;
+    background: color-mix(in srgb, var(--fg) 14%, transparent);
+  }
 }
 
 .profile-icon {
@@ -890,22 +926,32 @@ body.chat-drag-selection-suppressed * {
   display: block;
 }
 
-.chat-profile-selector .win-select {
-  flex: 1 1 auto;
+/* the select shrinks to its label, and below it with an ellipsis */
+.chat-profile-selector .win-select,
+.chat-effort-selector .win-select,
+.chat-profile-selector .win-select-trigger,
+.chat-effort-selector .win-select-trigger {
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
 }
 
-.chat-profile-selector .win-select-trigger {
-  width: 100%;
-  max-width: 100%;
-}
-
-.chat-profile-selector .win-select-label {
+.chat-profile-selector .win-select-label,
+.chat-effort-selector .win-select-label {
   display: block;
-  flex: 1 1 auto;
-  max-width: 100%;
   min-width: 0;
+}
+
+/* near the panel's least width the prompt mark and some padding give their room to the profile name */
+@container chat-footer (max-width: 340px) {
+  .chat-profile-selector .profile-icon {
+    display: none;
+  }
+
+  .chat-profile-selector,
+  .chat-effort-selector {
+    padding-inline: 6px;
+  }
 }
 
 .input-actions {

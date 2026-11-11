@@ -9,8 +9,14 @@ import {
   resolveHistoryStoragePaths,
 } from "./historyStoragePaths";
 import { buildUiSessionSummary, sanitizeUiSession } from "./uiHistoryHelpers";
-
-type DatabaseHandle = InstanceType<typeof import("better-sqlite3")>;
+import {
+  HistoryUpgradeProgressTracker,
+  type HistoryUpgradeOutcome,
+  type HistoryUpgradeRunner,
+  type HistoryUpgradeStage,
+  type HistoryUpgradeView,
+} from "./historyUpgradeProgress";
+import type { DatabaseHandle } from "./betterSqlite3Runtime";
 
 interface LegacyChatHistoryFile {
   sessions?: StoredChatSessionRecord[];
@@ -26,12 +32,15 @@ export interface HistoryMigrationState {
   active: boolean;
   blocking: boolean;
   detectedLegacy: boolean;
+  /** this start upgrades (or repairs) the stored history database: the progress overlay shows */
+  upgrading: boolean;
   phase:
     | "idle"
     | "detecting"
     | "reading"
     | "migrating-backend"
     | "migrating-ui"
+    | "upgrading"
     | "finalizing"
     | "done"
     | "error";
@@ -55,7 +64,31 @@ interface HistoryStorageMigrationOptions {
   baseDir?: string;
   chunkSize?: number;
   onStateChange?: (state: HistoryMigrationState) => void;
+  /**
+   * Upgrades and repairs an existing (or just imported) database. Runs in this thread unless given: Electron passes
+   * a worker-thread runner so that its windows stay responsive during a long upgrade.
+   */
+  upgradeDatabase?: HistoryUpgradeRunner;
 }
+
+/** Share of the bar the legacy JSON import fills; the upgrade of the imported database fills the rest. */
+const LEGACY_IMPORT_PERCENT_SHARE = 50;
+
+/**
+ * A failure in the read_file repair, the cleanup that runs once the upgrade itself has finished (the schema is current
+ * by then; the repair keeps the conversations it has cleaned up and runs again on the next start).
+ */
+const REPAIR_FAILED_TITLE = "Conversation history cleanup failed";
+const REPAIR_FAILED_MESSAGE =
+  "Your conversation history is upgraded, but cleaning up duplicated images in it failed. GyShell tries again the " +
+  "next time it starts.";
+
+/** Runs upgradeHistoryDatabase in the calling thread. */
+export const runHistoryUpgradeInThisThread: HistoryUpgradeRunner = async (filePath, onProgress) => {
+  // loaded only when a database exists, so fresh installs never load SQLite here
+  const { upgradeHistoryDatabase } = await import("./historyUpgrade");
+  return upgradeHistoryDatabase(filePath, onProgress);
+};
 
 const INITIAL_STATE: HistoryMigrationState = {
   status: "idle",
@@ -63,6 +96,7 @@ const INITIAL_STATE: HistoryMigrationState = {
   active: false,
   blocking: false,
   detectedLegacy: false,
+  upgrading: false,
   phase: "idle",
   title: "Preparing history storage",
   message: "Checking stored conversations.",
@@ -75,12 +109,19 @@ export class HistoryStorageMigration {
   private readonly baseDir?: string;
   private readonly chunkSize: number;
   private readonly onStateChange?: (state: HistoryMigrationState) => void;
+  private readonly upgradeDatabase: HistoryUpgradeRunner;
   private state: HistoryMigrationState = INITIAL_STATE;
+  /**
+   * The stage the database upgrade had reached when it failed; null when it did not fail (a failure after it, such as
+   * renaming the legacy files, is not the upgrade's). The failure state says whether the repair is what failed.
+   */
+  private upgradeFailedIn: HistoryUpgradeStage | null = null;
 
   constructor(options?: HistoryStorageMigrationOptions) {
     this.baseDir = options?.baseDir;
     this.chunkSize = Math.max(1, options?.chunkSize ?? 24);
     this.onStateChange = options?.onStateChange;
+    this.upgradeDatabase = options?.upgradeDatabase ?? runHistoryUpgradeInThisThread;
   }
 
   getState(): HistoryMigrationState {
@@ -95,6 +136,7 @@ export class HistoryStorageMigration {
       active: false,
       blocking: false,
       detectedLegacy: false,
+      upgrading: false,
       phase: "detecting",
       title: "Preparing history storage",
       message: "Checking stored conversations.",
@@ -103,9 +145,8 @@ export class HistoryStorageMigration {
       percent: 0,
     });
 
-    // Fast path: check for legacy JSON files using fs only (no SQLite needed).
-    // This ensures fresh installs never load the native SQLite module during migration,
-    // which prevents startup crashes when the native binary is unavailable.
+    // Fast path: with no legacy JSON files and no database (a fresh install) there is nothing to migrate or upgrade,
+    // so the history database is not opened here.
     const legacyChatExists = fs.existsSync(paths.legacyChatHistoryPath);
     const legacyUiExists = fs.existsSync(paths.legacyUiHistoryPath);
 
@@ -132,22 +173,17 @@ export class HistoryStorageMigration {
         active: true,
         blocking: true,
         detectedLegacy: false,
+        upgrading: false,
         phase: "reading",
         title: "Checking conversation history",
-        message: "Scanning stored read_file image messages.",
+        message: "Checking stored conversations and upgrading their format if needed.",
         completedUnits: 0,
         totalUnits: 1,
         percent: 0,
       });
       try {
-        const { HistorySqliteStore } = await import("./HistorySqliteStore");
-        const store = new HistorySqliteStore({ filePath: paths.sqliteDbPath });
-        let repairResult;
-        try {
-          repairResult = store.repairReadFileImageSupplementDuplicates();
-        } finally {
-          store.close();
-        }
+        // the overlay appears with the first progress report: a database that is up to date reports none
+        const { repair: repairResult } = await this.runUpgrade(paths.sqliteDbPath, "existing");
         const repairMessage =
           repairResult.sessionsRepaired > 0
             ? `History storage is ready. Repaired ${repairResult.removedMessages} duplicated read_file image message(s) across ${repairResult.sessionsRepaired} conversation(s).`
@@ -162,15 +198,26 @@ export class HistoryStorageMigration {
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const upgrading = this.state.upgrading;
+        const inRepair = this.upgradeFailedIn === "repair";
         this.emitState({
           status: "error",
           ready: false,
           active: false,
           blocking: true,
           detectedLegacy: false,
+          upgrading,
           phase: "error",
-          title: "Conversation history check failed",
-          message: "Stored conversation history could not be checked automatically.",
+          title: inRepair
+            ? REPAIR_FAILED_TITLE
+            : upgrading
+              ? "Conversation history upgrade failed"
+              : "Conversation history check failed",
+          message: inRepair
+            ? REPAIR_FAILED_MESSAGE
+            : upgrading
+              ? "Stored conversation history could not be upgraded automatically."
+              : "Stored conversation history could not be checked automatically.",
           completedUnits: this.state.completedUnits,
           totalUnits: this.state.totalUnits,
           percent: this.state.percent,
@@ -186,6 +233,7 @@ export class HistoryStorageMigration {
       active: true,
       blocking: true,
       detectedLegacy: true,
+      upgrading: false,
       phase: "reading",
       title: "Migrating conversation history",
       message: `Detected legacy chat history files (${LEGACY_CHAT_HISTORY_FILE_NAME}, ${LEGACY_UI_HISTORY_FILE_NAME}). Reading stored data.`,
@@ -278,14 +326,8 @@ export class HistoryStorageMigration {
         fs.unlinkSync(paths.sqliteDbPath);
       }
       fs.renameSync(tempDbPath, paths.sqliteDbPath);
-      const repairedStore = new HistorySqliteStore({
-        filePath: paths.sqliteDbPath,
-      });
-      try {
-        repairedStore.repairReadFileImageSupplementDuplicates();
-      } finally {
-        repairedStore.close();
-      }
+      // the imported database has the v1 schema: its upgrade fills the rest of the bar
+      await this.runUpgrade(paths.sqliteDbPath, "imported");
       this.backupAndCleanupLegacy(paths.legacyChatHistoryPath);
       this.backupAndCleanupLegacy(paths.legacyUiHistoryPath);
       this.emitReady("Conversation history migration finished.");
@@ -306,15 +348,19 @@ export class HistoryStorageMigration {
         }
       }
       const message = error instanceof Error ? error.message : String(error);
+      // (a failure of the upgrade in its repair comes after the import and the upgrade itself finished; one renaming
+      // the legacy files after that is the migration's)
+      const inRepair = this.upgradeFailedIn === "repair";
       this.emitState({
         status: "error",
         ready: false,
         active: false,
         blocking: true,
         detectedLegacy: true,
+        upgrading: this.state.upgrading,
         phase: "error",
-        title: "Conversation history migration failed",
-        message: "The legacy chat history could not be migrated automatically.",
+        title: inRepair ? REPAIR_FAILED_TITLE : "Conversation history migration failed",
+        message: inRepair ? REPAIR_FAILED_MESSAGE : "The legacy chat history could not be migrated automatically.",
         completedUnits: this.state.completedUnits,
         totalUnits: this.state.totalUnits,
         percent: this.state.percent,
@@ -352,13 +398,14 @@ export class HistoryStorageMigration {
     completedUnits: number;
     totalUnits: number;
   }): void {
+    // the import fills the first part of the bar; the upgrade of the imported database fills the rest
     const percent =
       params.totalUnits > 0
         ? Math.max(
             0,
             Math.min(
-              100,
-              Math.round((params.completedUnits / params.totalUnits) * 100),
+              LEGACY_IMPORT_PERCENT_SHARE,
+              Math.round((params.completedUnits / params.totalUnits) * LEGACY_IMPORT_PERCENT_SHARE),
             ),
           )
         : 0;
@@ -368,11 +415,64 @@ export class HistoryStorageMigration {
       active: true,
       blocking: true,
       detectedLegacy: true,
+      upgrading: false,
       phase: params.phase,
       title: "Migrating conversation history",
       message: params.message,
       completedUnits: params.completedUnits,
       totalUnits: params.totalUnits,
+      percent,
+    });
+  }
+
+  /**
+   * Runs the upgrade of an existing database ("existing") or of the one the legacy import just wrote ("imported"),
+   * with one bar. Its failure is thrown as it is, having noted the stage it failed in.
+   */
+  private async runUpgrade(filePath: string, source: "existing" | "imported"): Promise<HistoryUpgradeOutcome> {
+    const tracker = new HistoryUpgradeProgressTracker();
+    let reached: HistoryUpgradeStage | null = null;
+    try {
+      return await this.upgradeDatabase(filePath, (progress) => {
+        reached = progress.stage;
+        this.emitUpgradeView(tracker.update(progress), source);
+      });
+    } catch (error) {
+      this.upgradeFailedIn = reached;
+      throw error;
+    }
+  }
+
+  /**
+   * Upgrade progress of an existing database ("existing": the bar is the upgrade's own) or of the database the legacy
+   * import just wrote ("imported": the upgrade fills what the import left of the bar). Emitted only when what the
+   * overlay shows changes.
+   */
+  private emitUpgradeView(view: HistoryUpgradeView, source: "existing" | "imported"): void {
+    const imported = source === "imported";
+    const percent = imported
+      ? LEGACY_IMPORT_PERCENT_SHARE + Math.floor((view.percent * (100 - LEGACY_IMPORT_PERCENT_SHARE)) / 100)
+      : view.percent;
+    if (
+      this.state.phase === "upgrading" &&
+      this.state.percent === percent &&
+      this.state.message === view.message
+    ) {
+      return;
+    }
+    this.emitState({
+      status: "running",
+      ready: false,
+      active: true,
+      blocking: true,
+      detectedLegacy: imported,
+      upgrading: true,
+      phase: "upgrading",
+      title: imported ? "Migrating conversation history" : "Upgrading conversation history",
+      message: view.message,
+      // the upgrade counts no units: after an import its counter stays full, otherwise there is none
+      completedUnits: imported ? this.state.totalUnits : 0,
+      totalUnits: imported ? this.state.totalUnits : 0,
       percent,
     });
   }
@@ -384,12 +484,13 @@ export class HistoryStorageMigration {
       active: false,
       blocking: false,
       detectedLegacy: this.state.detectedLegacy,
+      upgrading: this.state.upgrading,
       phase: "done",
       title: "History storage ready",
       message,
       completedUnits: this.state.totalUnits,
       totalUnits: this.state.totalUnits,
-      percent: this.state.totalUnits > 0 ? 100 : this.state.percent,
+      percent: this.state.totalUnits > 0 || this.state.upgrading ? 100 : this.state.percent,
     });
   }
 

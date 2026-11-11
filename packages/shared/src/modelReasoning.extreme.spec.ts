@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import * as shared from './index'
+import { MODEL_ROLES } from './modelRoles'
 import {
   FALLBACK_REASONING_EFFORT,
   MODEL_PROFILE_KINDS,
   REASONING_EFFORTS,
   REASONING_LEVEL_NAME_MAX_LENGTH,
-  REASONING_ROLES,
   clampReasoningEffort,
   effectiveReasoningEffort,
   isModelProfileKind,
@@ -70,7 +70,7 @@ const piClamp = (available: readonly ReasoningEffort[], level: ReasoningEffort):
 runCase('vocabulary: pi\'s seven levels in order, two profile kinds, four roles, exported from the package root', () => {
   assert.deepEqual([...REASONING_EFFORTS], ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
   assert.deepEqual([...MODEL_PROFILE_KINDS], ['global', 'composable'])
-  assert.deepEqual([...REASONING_ROLES], ['main', 'action', 'thinking', 'compaction'])
+  assert.deepEqual([...MODEL_ROLES], ['main', 'action', 'thinking', 'compaction'])
   assert.equal(FALLBACK_REASONING_EFFORT, 'medium')
   for (const level of levels) assert.equal(isReasoningEffort(level), true, level)
   for (const other of ['none', 'Off', 'HIGH', ' high', 'high ', '', 'ultra', 0, null, undefined, ['high'], { high: 1 }]) {
@@ -399,7 +399,7 @@ runCase('profile efforts: known roles with a level each, in canonical order; a g
   for (const input of [undefined, null, 'high', ['high'], {}, { main: 'HIGH' }, { main: 3 }, Object.create({ main: 'high' })]) {
     assert.equal(normalizeProfileEfforts(input, 'composable'), undefined, json(input))
   }
-  const full = Object.fromEntries(REASONING_ROLES.map((role, index) => [role, levels[index]]))
+  const full = Object.fromEntries(MODEL_ROLES.map((role, index) => [role, levels[index]]))
   assert.deepEqual(normalizeProfileEfforts(full, 'composable'), full)
   assert.deepEqual(normalizeProfileEfforts(JSON.parse('{"__proto__":"high","main":"off"}'), 'composable'), { main: 'off' })
 })
@@ -418,7 +418,7 @@ runCase('the effort a call runs at: none without a section; the request (else th
   }
 })
 
-runCase('owned request keys per API and dialect (plan 3.4), frozen; a model without a usable section owns none', () => {
+runCase('owned request keys per API and dialect, frozen; a model without a usable section owns none', () => {
   const expected: Record<string, string[]> = {
     'openai-chat/none': ['reasoning_effort'],
     'openai-chat/deepseek': ['thinking', 'reasoning_effort'],

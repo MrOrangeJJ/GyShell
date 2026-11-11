@@ -20,7 +20,6 @@ import { NodeMcpToolService } from "../../adapters/node/NodeMcpToolService";
 import { NodeSkillService } from "../../adapters/node/NodeSkillService";
 import { NodeMemoryService } from "../../adapters/node/NodeMemoryService";
 import { NodeAccessTokenService } from "../../adapters/node/NodeAccessTokenService";
-import { ModelCapabilityService } from "../../services/ModelCapabilityService";
 import {
   buildBuiltInToolStatusSummary,
 } from "../../services/Gateway/toolingSummary";
@@ -33,7 +32,9 @@ import { createAutoTerminalConfig } from "../../services/terminal/terminalConnec
 import { TerminalCommandDraftService } from "../../services/TerminalCommandDraftService";
 import { HistoryStorageMigration } from "../../services/history/HistoryStorageMigration";
 import { HistorySqliteStore } from "../../services/history/HistorySqliteStore";
+import { acquireDataFolderLock } from "../../services/dataFolderLock";
 import { AgentSettingProfileService } from "../../services/AgentSettingProfileService";
+import { createModelProfileBridge } from "../../services/settings/modelProfileBridge";
 import {
   isExperimentalToolConfirmationRequired,
 } from "../../services/settings/experimentalToolConsent";
@@ -62,6 +63,8 @@ function resolveDataDir(): string {
 
 export async function startGyBackend(): Promise<void> {
   const dataDir = resolveDataDir();
+  // one GyShell process per data folder, taken before anything in it is read or written; held until exit
+  acquireDataFolderLock(dataDir);
   process.env.GYSHELL_STORE_DIR = dataDir;
   const historyMigration = new HistoryStorageMigration({ baseDir: dataDir });
   await historyMigration.run();
@@ -90,7 +93,6 @@ export async function startGyBackend(): Promise<void> {
   const skillService = new NodeSkillService(dataDir, settingsService);
   const memoryService = new NodeMemoryService(dataDir);
   const accessTokenService = new NodeAccessTokenService(dataDir);
-  const modelCapabilityService = new ModelCapabilityService();
   const imageAttachmentService = new ImageAttachmentService(dataDir);
 
   const terminalStateStore = new TerminalStateStore(
@@ -134,6 +136,8 @@ export async function startGyBackend(): Promise<void> {
     memoryService,
     onSettingsChanged: (settings) => agentService.updateSettings(settings),
     onActiveProfileSnapshotChanged: (settings) =>
+      gatewayService.broadcastRaw("settings:updated", settings),
+    onModelSettingsChanged: (settings) =>
       gatewayService.broadcastRaw("settings:updated", settings),
   });
 
@@ -385,92 +389,18 @@ export async function startGyBackend(): Promise<void> {
             );
           },
         },
-        profileBridge: {
-          getProfiles: () => {
-            const snapshot = settingsService.getSettings();
-            const modelNameById = new Map(
-              snapshot.models.items.map((item) => [item.id, item.model]),
-            );
-            return {
-              activeProfileId: snapshot.models.activeProfileId,
-              profiles: snapshot.models.profiles.map((profile) => ({
-                id: profile.id,
-                name: profile.name,
-                globalModelId: profile.globalModelId,
-                modelName: modelNameById.get(profile.globalModelId),
-              })),
-            };
-          },
-          setActiveProfile: async (profileId: string) => {
-            const snapshot = settingsService.getSettings();
-            const exists = snapshot.models.profiles.some(
-              (profile) => profile.id === profileId,
-            );
-            if (!exists) {
-              throw new Error(`Profile not found: ${profileId}`);
-            }
-
-            await agentSettingProfileService.applySettingsPatch({
-              models: {
-                items: snapshot.models.items,
-                profiles: snapshot.models.profiles,
-                activeProfileId: profileId,
-              },
-            });
-
-            const next = settingsService.getSettings();
-
-            const modelNameById = new Map(
-              next.models.items.map((item) => [item.id, item.model]),
-            );
-            return {
-              activeProfileId: next.models.activeProfileId,
-              profiles: next.models.profiles.map((profile) => ({
-                id: profile.id,
-                name: profile.name,
-                globalModelId: profile.globalModelId,
-                modelName: modelNameById.get(profile.globalModelId),
-              })),
-            };
-          },
-          probeModel: async (model: any) => {
-            return await modelCapabilityService.probe(model);
-          },
-        },
+        profileBridge: createModelProfileBridge({
+          settingsService,
+          agentSettingProfileService,
+        }),
         agentBridge: {
           exportHistory: async (sessionId, mode) => {
             await gatewayService.waitForRunCompletion(sessionId);
-            const backendSession = agentService.exportChatSession(sessionId);
-            if (!backendSession) {
+            const exported = agentService.exportHistory(sessionId, mode);
+            if (!exported) {
               throw new Error(`Session with ID ${sessionId} not found`);
             }
-            const uiSession = uiHistoryService.getSession(sessionId);
-            if (mode === "simple") {
-              const markdown = uiHistoryService.toReadableMarkdown(
-                uiSession?.messages || [],
-                uiSession?.title || backendSession.title,
-              );
-              return {
-                sessionId,
-                mode,
-                title: uiSession?.title || backendSession.title,
-                content: markdown,
-              };
-            }
-            return {
-              sessionId: backendSession.id,
-              mode,
-              title: uiSession?.title || backendSession.title,
-              lastCheckpointOffset: backendSession.lastCheckpointOffset,
-              createdAt: new Date(backendSession.createdAt).toISOString(),
-              updatedAt: new Date(backendSession.updatedAt).toISOString(),
-              frontendMessages: uiSession?.messages || [],
-              backendMessages: backendSession.messages.map((msg: any) => ({
-                messageId: msg.id,
-                messageType: msg.type,
-                messageData: msg.data,
-              })),
-            };
+            return exported;
           },
           getAllChatHistory: () => agentService.getAllChatHistory(),
           loadChatSession: (sessionId) =>
@@ -584,6 +514,8 @@ export async function startGyBackend(): Promise<void> {
             );
             return next;
           },
+          changeModels: (change) =>
+            agentSettingProfileService.changeModelSettings(change),
         },
         commandPolicyBridge: {
           getLists: async () => {

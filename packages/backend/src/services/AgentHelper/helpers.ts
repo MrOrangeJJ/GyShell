@@ -1,10 +1,16 @@
-import { ChatOpenAI } from '@langchain/openai'
 import type { BaseMessage } from '@langchain/core/messages'
 import type { AgentEvent, ModelDefinition, BackendSettings } from '../../types'
 import { buildActionModelHistory } from './utils/action_model_history'
-import { extractText, parseStrictJsonObject, isEphemeral, markEphemeral } from './utils/common'
-import { createChatModel, getMaxTokensForModel, computeReadFileSupport, getEnabledBuiltInTools, isBuiltInToolEnabled } from './utils/model_config'
-import { invokeWithRetry, isAbortError, isRetryableError, extractErrorDetails } from './utils/runtime'
+import { extractText, parseStrictJsonObject } from '../llmCore/text'
+import { isEphemeral, markEphemeral } from './utils/common'
+import {
+  getMaxTokensForModel,
+  computeReadFileSupportForModels,
+  getEnabledBuiltInTools,
+  isBuiltInToolEnabled
+} from './utils/model_config'
+import { isAbortError } from '../llmCore/error_predicates'
+import { invokeWithRetry, isRetryableError, extractErrorDetails } from './utils/runtime'
 
 /**
  * Helper functions for AgentService_v2
@@ -71,13 +77,6 @@ export class AgentHelpers {
   }
 
   /**
-   * Factory for creating ChatOpenAI instances
-   */
-  createChatModel(item: ModelDefinition, temperature: number): ChatOpenAI {
-    return createChatModel(item, temperature)
-  }
-
-  /**
    * Custom retry logic for model invocation
    */
   async invokeWithRetry<T>(
@@ -100,10 +99,8 @@ export class AgentHelpers {
     return extractErrorDetails(error)
   }
 
-  computeReadFileSupport(
-    ...profiles: Array<ModelDefinition['profile'] | undefined>
-  ): { image: boolean } {
-    return computeReadFileSupport(...profiles)
+  computeReadFileSupportForModels(models: readonly ModelDefinition[]): { image: boolean } {
+    return computeReadFileSupportForModels(models)
   }
 
   /**

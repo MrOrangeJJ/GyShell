@@ -6,21 +6,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   MODEL_PROFILE_KINDS,
+  MODEL_ROLES,
+  PROFILE_BINDABLE_ROLES,
+  PROFILE_ROLE_MODEL_ID_FIELDS,
   REASONING_EFFORTS,
-  REASONING_ROLES,
   applyModelSettingsChange,
   normalizeModelReasoning,
   profileEffortControl as sharedProfileEffortControl,
   resolveModelEndpoint,
+  type ModelRole,
   type ReasoningEffort,
-  type ReasoningRole,
 } from "@gyshell/shared";
 import type { ModelDefinition } from "../../lib/ipcTypes";
 import { en } from "../../translations/en";
 import { zh } from "../../translations/zh";
 import {
-  PROFILE_BINDABLE_ROLES,
-  PROFILE_ROLE_MODEL_FIELDS,
   asComposableProfile,
   asGlobalProfile,
   newProfile,
@@ -30,7 +30,7 @@ import {
   withRoleModel,
   type ModelProfile,
   type ProfileEffortControl,
-} from "./modelProfileModel";
+} from "../../lib/modelProfileModel";
 
 const runCase = async (name: string, fn: () => void | Promise<void>): Promise<void> => {
   await fn();
@@ -94,7 +94,7 @@ void (async () => {
     // nothing stored: the model's default
     assert.equal(profileEffortControl(globalProfile("m-main"), ITEMS, "main")?.value, "medium");
     // a global profile has one effort for every role
-    for (const role of REASONING_ROLES) {
+    for (const role of MODEL_ROLES) {
       assert.deepEqual(profileEffortControl(globalProfile("m-main", { main: "low" }), ITEMS, role), { options: ["off", "low", "medium", "high"], value: "low", modelId: "m-main" }, role);
     }
     // a role effort left in a global profile is not read (normalization drops it)
@@ -103,7 +103,7 @@ void (async () => {
     assert.deepEqual(profileEffortControl(globalProfile("m-anth", { main: "medium" }), ITEMS, "main"), { options: ["off", "low", "high"], value: "high", modelId: "m-anth" });
     // no select: a main model without a section, with a section its API cannot use, or no main model at all
     for (const id of ["m-plain", "m-junk-section", "ghost", ""]) {
-      for (const role of REASONING_ROLES) {
+      for (const role of MODEL_ROLES) {
         assert.equal(profileEffortControl(globalProfile(id, { main: "high" }), ITEMS, role), undefined, `${id} ${role}`);
       }
     }
@@ -178,12 +178,12 @@ void (async () => {
       const ids = [undefined, "", "ghost", ...items.map((item) => item.id)];
       const kind = pick(MODEL_PROFILE_KINDS);
       const efforts: Record<string, unknown> = {};
-      for (const role of REASONING_ROLES) if (rand() < 0.5) efforts[role] = pick([...REASONING_EFFORTS, "bogus"]);
+      for (const role of MODEL_ROLES) if (rand() < 0.5) efforts[role] = pick([...REASONING_EFFORTS, "bogus"]);
       const profile: ModelProfile = { id: "p", name: "P", kind, globalModelId: pick(ids) ?? "", efforts: efforts as never };
       if (kind === "composable") {
         for (const role of PROFILE_BINDABLE_ROLES) {
           const id = pick(ids);
-          if (id !== undefined) profile[PROFILE_ROLE_MODEL_FIELDS[role]] = id;
+          if (id !== undefined) profile[PROFILE_ROLE_MODEL_ID_FIELDS[role]] = id;
         }
       }
       const label = `seed=${seed} i=${i} ${JSON.stringify({ profile, items })}`;
@@ -197,13 +197,13 @@ void (async () => {
         return item && hasKey(item) ? item : undefined;
       };
       const thinking = own(profile.thinkingModelId) ?? main;
-      const serving: Record<ReasoningRole, ModelDefinition | undefined> = {
+      const serving: Record<ModelRole, ModelDefinition | undefined> = {
         main,
         action: own(profile.actionModelId) ?? main,
         thinking,
         compaction: own(profile.compactionModelId) ?? thinking,
       };
-      for (const role of REASONING_ROLES) {
+      for (const role of MODEL_ROLES) {
         const servingModel = main ? serving[role] : undefined;
         const section = servingModel ? normalizeModelReasoning(servingModel.reasoning, resolveModelEndpoint(servingModel).apiType) : undefined;
         const requestedRaw = (kind === "global" ? efforts.main : efforts[role]) as string | undefined;
@@ -223,7 +223,7 @@ void (async () => {
       if (kind === "composable") {
         for (const role of PROFILE_BINDABLE_ROLES) {
           const row = profileRoleRow(profile, items, role);
-          const named = find(profile[PROFILE_ROLE_MODEL_FIELDS[role]]);
+          const named = find(profile[PROFILE_ROLE_MODEL_ID_FIELDS[role]]);
           assert.equal(row.selected, named ? named.id : "", `${label} ${role}`);
           assert.equal(row.noKey, named !== undefined && !hasKey(named), `${label} ${role}`);
           const inheritsThinking = role === "compaction" && main !== undefined && own(profile.thinkingModelId) !== undefined;
@@ -236,9 +236,9 @@ void (async () => {
   });
 
   await runCase("picking in a select: the shown level writes nothing, any other level is stored as chosen for the role", async () => {
-    const calls: Array<[string, ReasoningRole, ReasoningEffort]> = [];
+    const calls: Array<[string, ModelRole, ReasoningEffort]> = [];
     const store = {
-      async setProfileEffort(profileId: string, role: ReasoningRole, effort: ReasoningEffort) {
+      async setProfileEffort(profileId: string, role: ModelRole, effort: ReasoningEffort) {
         calls.push([profileId, role, effort]);
       },
     };
@@ -419,11 +419,11 @@ void (async () => {
 
     const asGlobal = asGlobalProfile(stored);
     assert.equal(asGlobal.kind, "global");
-    for (const role of PROFILE_BINDABLE_ROLES) assert.equal(PROFILE_ROLE_MODEL_FIELDS[role] in asGlobal, false, role);
+    for (const role of PROFILE_BINDABLE_ROLES) assert.equal(PROFILE_ROLE_MODEL_ID_FIELDS[role] in asGlobal, false, role);
     // saved through the store's change: only the main effort is kept, as settings normalization stores it
     const afterGlobal = applyModelSettingsChange(lists, { type: "upsertProfile", profile: asGlobal }).profiles[0];
     assert.deepEqual(afterGlobal, { id: "p", name: "P", kind: "global", globalModelId: "m-main", efforts: { main: "high" } });
-    for (const role of REASONING_ROLES) {
+    for (const role of MODEL_ROLES) {
       assert.equal(profileEffortControl(afterGlobal, ITEMS, role)?.value, "high", `${role} runs at the one effort`);
       assert.equal(profileEffortControl(afterGlobal, ITEMS, role)?.modelId, "m-main", role);
     }
@@ -448,16 +448,19 @@ void (async () => {
   });
 
   await runCase("binding a role model: the field of the role is set, or removed for the inherit option; the input is kept", () => {
-    assert.deepEqual(PROFILE_ROLE_MODEL_FIELDS, { action: "actionModelId", thinking: "thinkingModelId", compaction: "compactionModelId" });
+    assert.deepEqual(
+      Object.fromEntries(PROFILE_BINDABLE_ROLES.map((role) => [role, PROFILE_ROLE_MODEL_ID_FIELDS[role]])),
+      { action: "actionModelId", thinking: "thinkingModelId", compaction: "compactionModelId" },
+    );
     assert.deepEqual([...PROFILE_BINDABLE_ROLES], ["action", "thinking", "compaction"]);
     const base = composable({ thinkingModelId: "m-anth" });
     for (const role of PROFILE_BINDABLE_ROLES) {
       const bound = withRoleModel(base, role, "m-plain");
-      assert.equal(bound[PROFILE_ROLE_MODEL_FIELDS[role]], "m-plain", role);
+      assert.equal(bound[PROFILE_ROLE_MODEL_ID_FIELDS[role]], "m-plain", role);
       const cleared = withRoleModel(bound, role, "");
-      assert.equal(PROFILE_ROLE_MODEL_FIELDS[role] in cleared, false, role);
+      assert.equal(PROFILE_ROLE_MODEL_ID_FIELDS[role] in cleared, false, role);
       for (const other of PROFILE_BINDABLE_ROLES) {
-        if (other !== role) assert.equal(cleared[PROFILE_ROLE_MODEL_FIELDS[other]], base[PROFILE_ROLE_MODEL_FIELDS[other]], `${role} keeps ${other}`);
+        if (other !== role) assert.equal(cleared[PROFILE_ROLE_MODEL_ID_FIELDS[other]], base[PROFILE_ROLE_MODEL_ID_FIELDS[other]], `${role} keeps ${other}`);
       }
     }
     assert.equal(base.thinkingModelId, "m-anth");
@@ -468,7 +471,7 @@ void (async () => {
     for (const translations of [en, zh]) {
       assert.deepEqual(Object.keys(translations.settings.profileKinds).sort(), [...MODEL_PROFILE_KINDS].sort());
       assert.deepEqual(Object.keys(translations.settings.profileKindDescriptions).sort(), [...MODEL_PROFILE_KINDS].sort());
-      assert.deepEqual(Object.keys(translations.settings.profileRoles), [...REASONING_ROLES]);
+      assert.deepEqual(Object.keys(translations.settings.profileRoles), [...MODEL_ROLES]);
       assert.deepEqual(Object.keys(translations.settings.profileRoleNoKey).sort(), ["main", "thinking"]);
       for (const text of [
         ...Object.values(translations.settings.profileKinds),

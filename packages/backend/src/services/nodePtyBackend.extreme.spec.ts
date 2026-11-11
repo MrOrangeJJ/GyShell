@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import { COMMAND_CAPTURE_MAX_UTF8_BYTES } from '@gyshell/shared'
 import { NodePtyBackend } from './NodePtyBackend'
+import { McpRuntimeCore } from '../mcp/McpRuntimeCore'
 import { buildLocalShellEnvironment } from './terminal/localShellEnvironment'
 import {
   buildInitializationReadyMarker,
@@ -270,6 +271,35 @@ const run = async (): Promise<void> => {
         decoded.includes(Buffer.from(marker, 'utf8').toString('base64')),
       'the winpty bootstrap should render the token-bound marker through PowerShell output'
     )
+  })
+
+  await runCase('terminals, background commands and MCP servers do not inherit GyShell\'s data folder', () => {
+    const previous = process.env.GYSHELL_STORE_DIR
+    const sentinel = '__GYSHELL_LAB_INHERITED_ENV'
+    process.env.GYSHELL_STORE_DIR = '/lab/gyshell-store'
+    process.env[sentinel] = 'kept'
+    try {
+      const backend = new NodePtyBackend() as any
+      const mcp = new McpRuntimeCore({ getConfigPath: () => '/lab/mcp.json' }) as any
+      for (const [label, env] of [
+        ['terminal', buildLocalShellEnvironment(backend.getSafeEnv())],
+        ['background command', backend.buildMonitorExecEnv()],
+        ['MCP server', mcp.buildEnv('node')],
+      ] as const) {
+        assertEqual(env.GYSHELL_STORE_DIR, undefined, `${label}: GYSHELL_STORE_DIR`)
+        assertEqual(env[sentinel], 'kept', `${label}: the rest of the environment is inherited`)
+      }
+      assertEqual(
+        mcp.buildEnv('node', { GYSHELL_STORE_DIR: '/lab/mcp-store' }).GYSHELL_STORE_DIR,
+        '/lab/mcp-store',
+        'an MCP server whose own env sets it gets it'
+      )
+      assertEqual(process.env.GYSHELL_STORE_DIR, '/lab/gyshell-store', 'the app keeps its own setting')
+    } finally {
+      delete process.env[sentinel]
+      if (previous === undefined) delete process.env.GYSHELL_STORE_DIR
+      else process.env.GYSHELL_STORE_DIR = previous
+    }
   })
 
   await runCase('local PowerShell exposes its initial sidecar baseline only after readiness', () => {

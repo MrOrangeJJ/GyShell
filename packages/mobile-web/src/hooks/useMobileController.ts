@@ -1,4 +1,5 @@
 import React from "react";
+import type { ProfileSummary, ReasoningEffort } from "@gyshell/shared";
 import { GatewayClient } from "../gateway-client";
 import {
   loadGatewayAccessTokenFromStorage,
@@ -89,7 +90,6 @@ import type {
   CreateTerminalTarget,
   GatewayConnectionsSnapshot,
   GatewayMemorySnapshot,
-  GatewayProfileSummary,
   GatewaySessionSnapshot,
   GatewaySessionSummary,
   GatewaySshConnectionSummary,
@@ -110,7 +110,7 @@ interface ViewState {
   skills: SkillSummary[];
   mcpTools: McpServerSummary[];
   builtInTools: BuiltInToolSummary[];
-  profiles: GatewayProfileSummary[];
+  profiles: ProfileSummary[];
   activeProfileId: string;
   agentSettings: AgentSettingStateSummary | null;
   memoryEnabled: boolean;
@@ -204,7 +204,7 @@ export interface MobileControllerState {
   skills: SkillSummary[];
   mcpTools: McpServerSummary[];
   builtInTools: BuiltInToolSummary[];
-  profiles: GatewayProfileSummary[];
+  profiles: ProfileSummary[];
   activeProfileId: string;
   agentSettings: AgentSettingStateSummary | null;
   agentSettingsLoading: boolean;
@@ -257,6 +257,10 @@ export interface MobileControllerActions {
   sendMessage: () => Promise<void>;
   stopActiveSession: () => Promise<void>;
   updateProfile: (profileId: string) => Promise<void>;
+  updateProfileEffort: (
+    profileId: string,
+    effort: ReasoningEffort,
+  ) => Promise<void>;
   reloadSkills: () => Promise<void>;
   setSkillEnabled: (name: string, enabled: boolean) => Promise<void>;
   reloadMemory: () => Promise<void>;
@@ -603,7 +607,7 @@ export function useMobileController(): {
         throw new Error("No terminal is available on backend.");
       }
 
-      let profiles: GatewayProfileSummary[] = [];
+      let profiles: ProfileSummary[] = [];
       let activeProfileId = "";
       let skills: SkillSummary[] = [];
       let skillsUnavailable = false;
@@ -629,7 +633,7 @@ export function useMobileController(): {
       try {
         const profilePayload = await client.request<{
           activeProfileId: string;
-          profiles: GatewayProfileSummary[];
+          profiles: ProfileSummary[];
         }>("models:getProfiles", {});
         profiles = profilePayload.profiles || [];
         activeProfileId = profilePayload.activeProfileId || "";
@@ -1693,7 +1697,7 @@ export function useMobileController(): {
       try {
         const payload = await client.request<{
           activeProfileId: string;
-          profiles: GatewayProfileSummary[];
+          profiles: ProfileSummary[];
         }>("models:setActiveProfile", { profileId });
 
         setView((previous) => ({
@@ -1704,6 +1708,29 @@ export function useMobileController(): {
         }));
       } catch (error) {
         setConnectionError(`Failed to switch profile: ${safeError(error)}`);
+      }
+    },
+    [client],
+  );
+
+  /** The chat effort switch: the main role of the profile shown, as the window's; applies from the next run. */
+  const updateProfileEffort = React.useCallback(
+    async (profileId: string, effort: ReasoningEffort) => {
+      if (!profileId) return;
+      try {
+        const payload = await client.request<{
+          activeProfileId: string;
+          profiles: ProfileSummary[];
+        }>("models:setProfileEffort", { profileId, role: "main", effort });
+
+        setView((previous) => ({
+          ...previous,
+          profiles: payload.profiles,
+          activeProfileId: payload.activeProfileId,
+          statusLine: `Effort: ${effort}`,
+        }));
+      } catch (error) {
+        setConnectionError(`Failed to set the effort: ${safeError(error)}`);
       }
     },
     [client],
@@ -2530,6 +2557,7 @@ export function useMobileController(): {
     sendMessage,
     stopActiveSession,
     updateProfile,
+    updateProfileEffort,
     reloadSkills,
     setSkillEnabled,
     reloadMemory,

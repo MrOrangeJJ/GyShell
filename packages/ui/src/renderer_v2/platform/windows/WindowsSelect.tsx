@@ -25,6 +25,15 @@ interface WindowsSelectProps {
   hideArrow?: boolean;
   menuClassName?: string;
   menuZIndex?: number;
+  /** hover text of the trigger; default: the selected option's label */
+  title?: string;
+  /** what the select chooses; the trigger is then named "<ariaLabel>: <selected label>" */
+  ariaLabel?: string;
+  /**
+   * An element around the trigger whose click toggles the select itself (the chat footer's pills): a mousedown
+   * there is not an outside click, else the list would close on mousedown and open again on the click.
+   */
+  toggleArea?: React.RefObject<HTMLElement | null>;
 }
 
 export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
@@ -39,6 +48,9 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
       hideArrow,
       menuClassName,
       menuZIndex,
+      title,
+      ariaLabel,
+      toggleArea,
     },
     ref,
   ) => {
@@ -120,7 +132,11 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
         const menu = menuRef.current;
         const target = e.target as Node;
         if (!root) return;
-        if (!root.contains(target) && !menu?.contains(target)) {
+        if (
+          !root.contains(target) &&
+          !menu?.contains(target) &&
+          !toggleArea?.current?.contains(target)
+        ) {
           setOpen(false);
         }
       };
@@ -148,7 +164,7 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
         window.removeEventListener("resize", onReflow);
         window.removeEventListener("scroll", onReflow, true);
       };
-    }, [open, recomputeMenuPosition]);
+    }, [open, recomputeMenuPosition, toggleArea]);
 
     return (
       <div
@@ -169,8 +185,11 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
           }}
           aria-haspopup="listbox"
           aria-expanded={open}
+          aria-label={
+            ariaLabel ? `${ariaLabel}: ${active?.label || ""}` : undefined
+          }
           ref={triggerRef}
-          title={active?.label || ""}
+          title={title ?? (active?.label || "")}
         >
           <span className="win-select-label">{active?.label || ""}</span>
           {!hideArrow && <ChevronDown size={12} />}
@@ -198,7 +217,10 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
                   key={o.value}
                   type="button"
                   className={`win-select-option ${o.value === value ? "is-selected" : ""}`}
-                  onClick={() => {
+                  onClick={(e) => {
+                    // React carries this click through the portal to a parent wrapper that toggles the
+                    // select (chat profile and effort, command draft); without this the list reopens.
+                    e.stopPropagation();
                     onChange(o.value);
                     setOpen(false);
                   }}

@@ -1,4 +1,4 @@
-import { forwardRef } from 'react'
+import { forwardRef, type RefObject } from 'react'
 import { WindowsSelect, type SelectOption, type SelectHandle } from './windows/WindowsSelect'
 
 export interface SelectProps {
@@ -13,6 +13,12 @@ export interface SelectProps {
   hideArrow?: boolean
   menuClassName?: string
   menuZIndex?: number
+  /** hover text of the trigger; default: the selected option's label */
+  title?: string
+  /** what the select chooses; the trigger is then named "<ariaLabel>: <selected label>" */
+  ariaLabel?: string
+  /** an element around the trigger whose click toggles the select (see WindowsSelect) */
+  toggleArea?: RefObject<HTMLElement | null>
 }
 
 export const Select = forwardRef<SelectHandle, SelectProps>(({
@@ -24,7 +30,10 @@ export const Select = forwardRef<SelectHandle, SelectProps>(({
   className,
   hideArrow,
   menuClassName,
-  menuZIndex
+  menuZIndex,
+  title,
+  ariaLabel,
+  toggleArea
 }, ref) => {
   // Note: Native <select> cannot separate trigger styling from the OS popup.
   // We use a single custom Select implementation across all platforms for consistent UI.
@@ -40,6 +49,9 @@ export const Select = forwardRef<SelectHandle, SelectProps>(({
       hideArrow={hideArrow}
       menuClassName={menuClassName}
       menuZIndex={menuZIndex}
+      title={title}
+      ariaLabel={ariaLabel}
+      toggleArea={toggleArea}
     />
   )
 })

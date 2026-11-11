@@ -6,7 +6,10 @@ import { SettingsView } from "./components/Settings/SettingsView";
 import { ConnectionsView } from "./components/Connections/ConnectionsView";
 import { ConfirmDialog } from "./components/Common/ConfirmDialog";
 import { LayoutWorkspace } from "./components/Layout/LayoutWorkspace";
-import { shouldShowHistoryMigrationOverlay } from "./lib/historyMigrationOverlay";
+import {
+  historyMigrationUnitsLabel,
+  shouldShowHistoryMigrationOverlay,
+} from "./lib/historyMigrationOverlay";
 import "./styles/app.scss";
 
 const store = new AppStore();
@@ -83,6 +86,7 @@ export const App: React.FC = observer(() => {
     0,
     Math.min(100, historyMigrationState?.percent ?? 0),
   );
+  const migrationUnitsLabel = historyMigrationUnitsLabel(historyMigrationState);
   const hasVersionDifference =
     !!versionInfo &&
     versionInfo.status !== "error" &&
@@ -179,10 +183,7 @@ export const App: React.FC = observer(() => {
               </div>
               <div className="gyshell-startup-progress-meta">
                 <span>{migrationPercent}%</span>
-                <span>
-                  {historyMigrationState?.completedUnits || 0}/
-                  {historyMigrationState?.totalUnits || 0}
-                </span>
+                {migrationUnitsLabel ? <span>{migrationUnitsLabel}</span> : null}
               </div>
               {historyMigrationState?.error ? (
                 <pre className="gyshell-startup-error">

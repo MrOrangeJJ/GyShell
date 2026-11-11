@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { openBetterSqlite3Database } from "./betterSqlite3Runtime";
+import { openBetterSqlite3Database, type DatabaseHandle } from "./betterSqlite3Runtime";
 import { HistorySqliteStore } from "./HistorySqliteStore";
 import { HistoryStorageMigration } from "./HistoryStorageMigration";
 import { resolveHistoryStoragePaths } from "./historyStoragePaths";
@@ -31,7 +31,7 @@ import {
   type MigrationBackupRef,
   type MigrationPlan,
   type MigrationProgressReporter,
-} from "../model/migrationJournal";
+} from "./migrationJournal";
 import { GY_TURN_META_KEY, validateTurnMeta } from "../model/turnMeta";
 import { GYSHELL_BASE_SYSTEM_MARKER, isGeneratedSystemPromptMessage } from "../AgentHelper/prompts";
 import { mapStoredMessagesToChatMessages } from "@langchain/core/messages";
@@ -39,8 +39,6 @@ import { mapStoredMessagesToChatMessages } from "@langchain/core/messages";
 // History schema v2 and its journaled migration: fresh databases start at v2,
 // older ones are upgraded with a backup, per-step transactions, verification and restore on failure; newer ones are
 // refused. Every case works on temporary database files only.
-
-type DatabaseHandle = InstanceType<typeof import("better-sqlite3")>;
 
 const runCase = async (
   name: string,
@@ -613,9 +611,15 @@ const openStore = (filePath: string, label: string): void => {
 };
 
 const run = async (): Promise<void> => {
-  await runCase("the history constants match the app's prompt marker and turn metadata key", () => {
+  await runCase("the history prompt marker matches the app's, and the turn metadata key is the stored one", () => {
     assert.equal(GENERATED_SYSTEM_PROMPT_MARKER, GYSHELL_BASE_SYSTEM_MARKER);
     assert.equal(GY_TURN_META_KEY, "gyshell_turn");
+  });
+
+  await runCase("the newest migration plan ends at the current schema version", () => {
+    // a new schema version needs its own plan from the previous one
+    assert.equal(HISTORY_V2_PLAN.fromVersion, 1);
+    assert.equal(HISTORY_V2_PLAN.toVersion, HISTORY_SCHEMA_VERSION);
   });
 
   await runCase("a new database starts at v2 with the new column and tables, without a migration", () => {
@@ -712,13 +716,11 @@ const run = async (): Promise<void> => {
       assert.equal(unknownMeta(id).replayable, false, id);
     }
     assert.equal(unknownMeta("k-r").provenance.model, "deepseek-reasoner");
-    // UI rows are kept as they were; the upgrade only adds ui_sessions.write_version, at 0 (never written since)
+    // UI rows are kept as they were
     const uiAfter = withDb(filePath, (db) => {
       const uiSessions = db.prepare("SELECT * FROM ui_sessions").all() as Array<Record<string, unknown>>;
       assert.ok(uiSessions.length > 0);
-      assert.deepEqual(uiSessions.map((row) => row.write_version), uiSessions.map(() => 0));
-      const withoutVersion = uiSessions.map(({ write_version: _version, ...row }) => row);
-      return JSON.stringify([withoutVersion, db.prepare("SELECT * FROM ui_session_messages").all()]);
+      return JSON.stringify([uiSessions, db.prepare("SELECT * FROM ui_session_messages").all()]);
     });
     assert.equal(uiAfter, uiBefore);
     // the store reads the upgraded data, and the runtime window follows the renumbered marker
@@ -1011,7 +1013,6 @@ const run = async (): Promise<void> => {
       ["unmarked output", [{ id: "f", rows: [{ position: 0, id: "f0", type: "ai", data: stored("ai", "x", { _gyshellMessageId: "f0" }, { response_metadata: { output: [{ type: "reasoning" }] } }) }] }], /assistant row f0 of session f has unmarked native material/, () => {}],
       ["no native_sidecars", [], /native_sidecars table is missing/, (db) => db.exec("DROP TABLE native_sidecars")],
       ["no chat_session_claims", [], /chat_session_claims table is missing/, (db) => db.exec("DROP TABLE chat_session_claims")],
-      ["no ui write version", [], /ui_sessions\.write_version is missing/, (db) => db.exec("ALTER TABLE ui_sessions DROP COLUMN write_version")],
     ];
     for (const [label, sessions, pattern, damage] of cases) {
       const filePath = path.join(tempDir(), `verify-${label.replace(/ /g, "-")}.sqlite`);
@@ -1019,8 +1020,6 @@ const run = async (): Promise<void> => {
       withDb(filePath, (db) => {
         assert.throws(() => verifyHistorySchemaV2(db), /chat_sessions\.revision is missing/, `${label}: v1 has no revision column`);
         db.exec("ALTER TABLE chat_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
-        assert.throws(() => verifyHistorySchemaV2(db), /ui_sessions\.write_version is missing/, `${label}: v1 has no UI write version`);
-        db.exec("ALTER TABLE ui_sessions ADD COLUMN write_version INTEGER NOT NULL DEFAULT 0");
         db.exec("CREATE TABLE native_sidecars (sidecar_id TEXT PRIMARY KEY)");
         db.exec("CREATE TABLE chat_session_claims (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)");
         damage(db);

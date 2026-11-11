@@ -3,18 +3,18 @@ import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { HumanMessage } from '@langchain/core/messages'
 import { z } from 'zod'
-import type { ModelReasoning, ProfileEfforts } from '@gyshell/shared'
+import type { ModelReasoning, ModelRole, ProfileEfforts } from '@gyshell/shared'
 import type { ModelDefinition, ModelProfile } from '../../types'
-import { isTerminalEvent, type CallSite, type ModelRole, type NormalizedEvent } from './contracts'
+import { isTerminalEvent, type CallSite, type NormalizedEvent } from './contracts'
 import { createProfileModelGate } from './profileGate'
 
 /**
  * Reasoning on the wire, end to end: a profile gate built from stored definitions sends each call through the real
  * adapter, client and request hook to a local server, which records the body and refuses the call (one request, no
- * retry). Every expected body is written out from the reasoning table of the model-flow plan (3.3), not computed
- * from the code under test: the API and dialect fields at a level, at off with and without a value, without a
- * reasoning section, at the calling role's effort clamped to the model, and over raw request parameters. No body
- * carries a temperature unless the request parameters set one.
+ * retry). Every expected body is written out by hand, not computed from the code under test: the API and dialect
+ * fields at a level, at off with and without a value, without a reasoning section, at the calling role's effort
+ * clamped to the model, and over raw request parameters. No body carries a temperature unless the request parameters
+ * set one.
  */
 
 const runCase = async (name: string, fn: () => Promise<void>): Promise<void> => {

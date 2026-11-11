@@ -9,11 +9,11 @@ import {
   type NativeSidecarDraft,
   type NativeSidecarRecord,
 } from "../model/nativeSidecar";
+import { HistorySqliteStore } from "./HistorySqliteStore";
 import {
-  HistorySqliteStore,
   StaleChatSessionWriteError,
   type ChatSessionNativeRecords,
-} from "./HistorySqliteStore";
+} from "./historyTypes";
 import type {
   StoredChatMessageRecord,
   StoredChatSessionRecord,

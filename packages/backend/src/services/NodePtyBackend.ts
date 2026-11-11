@@ -647,6 +647,9 @@ export class NodePtyBackend implements TerminalBackend {
     for (const [k, v] of Object.entries(process.env)) {
       if (typeof v === 'string') env[k] = v
     }
+    // GYSHELL_STORE_DIR is not handed on, even one the user set: a GyShell started from the terminal uses its own data
+    // folder (with this one's, it would find the folder locked and not start).
+    delete env.GYSHELL_STORE_DIR
     // Ensure TERM exists for many CLI apps
     if (!env.TERM) env.TERM = 'xterm-256color'
     return env

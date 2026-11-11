@@ -59,11 +59,22 @@ export async function readJsonSource(
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new CliUsageError(`${options.label} must be valid JSON: ${detail}`);
+    throw new CliUsageError(invalidJsonMessage(options.label, error));
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new CliUsageError(`${options.label} must be a JSON object.`);
   }
   return parsed as Record<string, unknown>;
+}
+
+/**
+ * The usage error for input that JSON.parse refused. Its message can quote the input, which may hold an API key, so
+ * only the position it names is kept.
+ */
+export function invalidJsonMessage(label: string, error: unknown): string {
+  const position =
+    error instanceof Error ? /at position (\d+)/.exec(error.message)?.[1] : undefined;
+  return position === undefined
+    ? `${label} must be valid JSON.`
+    : `${label} must be valid JSON (the first error is at position ${position}).`;
 }

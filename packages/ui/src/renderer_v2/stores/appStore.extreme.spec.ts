@@ -6,7 +6,7 @@ import {
   asComposableProfile,
   asGlobalProfile,
   withRoleModel,
-} from "../components/Settings/modelProfileModel";
+} from "../lib/modelProfileModel";
 import type { LayoutTree } from "../layout";
 import {
   WINDOW_CONTEXT,
@@ -917,6 +917,8 @@ const run = async (): Promise<void> => {
         apiKey: `key-${id}`,
         maxTokens: 1000,
         apiType: "openai-chat",
+        // levels for every effort the cases choose (a role whose model has none is refused)
+        reasoning: { efforts: { off: "none", low: "low", high: "high" }, defaultEffort: "low" },
       });
       const initial = () => ({
         items: [model("m1", "m1-v0"), model("m2", "m2-v0")],
@@ -1340,6 +1342,8 @@ const run = async (): Promise<void> => {
         apiKey: `key-${id}`,
         maxTokens: 1000,
         apiType: "openai-chat",
+        // levels for every effort the cases choose (a role whose model has none is refused)
+        reasoning: { efforts: { off: "none", low: "low", high: "high" }, defaultEffort: "low" },
       });
       const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
       // coverage: broadcasts received while an edit of this window waited for its answer; edits refused; edits stored
@@ -1356,11 +1360,13 @@ const run = async (): Promise<void> => {
       try {
         for (let schedule = 0; schedule < 300; schedule += 1) {
           const label = `seed=${seed0} schedule=${schedule}`;
+          // the effort choices are for c, whose main model m0 no edit touches: a choice is refused only as the other
+          // edits are (a role whose model has no levels, or none, is refused before anything is sent)
           const initial = {
-            items: [model("m1", "m1-v0"), model("m2", "m2-v0")],
+            items: [model("m0", "m0-v0"), model("m1", "m1-v0"), model("m2", "m2-v0")],
             profiles: [
               { id: "p1", name: "P-start", globalModelId: "m1" },
-              { id: "c", name: "C", kind: "composable", globalModelId: "m1", efforts: { main: "low" } },
+              { id: "c", name: "C", kind: "composable", globalModelId: "m0", efforts: { main: "low" } },
             ],
             activeProfileId: "p1",
           };
@@ -1602,7 +1608,7 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
-    "a profile role's effort is one named change: sent in order, kept by a later profile save from an older copy, refused for a global profile's other roles",
+    "a profile role's effort is one named change: sent in order, kept by a later profile save from an older copy, refused for a global profile's other roles and a role whose model has no levels",
     async () => {
       const originalWindow = (globalThis as any).window;
       const json = (value: unknown) => JSON.stringify(value);
@@ -1617,10 +1623,12 @@ const run = async (): Promise<void> => {
             apiType: "openai-chat",
             reasoning: { efforts: { off: "none", low: "low", high: "high" }, defaultEffort: "low" },
           },
+          { id: "plain", name: "Plain", model: "plain", apiKey: "k", maxTokens: 1000, apiType: "openai-chat" },
         ],
         profiles: [
           { id: "g", name: "G", kind: "global", globalModelId: "m1" },
           { id: "c", name: "C", kind: "composable", globalModelId: "m1", efforts: { main: "low" } },
+          { id: "flat", name: "Flat", kind: "composable", globalModelId: "m1", thinkingModelId: "plain" },
         ],
         activeProfileId: "g",
       });
@@ -1662,9 +1670,16 @@ const run = async (): Promise<void> => {
           assertEqual(json(storedProfile("c").efforts), json({ main: "low", thinking: "max", action: "off" }), "the other client's effort is kept");
         }
         {
-          // refused before anything is written: a global profile's other roles, an unknown profile
+          // refused before anything is written: a global profile's other roles, an unknown profile, a role whose model
+          // has no effort levels (the window shows no select for it)
           const { backend, store, shown } = setup();
-          for (const [profileId, role] of [["g", "thinking"], ["g", "action"], ["g", "compaction"], ["ghost", "main"]] as const) {
+          for (const [profileId, role] of [
+            ["g", "thinking"],
+            ["g", "action"],
+            ["g", "compaction"],
+            ["ghost", "main"],
+            ["flat", "thinking"],
+          ] as const) {
             let message = "";
             await store.setProfileEffort(profileId, role, "low").catch((error: Error) => {
               message = error.message;

@@ -9,9 +9,6 @@ import {
   Trash2,
   X,
   Key,
-  Globe,
-  Box,
-  Tag,
   Shield,
   Loader2,
   Wrench,
@@ -25,7 +22,7 @@ import {
 } from "lucide-react";
 import { observer } from "mobx-react-lite";
 import type { AppStore } from "../../stores/AppStore";
-import type { ModelDefinition, TerminalViewMode } from "../../lib/ipcTypes";
+import type { TerminalViewMode } from "../../lib/ipcTypes";
 import { BUILTIN_THEMES } from "../../theme/themes";
 import type { AppTheme } from "../../theme/themes";
 import "./settings.scss";
@@ -36,7 +33,11 @@ import { Select } from "../../platform/Select";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { getDefaultCommandDraftShortcut } from "../../lib/commandDraftShortcut";
 import { AgentSettingRailControls } from "./AgentSettingRailControls";
-import { ModelRequestParametersEditor } from "./ModelRequestParametersEditor";
+import { ModelEditor } from "./ModelEditor";
+import { ModelCard } from "./ModelCard";
+import { ModelProfileCard, ProfileKindChooser } from "./ModelProfileCards";
+import { asGlobalProfile, newProfile } from "../../lib/modelProfileModel";
+import type { ModelProfileKind } from "@gyshell/shared";
 
 function ThemeTile(props: {
   active?: boolean;
@@ -73,21 +74,6 @@ function ThemeTile(props: {
 }
 
 const RULES_PREVIEW_LIMIT = 28;
-const TAG_WIDTH_CHAR_PX = 7;
-const TAG_WIDTH_PADDING_PX = 10;
-const TAG_WIDTH_BORDER_PX = 2;
-
-function computeTagColumnWidth(labels: readonly string[]): string {
-  const longestLabelLength = labels.reduce(
-    (max, label) => Math.max(max, label.length),
-    0,
-  );
-  const widthPx =
-    longestLabelLength * TAG_WIDTH_CHAR_PX +
-    TAG_WIDTH_PADDING_PX +
-    TAG_WIDTH_BORDER_PX;
-  return `${Math.ceil(widthPx)}px`;
-}
 
 function RuleChipList(props: {
   t: any;
@@ -134,243 +120,6 @@ function RuleChipList(props: {
     </div>
   );
 }
-
-const ModelEditor = observer(
-  ({
-    store,
-    modelId,
-    onClose,
-  }: {
-    store: AppStore;
-    modelId?: string;
-    onClose: () => void;
-  }) => {
-    const t = store.i18n.t;
-    const existing = store.settings?.models.items.find((m) => m.id === modelId);
-    
-    const [draft, setDraft] = useState<ModelDefinition>(() => {
-        if (existing) {
-            return {
-                ...existing,
-                structuredOutputMode:
-            existing.structuredOutputMode === "on" ||
-            existing.structuredOutputMode === "off"
-                    ? existing.structuredOutputMode
-              : "auto",
-          maxTokens:
-            typeof existing.maxTokens === "number"
-              ? existing.maxTokens
-              : 200000,
-        };
-        }
-        return {
-            id: `model-${Date.now()}`,
-        name: "",
-        model: "",
-        baseUrl: "",
-        apiKey: "",
-            maxTokens: 200000,
-        structuredOutputMode: "auto",
-            supportsStructuredOutput: false,
-        supportsObjectToolChoice: false,
-      };
-    });
-    const [isSaving, setIsSaving] = useState(false);
-    const [requestParametersValid, setRequestParametersValid] = useState(true);
-
-    const updateRequestParameters = React.useCallback(
-      (requestParameters: ModelDefinition["requestParameters"]) => {
-        setDraft((current) => ({ ...current, requestParameters }));
-      },
-      [],
-    );
-    const updateRequestParametersValidity = React.useCallback(
-      (valid: boolean) => {
-        setRequestParametersValid(valid);
-      },
-      [],
-    );
-
-    React.useEffect(() => {
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape" && !isSaving) onClose();
-      };
-      window.addEventListener("keydown", handleKeyDown);
-      return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [isSaving, onClose]);
-
-    const save = async () => {
-      if (!requestParametersValid) return;
-      setIsSaving(true);
-        try {
-        await store.saveModel(draft);
-        onClose();
-        } finally {
-        setIsSaving(false);
-    }
-    };
-
-    return (
-        <div
-          className="model-editor-overlay"
-          role="presentation"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !isSaving) onClose();
-          }}
-        >
-            <div
-              className="model-editor-card"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="model-editor-title"
-            >
-                <div className="editor-header">
-                    <h3 id="model-editor-title">{modelId ? t.settings.editModel : t.settings.addModel}</h3>
-            <button
-              className="icon-btn-sm"
-              onClick={onClose}
-              disabled={isSaving}
-              title={t.common.close}
-              aria-label={t.common.close}
-            >
-              <X size={16} />
-            </button>
-                </div>
-                <div className="editor-body">
-                    {/* SSH-style compact rows: icon + input (no separate label) */}
-                    <div className="editor-row">
-                      <span className="editor-icon">
-                        <Tag size={16} strokeWidth={2} />
-                      </span>
-                      <input
-                        className="editor-input"
-                        placeholder={t.common.name}
-                        autoFocus
-                        value={draft.name}
-                        onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                        disabled={isSaving}
-                      />
-                    </div>
-                    <div className="editor-row">
-                      <span className="editor-icon">
-                        <Box size={16} strokeWidth={2} />
-                      </span>
-                      <input
-                        className="editor-input"
-                        placeholder={t.settings.providerModel}
-                        value={draft.model}
-                        onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                        disabled={isSaving}
-                      />
-                    </div>
-                    <div className="editor-row">
-                      <span className="editor-icon">
-                        <Globe size={16} strokeWidth={2} />
-                      </span>
-                      <input
-                        className="editor-input"
-                        placeholder={`${t.settings.baseUrl} (${t.common.edit})`}
-                value={draft.baseUrl || ""}
-                onChange={(e) =>
-                  setDraft({ ...draft, baseUrl: e.target.value })
-                }
-                        disabled={isSaving}
-                      />
-                    </div>
-                    <div className="editor-row">
-                      <span className="editor-icon">
-                        <Key size={16} strokeWidth={2} />
-                      </span>
-                      <input
-                        type="password"
-                        className="editor-input"
-                        placeholder={`${t.settings.apiKey} (${t.common.edit})`}
-                value={draft.apiKey || ""}
-                        onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                        disabled={isSaving}
-                      />
-                    </div>
-                    <div className="editor-row">
-                      <span className="editor-icon">
-                        <Loader2 size={16} strokeWidth={2} />
-                      </span>
-                      <NumericInput
-                        className="editor-input"
-                        placeholder={t.settings.maxTokensPlaceholder}
-                        value={draft.maxTokens}
-                        onChange={(val) => setDraft({ ...draft, maxTokens: val })}
-                        disabled={isSaving}
-                        min={0}
-                      />
-                    </div>
-                    <div className="editor-row editor-row-toggle">
-                      <span className="editor-icon">
-                        <Shield size={16} strokeWidth={2} />
-                      </span>
-              <span className="editor-toggle-label">
-                {t.settings.supportStructuredOutput}
-              </span>
-              <div
-                className="tri-switch"
-                role="group"
-                aria-label={t.settings.supportStructuredOutput}
-              >
-                {(["auto", "on", "off"] as const).map((mode) => {
-                  const active =
-                    (draft.structuredOutputMode || "auto") === mode;
-                  const label =
-                    mode === "auto" ? "Auto" : mode === "on" ? "On" : "Off";
-                          return (
-                            <button
-                              key={mode}
-                              type="button"
-                      className={
-                        active ? "tri-switch-btn is-active" : "tri-switch-btn"
-                      }
-                      onClick={() =>
-                        setDraft({ ...draft, structuredOutputMode: mode })
-                      }
-                              disabled={isSaving}
-                            >
-                              {label}
-                            </button>
-                  );
-                        })}
-                      </div>
-                    </div>
-                    <ModelRequestParametersEditor
-                      t={t}
-                      value={draft.requestParameters}
-                      disabled={isSaving}
-                      onChange={updateRequestParameters}
-                      onValidationChange={updateRequestParametersValidity}
-                    />
-                </div>
-                <div className="editor-footer">
-            <button
-              className="btn-secondary"
-              onClick={onClose}
-              disabled={isSaving}
-            >
-              {t.common.cancel}
-            </button>
-            <button
-              className="btn-primary"
-              onClick={save}
-              disabled={!draft.name || !draft.model || !requestParametersValid || isSaving}
-            >
-              {isSaving ? (
-                <Loader2 size={16} className="spin" />
-              ) : (
-                t.common.save
-              )}
-                    </button>
-                </div>
-            </div>
-        </div>
-    );
-  },
-);
 
 function AccessTokenRevealDialog(props: {
   open: boolean;
@@ -438,19 +187,6 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
     const t = store.i18n.t;
     const [editingModelId, setEditingModelId] = useState<string | null>(null);
     const [showModelEditor, setShowModelEditor] = useState(false);
-  const modelMetaColumnVars = useMemo(
-    () =>
-      ({
-          "--model-meta-col-status": computeTagColumnWidth([
-            "Active",
-            "Stateless",
-            "NoActive",
-          ]),
-          "--model-meta-col-image": computeTagColumnWidth(["Image"]),
-          "--model-meta-col-structured": computeTagColumnWidth(["Structured"]),
-      }) as React.CSSProperties,
-      [],
-    );
 
     const [cpDraft, setCpDraft] = useState<{
       allowlist: string;
@@ -532,6 +268,28 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
     const [deleteSkillConfirm, setDeleteSkillConfirm] = useState<null | {
       fileName: string;
     }>(null);
+    const [profileKindChooserOpen, setProfileKindChooserOpen] = useState(false);
+    const [changeToGlobalConfirm, setChangeToGlobalConfirm] = useState<
+      string | null
+    >(null);
+    // a new profile of the picked kind becomes the active one (both changes apply to this window at once and reach
+    // the backend in this order)
+    const addProfile = (kind: ModelProfileKind) => {
+      setProfileKindChooserOpen(false);
+      const id = `profile-${Date.now()}`;
+      const profile = newProfile(
+        kind,
+        store.settings?.models.items ?? [],
+        id,
+        t.settings.newProfile,
+      );
+      store
+        .saveProfile(profile)
+        .catch((error) => console.error("Failed to add the profile", error));
+      store
+        .setActiveProfile(id)
+        .catch((error) => console.error("Failed to choose the profile", error));
+    };
     const [memoryDraft, setMemoryDraft] = useState("");
     const [memoryBusy, setMemoryBusy] = useState(false);
 
@@ -667,6 +425,32 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
               void store.deleteModel(deleteConfirm.id);
             else void store.deleteProfile(deleteConfirm.id);
             setDeleteConfirm(null);
+        }}
+      />
+      <ProfileKindChooser
+        open={profileKindChooserOpen}
+        t={t}
+        onPick={addProfile}
+        onClose={() => setProfileKindChooserOpen(false)}
+      />
+      <ConfirmDialog
+        open={!!changeToGlobalConfirm}
+        title={t.settings.profileChangeToGlobalTitle}
+        message={t.settings.profileChangeToGlobalMessage}
+        confirmText={t.settings.profileChangeToGlobalConfirm}
+        cancelText={t.common.cancel}
+        onCancel={() => setChangeToGlobalConfirm(null)}
+        onConfirm={() => {
+          const profile = store.settings?.models.profiles.find(
+            (item) => item.id === changeToGlobalConfirm,
+          );
+          setChangeToGlobalConfirm(null);
+          if (!profile) return;
+          store
+            .saveProfile(asGlobalProfile(profile))
+            .catch((error) =>
+              console.error("Failed to change the profile kind", error),
+            );
         }}
       />
       <ConfirmDialog
@@ -1197,74 +981,15 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
                   </button>
               </div>
               
-              <div className="models-list" style={modelMetaColumnVars}>
+              <div className="model-cards">
                 {store.settings?.models.items.map((item) => (
-                    <div
-                      key={item.id}
-                      className="model-item"
-                      onClick={() => openModelEditor(item.id)}
-                    >
-                    {/** Active: text probe passed. Stateless: text failed but /v1/models passed. */}
-                    {(() => {
-                        const isActive = Boolean(item.profile?.textOutputs);
-                        const supportsImage = Boolean(
-                          item.profile?.imageInputs,
-                        );
-                      const supportsStructured =
-                        item.profile?.supportsStructuredOutput === true ||
-                          item.supportsStructuredOutput === true;
-                      const isStateless =
-                        Boolean(item.profile?.ok) &&
-                        item.profile?.textOutputs === false &&
-                          !supportsImage;
-
-                      return (
-                        <>
-                            <div className="model-icon">
-                              <Box size={16} />
-                            </div>
-                          <div className="model-info">
-                              <div className="model-name">{item.name}</div>
-                              <div className="model-id">{item.model}</div>
-                          </div>
-                          <div className="model-meta">
-                              {isActive ? (
-                                  <span className="tag active">Active</span>
-                              ) : isStateless ? (
-                                  <span className="tag warning">Stateless</span>
-                              ) : (
-                                  <span className="tag inactive">NoActive</span>
-                              )}
-                              {supportsImage ? (
-                                  <span className="tag image">Image</span>
-                              ) : (
-                                <span className="tag ghost" aria-hidden="true">
-                                  Image
-                                </span>
-                              )}
-                              {supportsStructured ? (
-                                <span className="tag structured">
-                                  Structured
-                                </span>
-                              ) : (
-                                <span className="tag ghost" aria-hidden="true">
-                                  Structured
-                                </span>
-                              )}
-                          </div>
-                        </>
-                        );
-                    })()}
-                    <button 
-                        className="model-delete-btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteConfirm({ kind: "model", id: item.id });
-                        }}
-                    >
-                        <Trash2 size={14} />
-                    </button>
-                  </div>
+                  <ModelCard
+                    key={item.id}
+                    t={t}
+                    item={item}
+                    onOpen={() => openModelEditor(item.id)}
+                    onDelete={() => setDeleteConfirm({ kind: "model", id: item.id })}
+                  />
                 ))}
               </div>
 
@@ -1277,136 +1002,26 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
               </div>
               
               <div className="profiles-grid">
-                {store.settings?.models.profiles.map((p) => {
-                    const isActive =
-                      store.settings?.models.activeProfileId === p.id;
-                  return (
-                      <div
-                        key={p.id}
-                        className={`profile-card ${isActive ? "active" : ""}`}
-                      >
-                      <div className="profile-header">
-                        <div 
-                            className={`radio-check ${isActive ? "checked" : ""}`}
-                            onClick={() => store.setActiveProfile(p.id)}
-                        />
-                        <input
-                          className="profile-name-input"
-                          value={p.name}
-                            onChange={(e) =>
-                              store.saveProfile({ ...p, name: e.target.value })
-                            }
-                          placeholder={t.settings.profileName}
-                        />
-                        <button
-                          className="icon-btn-sm danger"
-                            onClick={() =>
-                              setDeleteConfirm({ kind: "profile", id: p.id })
-                            }
-                            disabled={
-                              store.settings?.models.profiles.length === 1
-                            }
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-
-                      <div className="profile-body">
-                        <div className="profile-field">
-                          <label>{t.settings.globalModel}</label>
-                          <Select
-                            value={p.globalModelId}
-                              onChange={(id) =>
-                                store.saveProfile({ ...p, globalModelId: id })
-                              }
-                              options={
-                                store.settings?.models.items.map((m) => ({
-                                  value: m.id,
-                                  label: m.name,
-                                })) || []
-                              }
-                          />
-                        </div>
-                        <div className="profile-field">
-                          <label>{t.settings.actionModel}</label>
-                          <Select
-                              value={p.actionModelId || ""}
-                              onChange={(id) =>
-                                store.saveProfile({
-                                  ...p,
-                                  actionModelId: id || undefined,
-                                })
-                              }
-                            options={[
-                                { value: "", label: "(None)" },
-                                ...(store.settings?.models.items.map((m) => ({
-                                  value: m.id,
-                                  label: m.name,
-                                })) || []),
-                            ]}
-                          />
-                        </div>
-                        <div className="profile-field">
-                          <label>{t.settings.thinkingModel}</label>
-                          <Select
-                              value={p.thinkingModelId || ""}
-                              onChange={(id) =>
-                                store.saveProfile({
-                                  ...p,
-                                  thinkingModelId: id || undefined,
-                                })
-                              }
-                            options={[
-                                { value: "", label: "(None)" },
-                                ...(store.settings?.models.items.map((m) => ({
-                                  value: m.id,
-                                  label: m.name,
-                                })) || []),
-                            ]}
-                          />
-                        </div>
-                        <div className="profile-field">
-                          <div className="profile-field-label-with-info">
-                            <label>{t.settings.compactionModel}</label>
-                            <InfoTooltip content={t.settings.tooltips.compactionModel} />
-                          </div>
-                          <Select
-                              value={p.compactionModelId || ""}
-                              onChange={(id) =>
-                                store.saveProfile({
-                                  ...p,
-                                  compactionModelId: id || undefined,
-                                })
-                              }
-                            options={[
-                                { value: "", label: "(None)" },
-                                ...(store.settings?.models.items.map((m) => ({
-                                  value: m.id,
-                                  label: m.name,
-                                })) || []),
-                            ]}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    );
-                })}
-                <button 
-                    className="add-profile-btn"
-                    onClick={() => {
-                      const id = `profile-${Date.now()}`;
-                      const firstModel =
-                        store.settings?.models.items[0]?.id || "";
-                      store.saveProfile({
-                        id,
-                        name: "New Profile",
-                        globalModelId: firstModel,
-                      });
-                      store.setActiveProfile(id);
-                    }}
+                {store.settings?.models.profiles.map((p) => (
+                  <ModelProfileCard
+                    key={p.id}
+                    store={store}
+                    profile={p}
+                    items={store.settings?.models.items ?? []}
+                    isActive={store.settings?.models.activeProfileId === p.id}
+                    canDelete={(store.settings?.models.profiles.length ?? 0) > 1}
+                    onDelete={() =>
+                      setDeleteConfirm({ kind: "profile", id: p.id })
+                    }
+                    onChangeToGlobal={() => setChangeToGlobalConfirm(p.id)}
+                  />
+                ))}
+                <button
+                  className="add-profile-btn"
+                  onClick={() => setProfileKindChooserOpen(true)}
                 >
-                    <Plus size={16} />
-                    <span>New Profile</span>
+                  <Plus size={16} />
+                  <span>{t.settings.newProfile}</span>
                 </button>
               </div>
             </>

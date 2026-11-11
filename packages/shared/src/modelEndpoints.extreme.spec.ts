@@ -367,7 +367,7 @@ runCase('capability defaults: one frozen table per API, dialect layers on Chat o
     assert.ok((MODEL_DIALECT_IDS as readonly string[]).includes(dialect), dialect)
     assert.ok(Object.isFrozen(layer), dialect)
   }
-  // the documented values (plan 2.4): no API has a sampling default (GyShell sends no temperature of its own);
+  // the expected values: no API has a sampling default (GyShell sends no temperature of its own);
   // mid-chat system messages unknown on Anthropic; replay on for Anthropic and the vendor dialects; no summary default
   // (the Responses adapter asks for summaries without a switch)
   for (const apiType of MODEL_API_TYPES) {

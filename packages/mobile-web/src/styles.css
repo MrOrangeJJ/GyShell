@@ -1212,6 +1212,36 @@ button:disabled {
   overflow: hidden;
 }
 
+.composer-effort-selector {
+  display: inline-flex;
+  align-items: center;
+  background: color-mix(in srgb, var(--surface-soft) 76%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 6px;
+  min-height: 28px;
+  max-width: 76px;
+  flex-shrink: 0;
+}
+
+.composer-effort-selector select {
+  border: none;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 500;
+  outline: none;
+  width: 100%;
+  /* a model's own level name can be long */
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.composer-effort-selector.locked {
+  opacity: 0.6;
+}
+
 .composer-token-label {
   font-size: 11px;
   color: var(--ink-soft);

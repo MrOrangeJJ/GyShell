@@ -4,21 +4,22 @@ import type { AddressInfo } from 'node:net'
 import { AIMessage, AIMessageChunk, HumanMessage } from '@langchain/core/messages'
 import { ChatOpenAICompletions } from '@langchain/openai'
 import { z } from 'zod'
+import type { ModelCapabilityStates } from '@gyshell/shared'
 import type { ModelDefinition } from '../../../types'
 import { resolveCallPolicy } from '../callPolicy'
 import { digestOf } from '../canonical'
-import type { CapabilityMap, PreparedRequest, ResolvedCallPolicy, StreamDecoder, TargetIdentity } from '../contracts'
+import type { PreparedRequest, ResolvedCallPolicy, StreamDecoder, TargetIdentity } from '../contracts'
 import { ModelGateError, classifyModelError } from '../errors'
 import type { NativeSidecarRecord } from '../nativeSidecar'
 import { prepareForTarget } from '../prepareForTarget'
 import { ToolIdentityMap } from '../toolIdentityMap'
+import { outputTokenCap } from './common'
 import {
   ChatStreamDecoder,
   OPENAI_CHAT_ADAPTER_VERSION,
   OPENAI_CHAT_DESCRIPTOR,
   OPENAI_CHAT_REGISTRATION,
   createOpenAIChatTransport,
-  outputTokenCap,
   normalizeChatUsage,
   toAppToolIdentities
 } from './openaiChat'
@@ -28,7 +29,7 @@ const runCase = async (name: string, fn: () => Promise<void> | void): Promise<vo
   console.log(`PASS ${name}`)
 }
 
-const target = (capabilities: Partial<CapabilityMap> = {}, overrides: Partial<TargetIdentity> = {}): TargetIdentity => {
+const target = (capabilities: Partial<ModelCapabilityStates> = {}, overrides: Partial<TargetIdentity> = {}): TargetIdentity => {
   const fields = {
     apiType: 'openai-chat' as const,
     provider: 'openai',
@@ -69,7 +70,7 @@ const decisionPrepared = (t: TargetIdentity = target()): PreparedRequest =>
 const isGateError = (code: string) => (error: unknown) => error instanceof ModelGateError && error.code === code
 
 const main = async () => {
-  await runCase('registration: frozen descriptor + behaviour, parity defaults, classifier delegation', () => {
+  await runCase('registration: frozen descriptor + behaviour, API defaults, classifier delegation', () => {
     assert.ok(Object.isFrozen(OPENAI_CHAT_REGISTRATION))
     assert.equal(OPENAI_CHAT_REGISTRATION.apiType, 'openai-chat')
     assert.equal(OPENAI_CHAT_REGISTRATION.adapterVersion, OPENAI_CHAT_ADAPTER_VERSION)
@@ -88,7 +89,7 @@ const main = async () => {
     assert.deepEqual(OPENAI_CHAT_REGISTRATION.classifyError(error, context), classifyModelError(error, context))
   })
 
-  await runCase('transport: every model name goes to Chat Completions, with the pre-gate client fields and no temperature', async () => {
+  await runCase('transport: every model name goes to Chat Completions, streamed, with LangChain retries off and no temperature', async () => {
     assert.equal(OPENAI_CHAT_REGISTRATION.createTransport, createOpenAIChatTransport)
     const requests: Array<{ path: string; body: any }> = []
     const server = http.createServer((req, res) => {
@@ -320,7 +321,7 @@ const main = async () => {
     assert.deepEqual(violations(anthropic, { ...policy, targetFingerprint: anthropic.targetFingerprint }), ['policy'])
     assert.deepEqual(violations(target({ imageInput: 'allowed' }), policy), ['policy'], 'policy of another target')
     // temperature is not a capability: a sampling state left in stored capabilities (normalization drops it) refuses nothing
-    const legacy = target({ sampling: 'forbidden' } as unknown as Partial<CapabilityMap>)
+    const legacy = target({ sampling: 'forbidden' } as unknown as Partial<ModelCapabilityStates>)
     assert.deepEqual(violations(legacy, { ...policy, targetFingerprint: legacy.targetFingerprint }), [])
     // a decision is one plain tool call: no capability state of the target refuses it
     for (const state of ['allowed', 'required', 'forbidden', 'unknown'] as const) {
@@ -400,7 +401,7 @@ const main = async () => {
       assert.equal(details.responseText, 'visible text')
       return true
     }, 'no tool call')
-    // 2.0.0 kept at most 2000 characters of the text in the warning
+    // the error keeps at most 2000 characters of the response text
     const longTransport = {
       bindTools: () => ({
         stream: async function* () {
@@ -412,7 +413,7 @@ const main = async () => {
       assert.equal(((error as ModelGateError).details as Record<string, unknown>).responseText, 'y'.repeat(2000))
       return true
     }, 'bounded text')
-    // LangChain turns streamed arguments it cannot parse into {} (2.0.0 saw the same): the schema decides
+    // LangChain turns streamed arguments it cannot parse into {}: the schema decides
     await assert.rejects(run(answer({ name: 'decision_d', args: '{"ok":' }).transport), z.ZodError, 'unparseable arguments')
     await assert.rejects(run(answer({ name: 'decision_d', args: { ok: 'yes' } }).transport), z.ZodError, 'the schema decides')
   })

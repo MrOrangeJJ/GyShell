@@ -1,6 +1,7 @@
 import type { BaseMessage } from "@langchain/core/messages";
 import { hasAnyNormalUserInputTag } from "../prompts";
 import { TokenManager } from "../TokenManager";
+import { isGlobalMemoryMessage } from "./global_memory_message";
 
 export interface DeterministicCompactionDigestInput {
   messages: BaseMessage[];
@@ -63,6 +64,8 @@ function buildDigestEntries(messages: BaseMessage[]): DigestEntry[] {
   let firstNormalUser = true;
 
   messages.forEach((message, index) => {
+    // memory is carried verbatim after the summary; repeating it here only spends digest budget
+    if (isGlobalMemoryMessage(message)) return;
     const raw = extractMessageText(message).trim();
     if (!raw) return;
 

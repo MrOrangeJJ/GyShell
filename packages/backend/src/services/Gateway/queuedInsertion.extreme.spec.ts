@@ -191,6 +191,16 @@ class FakeUIHistoryService {
   getSession(): null {
     return null;
   }
+
+  getMaxUiRevision(): number {
+    return 0;
+  }
+
+  getUiRevision(): number {
+    return 0;
+  }
+
+  noteUiRevision(): void {}
 }
 
 const createGateway = (): {
@@ -284,7 +294,7 @@ const createAgentService = (
     {} as any,
     {} as any,
     {} as any,
-    {} as any,
+    { loadRuntimeSession: () => null } as any,
   );
 
 const run = async (): Promise<void> => {

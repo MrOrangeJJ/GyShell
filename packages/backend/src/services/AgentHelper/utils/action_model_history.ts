@@ -5,8 +5,11 @@ import {
   hasAnyNormalUserInputTag,
   SYS_INFO_MARKER
 } from '../prompts'
+import { isGlobalMemoryMessage } from './global_memory_message'
 
-export function buildActionModelHistory(allMessages: BaseMessage[]): BaseMessage[] {
+export function buildActionModelHistory(conversation: BaseMessage[]): BaseMessage[] {
+  // The memory file is context for the main model only, never part of the recent execution the action model judges.
+  const allMessages = conversation.filter((message) => !isGlobalMemoryMessage(message))
   const specialTags = [...NORMAL_USER_INPUT_TAGS, SYS_INFO_MARKER]
   const last3Special: BaseMessage[] = []
   for (let i = allMessages.length - 1; i >= 0 && last3Special.length < 3; i--) {

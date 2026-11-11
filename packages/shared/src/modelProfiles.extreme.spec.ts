@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import * as shared from './index'
-import { REASONING_EFFORTS, REASONING_ROLES, type ReasoningRole } from './modelReasoning'
+import { REASONING_EFFORTS } from './modelReasoning'
+import {
+  MODEL_ROLE_CHAINS,
+  MODEL_ROLES,
+  PROFILE_BINDABLE_ROLES,
+  PROFILE_ROLE_MODEL_ID_FIELDS,
+  isModelRole,
+  type ModelRole
+} from './modelRoles'
 import {
   profileEffortControl,
   profileEffortSummary,
@@ -22,6 +30,44 @@ runCase('exported from the package root', () => {
   assert.equal(shared.profileRequestedEffort, profileRequestedEffort)
   assert.equal(shared.profileEffortControl, profileEffortControl)
   assert.equal(shared.profileEffortSummary, profileEffortSummary)
+  assert.equal(shared.MODEL_ROLES, MODEL_ROLES)
+  assert.equal(shared.MODEL_ROLE_CHAINS, MODEL_ROLE_CHAINS)
+  assert.equal(shared.PROFILE_ROLE_MODEL_ID_FIELDS, PROFILE_ROLE_MODEL_ID_FIELDS)
+  assert.equal(shared.PROFILE_BINDABLE_ROLES, PROFILE_BINDABLE_ROLES)
+  assert.equal(shared.isModelRole, isModelRole)
+})
+
+runCase('roles: four roles; each chain starts at its role, ends at main and names each role once; frozen tables', () => {
+  assert.deepEqual([...MODEL_ROLES], ['main', 'action', 'thinking', 'compaction'])
+  assert.deepEqual(MODEL_ROLE_CHAINS, {
+    main: ['main'],
+    action: ['action', 'main'],
+    thinking: ['thinking', 'main'],
+    compaction: ['compaction', 'thinking', 'main']
+  })
+  assert.deepEqual(Object.keys(MODEL_ROLE_CHAINS), [...MODEL_ROLES])
+  for (const role of MODEL_ROLES) {
+    const chain: readonly ModelRole[] = MODEL_ROLE_CHAINS[role]
+    assert.equal(chain[0], role, role)
+    assert.equal(chain[chain.length - 1], 'main', role)
+    assert.equal(new Set(chain).size, chain.length, role)
+    assert.ok(chain.every(isModelRole), role)
+    assert.ok(Object.isFrozen(chain), role)
+  }
+  assert.ok(Object.isFrozen(MODEL_ROLE_CHAINS))
+  assert.deepEqual(PROFILE_ROLE_MODEL_ID_FIELDS, {
+    main: 'globalModelId',
+    action: 'actionModelId',
+    thinking: 'thinkingModelId',
+    compaction: 'compactionModelId'
+  })
+  assert.ok(Object.isFrozen(PROFILE_ROLE_MODEL_ID_FIELDS))
+  assert.deepEqual([...PROFILE_BINDABLE_ROLES], ['action', 'thinking', 'compaction'])
+  assert.ok(Object.isFrozen(PROFILE_BINDABLE_ROLES))
+  for (const role of MODEL_ROLES) assert.equal(isModelRole(role), true, role)
+  for (const other of ['Main', 'main ', '', 'global', 0, null, undefined, ['main'], { main: 1 }]) {
+    assert.equal(isModelRole(other), false, json(other))
+  }
 })
 
 runCase('role chain: own model only with an API key; action and thinking inherit main; compaction inherits thinking', () => {
@@ -36,7 +82,7 @@ runCase('role chain: own model only with an API key; action and thinking inherit
   ]
   const roles = (profile: Parameters<typeof resolveProfileRoleModels>[0]) => {
     const resolved = resolveProfileRoleModels(profile, items)
-    return resolved && Object.fromEntries(REASONING_ROLES.map((role) => [role, `${resolved[role].backingRole}:${resolved[role].model.id}`]))
+    return resolved && Object.fromEntries(MODEL_ROLES.map((role) => [role, `${resolved[role].backingRole}:${resolved[role].model.id}`]))
   }
   assert.deepEqual(roles({ globalModelId: 'g' }), { main: 'main:g', action: 'main:g', thinking: 'main:g', compaction: 'main:g' })
   assert.deepEqual(roles({ globalModelId: 'g', actionModelId: 'a', thinkingModelId: 't', compactionModelId: 'c' }), {
@@ -62,7 +108,7 @@ runCase('role chain: own model only with an API key; action and thinking inherit
 
 runCase('requested effort: a global profile asks for its main effort in every role; a composable one for each role\'s own', () => {
   const efforts = { main: 'high', action: 'low', thinking: 'max', compaction: 'off' }
-  for (const role of REASONING_ROLES) {
+  for (const role of MODEL_ROLES) {
     assert.equal(profileRequestedEffort({ kind: 'global', efforts }, role), 'high', role)
     assert.equal(profileRequestedEffort({ kind: 'composable', efforts }, role), efforts[role], role)
     // a missing kind reads as composable (normalization stores a kind; this only matters for raw input)
@@ -72,15 +118,15 @@ runCase('requested effort: a global profile asks for its main effort in every ro
   }
   // junk is no request
   for (const junk of [null, 'high', [], { main: 'bogus' }, { main: 3 }, JSON.parse('{"__proto__":{"main":"high"}}')]) {
-    for (const role of REASONING_ROLES) {
+    for (const role of MODEL_ROLES) {
       assert.equal(profileRequestedEffort({ kind: 'global', efforts: junk }, role), undefined, `${json(junk)} ${role}`)
       assert.equal(profileRequestedEffort({ kind: 'composable', efforts: junk }, role), undefined, `${json(junk)} ${role}`)
     }
   }
   // every level is read as stored
   for (const level of REASONING_EFFORTS) {
-    for (const role of REASONING_ROLES) {
-      assert.equal(profileRequestedEffort({ kind: 'composable', efforts: { [role]: level } }, role as ReasoningRole), level)
+    for (const role of MODEL_ROLES) {
+      assert.equal(profileRequestedEffort({ kind: 'composable', efforts: { [role]: level } }, role as ModelRole), level)
     }
   }
 })
@@ -131,7 +177,7 @@ runCase('effort select: raw settings (JSON) read the same as typed ones, for eve
     { globalModelId: 'ghost', kind: 'global' }
   ]
   for (const profile of profiles) {
-    for (const role of REASONING_ROLES) {
+    for (const role of MODEL_ROLES) {
       const typed = profileEffortControl(profile, EFFORT_ITEMS, role)
       const fromJson = profileEffortControl(JSON.parse(json(profile)), raw as ProfileEffortModelEntry[], role)
       assert.deepEqual(fromJson, typed, `${profile.globalModelId} ${role}`)
@@ -223,7 +269,7 @@ runCase('display names: the select and the summary carry the model\'s valid name
     const { names: _names, ...reasoning } = item.reasoning as { names?: unknown }
     return { ...item, reasoning }
   })
-  for (const role of REASONING_ROLES) {
+  for (const role of MODEL_ROLES) {
     for (const main of [undefined, ...REASONING_EFFORTS]) {
       const stored = { ...profile, efforts: main ? { main } : {} }
       const { names: _a, ...withNames } = profileEffortControl(stored, EFFORT_ITEMS, role) ?? {}

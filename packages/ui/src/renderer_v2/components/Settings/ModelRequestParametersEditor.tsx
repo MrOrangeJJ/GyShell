@@ -6,9 +6,11 @@ import {
   normalizeModelRequestParameters,
   validateModelRequestParameters,
   type JsonValue,
+  type ModelRequestParameterScope,
   type ModelRequestParameters,
 } from "@gyshell/shared";
 import { Select } from "../../platform/Select";
+import { requestParameterPresetIsFree } from "./modelEditorModel";
 
 type ParameterValueKind = "text" | "number" | "boolean" | "json";
 
@@ -26,6 +28,36 @@ interface EditorResult {
 }
 
 const COMMON_PARAMETER_KEYS = new Set(["temperature", "top_p"]);
+
+/** Suggested field names per API (the request body each API sends); Chat Completions is the default. */
+const CHAT_PRESET_KEYS = [
+  "max_tokens",
+  "max_completion_tokens",
+  "frequency_penalty",
+  "presence_penalty",
+  "reasoning_effort",
+  "seed",
+  "parallel_tool_calls",
+  "service_tier",
+];
+const PRESET_KEYS_BY_API: Record<string, readonly string[]> = {
+  "openai-responses": [
+    "max_output_tokens",
+    "reasoning",
+    "parallel_tool_calls",
+    "service_tier",
+    "truncation",
+  ],
+  "anthropic-messages": [
+    "max_tokens",
+    "thinking",
+    "output_config",
+    "top_k",
+    "stop_sequences",
+    "cache_control",
+    "service_tier",
+  ],
+};
 
 function inferValueKind(value: JsonValue): ParameterValueKind {
   if (typeof value === "string") return "text";
@@ -60,6 +92,7 @@ function parseValue(row: ParameterRow): JsonValue | undefined {
 
 function issueMessage(t: any, code: string, key: string): string {
   if (code === "protected_key") return t.settings.requestParameterProtected(key);
+  if (code === "reasoning_key") return t.settings.requestParameterReasoning(key);
   if (code === "unsafe_key") return t.settings.requestParameterUnsafe;
   if (code === "key_too_long") return t.settings.requestParameterKeyTooLong;
   if (code === "too_deep") return t.settings.requestParameterTooDeep;
@@ -72,6 +105,7 @@ function buildEditorResult(
   common: Record<"temperature" | "top_p", string>,
   rows: ParameterRow[],
   t: any,
+  scope: ModelRequestParameterScope,
 ): EditorResult {
   const parameters: ModelRequestParameters = {};
   const errors: Record<string, string> = {};
@@ -102,7 +136,7 @@ function buildEditorResult(
       errors[row.id] = t.settings.requestParameterDuplicate;
       continue;
     }
-    if (isProtectedModelRequestParameter(key)) {
+    if (isProtectedModelRequestParameter(key, scope)) {
       errors[row.id] = t.settings.requestParameterProtected(key);
       continue;
     }
@@ -112,16 +146,21 @@ function buildEditorResult(
       errors[row.id] = t.settings.requestParameterInvalidValue;
       continue;
     }
-    const validation = validateModelRequestParameters({ [key]: value });
+    const validation = validateModelRequestParameters({ [key]: value }, scope);
     if (!validation.valid) {
-      errors[row.id] = issueMessage(t, validation.issues[0]?.code, key);
+      // a protected member names itself (e.g. output_config.format)
+      errors[row.id] = issueMessage(
+        t,
+        validation.issues[0]?.code,
+        validation.issues[0]?.key ?? key,
+      );
       continue;
     }
     parameters[key] = value;
     seen.add(key);
   }
 
-  const validation = validateModelRequestParameters(parameters);
+  const validation = validateModelRequestParameters(parameters, scope);
   if (!validation.valid) {
     errors.global = issueMessage(
       t,
@@ -139,6 +178,13 @@ function buildEditorResult(
 
 export function ModelRequestParametersEditor(props: {
   t: any;
+  /** API the parameters are sent with: decides which fields GyShell owns and which names are suggested */
+  apiType?: string;
+  /**
+   * Fields the model's reasoning section sets (`key` or `key.member`, editorReasoningKeys): a row setting one is
+   * rejected while the section is on, and no preset names one.
+   */
+  reasoningKeys?: readonly string[];
   value?: ModelRequestParameters;
   disabled?: boolean;
   onChange: (value: ModelRequestParameters | undefined) => void;
@@ -170,9 +216,22 @@ export function ModelRequestParametersEditor(props: {
       }),
   );
 
+  // the memo reads the keys by content: a new array with the same keys must not produce a new result (each result is
+  // reported to the parent, which renders again)
+  const reasoningKeysText = (props.reasoningKeys ?? []).join("\n");
   const result = useMemo(
-    () => buildEditorResult(common, rows, props.t),
-    [common, rows, props.t],
+    () =>
+      buildEditorResult(common, rows, props.t, {
+        apiType: props.apiType,
+        reasoningKeys: reasoningKeysText ? reasoningKeysText.split("\n") : [],
+      }),
+    [common, rows, props.t, props.apiType, reasoningKeysText],
+  );
+  const presetKeys = (
+    (props.apiType !== undefined && PRESET_KEYS_BY_API[props.apiType]) ||
+    CHAT_PRESET_KEYS
+  ).filter((key) =>
+    requestParameterPresetIsFree(key, props.reasoningKeys ?? []),
   );
 
   useEffect(() => {
@@ -348,14 +407,9 @@ export function ModelRequestParametersEditor(props: {
           )}
 
           <datalist id="gyshell-request-parameter-presets">
-            <option value="max_tokens" />
-            <option value="max_completion_tokens" />
-            <option value="frequency_penalty" />
-            <option value="presence_penalty" />
-            <option value="reasoning_effort" />
-            <option value="seed" />
-            <option value="parallel_tool_calls" />
-            <option value="service_tier" />
+            {presetKeys.map((key) => (
+              <option key={key} value={key} />
+            ))}
           </datalist>
 
           <button

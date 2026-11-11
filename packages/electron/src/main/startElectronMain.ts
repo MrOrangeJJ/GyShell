@@ -16,7 +16,6 @@ import { FileSystemService } from "../../../backend/src/services/FileSystemServi
 import { FileTransferService } from "../../../backend/src/services/FileTransferService";
 import { AgentService_v2 } from "../../../backend/src/services/AgentService_v2";
 import { CommandPolicyService } from "../../../backend/src/services/CommandPolicy/CommandPolicyService";
-import { ModelCapabilityService } from "../../../backend/src/services/ModelCapabilityService";
 import { McpToolService } from "../../../backend/src/services/McpToolService";
 import { ThemeConfigStore } from "../theme/ThemeConfigStore";
 import {
@@ -75,9 +74,21 @@ import {
 } from "./terminalRecovery";
 import { HistoryMigrationCoordinator } from "./HistoryMigrationCoordinator";
 import { HistorySqliteStore } from "../../../backend/src/services/history/HistorySqliteStore";
-import { HistoryStorageMigration } from "../../../backend/src/services/history/HistoryStorageMigration";
+import {
+  HistoryStorageMigration,
+  runHistoryUpgradeInThisThread,
+} from "../../../backend/src/services/history/HistoryStorageMigration";
+import {
+  resolveHistoryStorageDir,
+  resolveHistoryStoragePaths,
+} from "../../../backend/src/services/history/historyStoragePaths";
+import { acquireDataFolderLock, isSameFolder } from "../../../backend/src/services/dataFolderLock";
+import { createWorkerHistoryUpgradeRunner } from "../../../backend/src/services/history/historyUpgradeWorkerClient";
+// electron-vite builds this module as its own worker chunk and returns a function that starts it
+import createHistoryUpgradeWorker from "../../../backend/src/services/history/historyUpgradeWorker?nodeWorker";
 import { SleepBlockerService } from "./SleepBlockerService";
 import { AgentSettingProfileService } from "../../../backend/src/services/AgentSettingProfileService";
+import { createModelProfileBridge } from "../../../backend/src/services/settings/modelProfileBridge";
 import { MacOSPermissionService } from "../services/MacOSPermissionService";
 import {
   isExperimentalToolConfirmationRequired,
@@ -87,10 +98,17 @@ import {
   shouldRecoverWindowsForChildProcess,
   type RendererRecoveryReason,
 } from "./rendererRecovery";
+import { createQuitShutdown } from "./quitShutdown";
 import { RendererSessionRegistrationGate } from "../gateway/rendererSessionRegistrationGate";
 import type { IpcMainInvokeEvent } from "electron";
 
 let mainWindow: BrowserWindow | null = null;
+/**
+ * Set once GyShell starts to quit (its last window closed, or a quit was asked for): it opens no window after. Never
+ * cleared: GyShell does not cancel a quit once one starts.
+ */
+let quitting = false;
+let relaunchRequested = false;
 let settingsService: SettingsService;
 let uiSettingsStore: UiSettingsStore;
 let terminalService: TerminalService;
@@ -98,7 +116,6 @@ let fileSystemService: FileSystemService;
 let fileTransferService: FileTransferService;
 let agentService: AgentService_v2;
 let commandPolicyService: CommandPolicyService;
-let modelCapabilityService: ModelCapabilityService;
 let mcpToolService: McpToolService;
 let themeStore: ThemeConfigStore;
 let skillService: SkillService;
@@ -491,8 +508,55 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
   return windowInstance;
 }
 
+/**
+ * A window asked for while GyShell is quitting (a second launch, or a click on the macOS Dock icon): this copy opens
+ * none, and a second launch quits at once while this copy holds the locks, so GyShell starts again once it exits.
+ */
+function relaunchAfterQuit(): void {
+  if (relaunchRequested) return;
+  relaunchRequested = true;
+  // An AppImage, or a Windows portable build, runs from a folder unpacked for this run that is gone once it exits:
+  // start again the file that was launched.
+  const launchedFile = process.env.APPIMAGE || process.env.PORTABLE_EXECUTABLE_FILE;
+  app.relaunch(launchedFile ? { execPath: launchedFile, args: process.argv.slice(1) } : undefined);
+}
+
+/** Brings the main window to the front: a second launch of GyShell asks for it. */
+function showMainWindow(): void {
+  if (quitting) {
+    relaunchAfterQuit();
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 export async function startElectronMain(): Promise<void> {
+  // One GyShell per data folder. A second launch (from a terminal, or any launch on Windows and Linux) shows the
+  // running window and quits before it reads or writes anything.
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
+  app.on("second-instance", showMainWindow);
   await app.whenReady();
+
+  const userDataDir = app.getPath("userData");
+  if (!(process.env.GYSHELL_STORE_DIR || "").trim()) {
+    process.env.GYSHELL_STORE_DIR = userDataDir;
+  }
+  // The folders of GyShell's data: the store folder (history, memory and the other stores: GYSHELL_STORE_DIR, by
+  // default userData) and userData (settings, terminal state, image attachments). Electron's lock above only stops a
+  // copy with the same userData: these also stop a headless backend, or a copy with another userData, on either
+  // folder. Held until exit (quit handlers still write them). A folder in use ends the start here: the app's entry
+  // says why and exits. One folder is locked once: a second lock on it from this process would find it in use.
+  const storeDir = resolveHistoryStorageDir();
+  acquireDataFolderLock(storeDir);
+  if (!isSameFolder(storeDir, userDataDir)) {
+    acquireDataFolderLock(userDataDir);
+  }
 
   configurePackagedCliEnvironment();
 
@@ -504,10 +568,6 @@ export async function startElectronMain(): Promise<void> {
 
   const projectRoot = resolve(__dirname, "../..");
 
-  const userDataDir = app.getPath("userData");
-  if (!(process.env.GYSHELL_STORE_DIR || "").trim()) {
-    process.env.GYSHELL_STORE_DIR = userDataDir;
-  }
   const historyMigrationCoordinator = new HistoryMigrationCoordinator();
   historyMigrationCoordinator.registerHandlers();
 
@@ -559,6 +619,26 @@ export async function startElectronMain(): Promise<void> {
       }
     }
   });
+  // Window controls — used by the Linux custom title bar in TopBar (Linux windows have no system frame). Registered
+  // before the history upgrade, which runs while the window is up and says the user can quit, and before any startup
+  // failure, whose error screen must close as well.
+  ipcMain.handle("window:minimize", (event: any) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.minimize();
+  });
+
+  ipcMain.handle("window:maximize", (event: any) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) {
+      if (win.isMaximized()) win.unmaximize();
+      else win.maximize();
+    }
+  });
+
+  ipcMain.handle("window:close", (event: any) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.close();
+  });
   themeStore = new ThemeConfigStore();
   await themeStore.loadCustomThemes();
   const primaryWindow = createWindow();
@@ -570,9 +650,15 @@ export async function startElectronMain(): Promise<void> {
     historyMigrationCoordinator.run(async () => {
       try {
         const historyMigration = new HistoryStorageMigration({
-          baseDir: userDataDir,
+          baseDir: storeDir,
           onStateChange: (state) =>
             historyMigrationCoordinator.updateProgressState(state),
+          // the upgrade of a large history takes tens of seconds: in a worker, the windows and the progress
+          // overlay stay responsive meanwhile (the user can also quit; the next start resumes the upgrade)
+          upgradeDatabase: createWorkerHistoryUpgradeRunner(
+            createHistoryUpgradeWorker,
+            runHistoryUpgradeInThisThread,
+          ),
         });
         await historyMigration.run();
         const terminalStateStore = new TerminalStateStore(
@@ -602,7 +688,10 @@ export async function startElectronMain(): Promise<void> {
         resourceMonitorService = new ResourceMonitorService(terminalService);
         commandPolicyService = new CommandPolicyService();
         mcpToolService = new McpToolService();
-        historyStore = new HistorySqliteStore();
+        // the database the upgrade above brought to the current schema
+        historyStore = new HistorySqliteStore({
+          filePath: resolveHistoryStoragePaths(storeDir).sqliteDbPath,
+        });
         uiHistoryService = new UIHistoryService({ store: historyStore });
         imageAttachmentService = new ImageAttachmentService(userDataDir);
         versionService = new VersionService();
@@ -625,9 +714,10 @@ export async function startElectronMain(): Promise<void> {
             agentService.updateSettings(settings),
           onActiveProfileSnapshotChanged: (settings) =>
             gatewayService.broadcastRaw("settings:updated", settings),
+          onModelSettingsChanged: (settings) =>
+            gatewayService.broadcastRaw("settings:updated", settings),
         });
 
-        modelCapabilityService = new ModelCapabilityService();
         const chatHistoryService = new ChatHistoryService({
           store: historyStore,
         });
@@ -901,101 +991,18 @@ export async function startElectronMain(): Promise<void> {
                   );
                 },
               },
-              profileBridge: {
-                getProfiles: () => {
-                  const settingsSnapshot = settingsService.getSettings();
-                  const modelNameById = new Map(
-                    settingsSnapshot.models.items.map((model) => [
-                      model.id,
-                      model.model,
-                    ]),
-                  );
-                  return {
-                    activeProfileId: settingsSnapshot.models.activeProfileId,
-                    profiles: settingsSnapshot.models.profiles.map(
-                      (profile) => ({
-                        id: profile.id,
-                        name: profile.name,
-                        globalModelId: profile.globalModelId,
-                        modelName: modelNameById.get(profile.globalModelId),
-                      }),
-                    ),
-                  };
-                },
-                setActiveProfile: async (profileId: string) => {
-                  const settingsSnapshot = settingsService.getSettings();
-                  const exists = settingsSnapshot.models.profiles.some(
-                    (profile) => profile.id === profileId,
-                  );
-                  if (!exists) {
-                    throw new Error(`Profile not found: ${profileId}`);
-                  }
-                  await agentSettingProfileService.applySettingsPatch({
-                    models: {
-                      items: settingsSnapshot.models.items,
-                      profiles: settingsSnapshot.models.profiles,
-                      activeProfileId: profileId,
-                    },
-                  });
-                  const nextSettings = settingsService.getSettings();
-
-                  const modelNameById = new Map(
-                    nextSettings.models.items.map((model) => [
-                      model.id,
-                      model.model,
-                    ]),
-                  );
-                  return {
-                    activeProfileId: nextSettings.models.activeProfileId,
-                    profiles: nextSettings.models.profiles.map((profile) => ({
-                      id: profile.id,
-                      name: profile.name,
-                      globalModelId: profile.globalModelId,
-                      modelName: modelNameById.get(profile.globalModelId),
-                    })),
-                  };
-                },
-                probeModel: async (model: any) => {
-                  return await modelCapabilityService.probe(model);
-                },
-              },
+              profileBridge: createModelProfileBridge({
+                settingsService,
+                agentSettingProfileService,
+              }),
               agentBridge: {
                 exportHistory: async (sessionId, mode) => {
                   await gatewayService.waitForRunCompletion(sessionId);
-                  const backendSession =
-                    agentService.exportChatSession(sessionId);
-                  if (!backendSession) {
+                  const exported = agentService.exportHistory(sessionId, mode);
+                  if (!exported) {
                     throw new Error(`Session with ID ${sessionId} not found`);
                   }
-                  const uiSession = uiHistoryService.getSession(sessionId);
-                  if (mode === "simple") {
-                    const markdown = uiHistoryService.toReadableMarkdown(
-                      uiSession?.messages || [],
-                      uiSession?.title || backendSession.title,
-                    );
-                    return {
-                      sessionId,
-                      mode,
-                      title: uiSession?.title || backendSession.title,
-                      content: markdown,
-                    };
-                  }
-                  return {
-                    sessionId: backendSession.id,
-                    mode,
-                    title: uiSession?.title || backendSession.title,
-                    lastCheckpointOffset: backendSession.lastCheckpointOffset,
-                    createdAt: new Date(backendSession.createdAt).toISOString(),
-                    updatedAt: new Date(backendSession.updatedAt).toISOString(),
-                    frontendMessages: uiSession?.messages || [],
-                    backendMessages: backendSession.messages.map(
-                      (msg: any) => ({
-                        messageId: msg.id,
-                        messageType: msg.type,
-                        messageData: msg.data,
-                      }),
-                    ),
-                  };
+                  return exported;
                 },
                 getAllChatHistory: () => agentService.getAllChatHistory(),
                 loadChatSession: (sessionId) =>
@@ -1118,6 +1125,8 @@ export async function startElectronMain(): Promise<void> {
                     );
                   return next;
                 },
+                changeModels: (change) =>
+                  agentSettingProfileService.changeModelSettings(change),
               },
               commandPolicyBridge: {
                 getLists: async () => {
@@ -1204,7 +1213,6 @@ export async function startElectronMain(): Promise<void> {
           memoryService,
           settingsService,
           uiSettingsStore,
-          modelCapabilityService,
           mcpToolService,
           themeStore,
           versionService,
@@ -1274,25 +1282,6 @@ export async function startElectronMain(): Promise<void> {
           },
         );
 
-        // Window controls — used by the Linux custom title bar in TopBar
-        ipcMain.handle("window:minimize", (event: any) => {
-          const win = BrowserWindow.fromWebContents(event.sender);
-          if (win && !win.isDestroyed()) win.minimize();
-        });
-
-        ipcMain.handle("window:maximize", (event: any) => {
-          const win = BrowserWindow.fromWebContents(event.sender);
-          if (win && !win.isDestroyed()) {
-            if (win.isMaximized()) win.unmaximize();
-            else win.maximize();
-          }
-        });
-
-        ipcMain.handle("window:close", (event: any) => {
-          const win = BrowserWindow.fromWebContents(event.sender);
-          if (win && !win.isDestroyed()) win.close();
-        });
-
         ipcMain.handle(
           "windowing:openDetached",
           async (
@@ -1350,6 +1339,9 @@ export async function startElectronMain(): Promise<void> {
                 }
                 return { ok: true, reused: true };
               }
+            }
+            if (quitting) {
+              throw new Error("GyShell is quitting.");
             }
             createWindow({
               role: "detached",
@@ -1486,7 +1478,9 @@ export async function startElectronMain(): Promise<void> {
             title: "Application startup failed",
             message: historyMigrationCoordinator.getState().detectedLegacy
               ? "Conversation history migration finished, but GyShell could not finish startup."
-              : "GyShell could not finish startup after preparing history storage.",
+              : historyMigrationCoordinator.getState().upgrading
+                ? "Conversation history upgrade finished, but GyShell could not finish startup."
+                : "GyShell could not finish startup after preparing history storage.",
           });
         }
         console.error("[Main] Failed to finish Electron startup:", error);
@@ -1527,7 +1521,9 @@ export async function startElectronMain(): Promise<void> {
   });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (quitting) {
+      relaunchAfterQuit();
+    } else if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
@@ -1544,43 +1540,67 @@ app.on("child-process-gone", (_event, details) => {
   });
 });
 
+app.on("before-quit", () => {
+  quitting = true;
+});
+
+/**
+ * Saves GyShell's state and closes its stores and servers before it exits. The server stops are waited on for 3 s at
+ * most each; the first three steps are synchronous and run to their end.
+ */
+const quitShutdown = createQuitShutdown(
+  () => [
+    {
+      name: "close terminal state",
+      run: () => {
+        if (terminalService) terminalService.closePersistedState();
+      },
+    },
+    {
+      name: "flush UI history state",
+      run: () => {
+        if (uiHistoryService) uiHistoryService.flush();
+      },
+    },
+    {
+      name: "close history store",
+      run: () => {
+        const store = historyStore;
+        historyStore = null;
+        store?.close();
+      },
+    },
+    {
+      name: "stop websocket gateway server",
+      run: async () => {
+        const service = webSocketGatewayControlService;
+        webSocketGatewayControlService = null;
+        await service?.stop();
+      },
+    },
+    {
+      name: "stop mobile web server",
+      run: async () => {
+        const service = mobileWebServerService;
+        mobileWebServerService = null;
+        await service?.stop();
+      },
+    },
+  ],
+  { limitMs: 3_000 },
+);
+
 app.on("window-all-closed", async () => {
-  if (terminalService) {
-    terminalService.closePersistedState();
-  }
-  if (uiHistoryService) {
-    try {
-      uiHistoryService.flush();
-    } catch (error) {
-      console.error("[Main] Failed to flush UI history state:", error);
-    }
-  }
-  if (historyStore) {
-    try {
-      historyStore.close();
-    } catch (error) {
-      console.error("[Main] Failed to close history store:", error);
-    } finally {
-      historyStore = null;
-    }
-  }
-  if (webSocketGatewayControlService) {
-    try {
-      await webSocketGatewayControlService.stop();
-    } catch (error) {
-      console.error("[Main] Failed to stop websocket gateway server:", error);
-    } finally {
-      webSocketGatewayControlService = null;
-    }
-  }
-  if (mobileWebServerService) {
-    try {
-      await mobileWebServerService.stop();
-    } catch (error) {
-      console.error("[Main] Failed to stop mobile web server:", error);
-    } finally {
-      mobileWebServerService = null;
-    }
-  }
+  quitting = true;
+  await quitShutdown.run();
   app.quit();
+});
+
+// A quit asked for while windows are open (Cmd+Q, the app menu, a macOS logout, SIGTERM, SIGINT or SIGHUP) closes
+// them without "window-all-closed": GyShell does the same work here, then exits (app.quit() does nothing once this
+// event was held). A Windows logout or shutdown ends GyShell without either event, so none of this runs there.
+app.on("will-quit", (event) => {
+  if (quitShutdown.finished) return;
+  event.preventDefault();
+  void quitShutdown.run().then(() => app.exit(0));
 });

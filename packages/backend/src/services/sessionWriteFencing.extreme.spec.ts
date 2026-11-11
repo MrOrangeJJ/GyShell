@@ -14,17 +14,14 @@ import { ChatHistoryService } from "./ChatHistoryService";
 import { PassChatTempExportService } from "./PassChatTempExportService";
 import { UIHistoryService } from "./UIHistoryService";
 import { GatewayService } from "./Gateway/GatewayService";
-import {
-  HistorySqliteStore,
-  StaleChatSessionWriteError,
-} from "./history/HistorySqliteStore";
+import { HistorySqliteStore } from "./history/HistorySqliteStore";
+import { StaleChatSessionWriteError } from "./history/historyTypes";
 import type {
   StoredChatMessageRecord,
   StoredChatSessionRecord,
 } from "./history/historyTypes";
-import { buildUiSessionSummary } from "./history/uiHistoryHelpers";
-import type { UIChatSession } from "../types/ui-chat";
 import { createFakeSessionModelBinding } from "./model/testing";
+import type { ExperimentalFlags } from "../types";
 
 // Write fencing (an older run never overwrites newer history and a deleted session stays deleted): the transcript
 // revision, run claims and fenced saves in the store; AgentService run saves (end of run, abort save, compaction
@@ -59,7 +56,12 @@ const runCase = async (
 };
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gyshell-write-fencing-"));
-process.on("exit", () => fs.rmSync(tempRoot, { recursive: true, force: true }));
+/** the stores of the agent stacks: held until exit and closed then, so garbage collection never closes an open one */
+const stackStores: HistorySqliteStore[] = [];
+process.on("exit", () => {
+  for (const store of stackStores) store.close();
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
 let counter = 0;
 const nextPath = (name: string): string =>
   path.join(tempRoot, `${name}-${(counter += 1)}`);
@@ -294,6 +296,7 @@ const createAgentStack = (): AgentStack => {
   const dir = nextPath("agent");
   fs.mkdirSync(dir, { recursive: true });
   const store = new HistorySqliteStore({ filePath: path.join(dir, "history.sqlite3") });
+  stackStores.push(store);
   const chatHistory = new ChatHistoryService({ store });
   const uiHistory = new UIHistoryService({ store });
   const agent = new AgentService_v2(
@@ -494,11 +497,11 @@ const createGatewayStack = (): GatewayStack => {
 };
 
 /**
- * Gateway settings with the given profile active and RUN_FLAGS (set as the gateway's settingsService): runs are locked
- * without the task-finish guard, whose auxiliary model calls would retry for seconds after each answer.
+ * Gateway settings with the given profile active and the given flags (set as the gateway's settingsService): with
+ * RUN_FLAGS, runs are locked without the task-finish guard, whose auxiliary model calls would retry for seconds.
  */
-const quickSettings = (activeProfileId = PROFILE) => ({
-  getSettings: () => ({ models: { activeProfileId }, experimental: RUN_FLAGS }) as any,
+const quickSettings = (activeProfileId = PROFILE, experimental: ExperimentalFlags = RUN_FLAGS) => ({
+  getSettings: () => ({ models: { activeProfileId }, experimental }) as any,
 });
 
 const userInputMessageId = (events: any[], needle: string): string => {
@@ -953,48 +956,45 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
-    "an authoritative rewrite of a snapshot is refused once another connection rewrote or claimed the session since",
+    "an authoritative rewrite of a snapshot is refused once another writer rewrote or claimed the session since",
     () => {
-      const filePath = `${nextPath("two-connections")}.sqlite3`;
-      const a = new HistorySqliteStore({ filePath });
-      const b = new HistorySqliteStore({ filePath });
+      const store = openStore();
       try {
-        const historyB = new ChatHistoryService({ store: b });
-        a.saveChatSession(record("s", ["u"], { title: "initial" }));
+        const history = new ChatHistoryService({ store });
+        store.saveChatSession(record("s", ["u"], { title: "initial" }));
 
-        // the reviewer's race: B reads, A rewrites, B writes its stale copy
-        const stale = historyB.loadSessionSnapshot("s");
+        // a writer takes a snapshot, another rewrites the session, the first writes its stale copy
+        const stale = history.loadSessionSnapshot("s");
         assert.ok(stale);
-        assert.equal(stale.revision, a.loadChatSessionRevision("s"));
-        a.saveChatSession(record("s", ["newer"], { title: "newer" }));
-        const afterA = snapshot(a, "s");
+        assert.equal(stale.revision, store.loadChatSessionRevision("s"));
+        store.saveChatSession(record("s", ["newer"], { title: "newer" }));
+        const afterRewrite = snapshot(store, "s");
         assert.throws(
-          () => historyB.saveSession({ ...stale.session, title: "stale" }, { expectedRevision: stale.revision }),
+          () => history.saveSession({ ...stale.session, title: "stale" }, { expectedRevision: stale.revision }),
           StaleChatSessionWriteError,
         );
-        assert.equal(snapshot(a, "s"), afterA, "A's rewrite stands: nothing of B's stale copy landed");
-        assert.deepEqual(messageIdsOf(b, "s"), ["newer"]);
+        assert.equal(snapshot(store, "s"), afterRewrite, "the rewrite stands: nothing of the stale copy landed");
+        assert.deepEqual(messageIdsOf(store, "s"), ["newer"]);
 
-        // a run that starts on A after B's read moves the session to a new epoch the same way
-        const fresh = historyB.loadSessionSnapshot("s")!;
-        a.claimChatSessionRevision("s");
+        // a run that starts after the snapshot moves the session to a new epoch the same way
+        const fresh = history.loadSessionSnapshot("s")!;
+        store.claimChatSessionRevision("s");
         assert.throws(
-          () => historyB.saveSession(fresh.session, { expectedRevision: fresh.revision }),
+          () => history.saveSession(fresh.session, { expectedRevision: fresh.revision }),
           StaleChatSessionWriteError,
         );
 
         // an up-to-date snapshot rewrites and starts a new epoch
-        const current = historyB.loadSessionSnapshot("s")!;
-        historyB.saveSession(current.session, { expectedRevision: current.revision });
-        assert.ok(b.loadChatSessionRevision("s")! > current.revision);
+        const current = history.loadSessionSnapshot("s")!;
+        history.saveSession(current.session, { expectedRevision: current.revision });
+        assert.ok(store.loadChatSessionRevision("s")! > current.revision);
 
         // there is no snapshot of a session without a row, a pending claim included
-        a.claimChatSessionRevision("claimed-only");
-        assert.equal(historyB.loadSessionSnapshot("claimed-only"), null);
-        assert.equal(historyB.loadSessionSnapshot("missing"), null);
+        store.claimChatSessionRevision("claimed-only");
+        assert.equal(history.loadSessionSnapshot("claimed-only"), null);
+        assert.equal(history.loadSessionSnapshot("missing"), null);
       } finally {
-        a.close();
-        b.close();
+        store.close();
       }
     },
   );
@@ -1110,38 +1110,6 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
-    "a branch onto an id only the chat view has stored: ok is false, the backend copy is removed and the stored chat view is unchanged",
-    async () => {
-      const s = createAgentStack();
-      s.model.autoRelease = true;
-      await s.run("first question");
-      s.uiHistory.flush(s.sessionId);
-      const answer = s.rowId("Answer 1 ends.", "ai");
-      const taken = `ui-taken-${s.sessionId}`;
-      const viewOnly: UIChatSession = {
-        id: taken,
-        title: "Chat view only",
-        updatedAt: 2,
-        messages: [
-          { id: "ui-kept", role: "user", type: "text", content: "kept", timestamp: 1, streaming: false },
-        ],
-      };
-      s.store.saveUiSessionWindow(viewOnly, buildUiSessionSummary(viewOnly), 0);
-      const viewBefore = JSON.stringify(s.store.loadUiSession(taken));
-      const sourceBefore = snapshot(s.store, s.sessionId);
-      const mark = warnings.length;
-      assert.deepEqual(s.agent.branchFromMessage(s.sessionId, answer, taken), {
-        ok: false,
-        reason: "The branch could not be saved. Try again.",
-      });
-      assert.equal(warnedSince(mark, /The UI history of session "ui-taken-[^"]+" already exists/).length, 1);
-      assert.equal(JSON.stringify(s.store.loadUiSession(taken)), viewBefore, "the stored chat view is not overwritten");
-      assert.equal(s.store.loadChatSession(taken), null, "the backend copy of the failed branch is removed");
-      assert.equal(snapshot(s.store, s.sessionId), sourceBefore, "the source is untouched");
-    },
-  );
-
-  await runCase(
     "a stopped run's abort save lands normally, and is dropped after a rollback",
     async () => {
       const control = createAgentStack();
@@ -1201,7 +1169,8 @@ const run = async (): Promise<void> => {
   await runCase(
     "a session deleted in this process is never recreated by a late run save, even on its first run",
     async () => {
-      // first run of a new session: its claim is 0, which an absent row would accept; the deletion record refuses it
+      // a new session's first run: the delete also drops its pending claim, so the store would refuse the save as
+      // stale; the deletion record drops it first, with the deleted-session warning
       const s = createAgentStack();
       const first = s.run("first question");
       await s.model.waitBlocked(1);
@@ -1513,7 +1482,7 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
-    "a rename of a chat another GyShell process deleted is refused: neither history comes back, and no client is told",
+    "a rename is stored in both histories and announced once: of a chat that ran, of a chat new here, and of a chat with a transcript only",
     async () => {
       const g = createGatewayStack();
       g.model.autoRelease = true;
@@ -1528,205 +1497,41 @@ const run = async (): Promise<void> => {
           if (action?.type === "SESSION_RENAMED") announced.push(action.title);
         },
       } as any);
-      // a rename of the live chat is stored in both histories and announced once
       g.gateway.renameSession(g.sessionId, "Renamed here");
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId)?.title, "Renamed here");
-      assert.equal(g.store.loadUiSession(g.sessionId)?.title, "Renamed here");
-      assert.deepEqual(announced, ["Renamed here"]);
-
-      // the other process (a second connection to the same file) deletes the chat this process still has open
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        other.deleteChatSessions([g.sessionId]);
-        other.deleteUiSessions([g.sessionId]);
-      } finally {
-        other.close();
-      }
-      // (the gateway listed the chat for the first rename, so its transcript is found gone before either is renamed:
-      // the UI history's save, which would warn that the chat no longer exists, is never tried)
-      const mark = warnings.length;
-      assert.throws(
-        () => g.gateway.renameSession(g.sessionId, "Renamed after the delete"),
-        /was not renamed: it was deleted, or another running GyShell kept changing it/,
-      );
-      assert.deepEqual(warnedSince(mark, /no longer exists/), [], "refused by the transcript check, before the UI history");
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, "the transcript row is not created again");
-      assert.equal(g.store.loadUiSession(g.sessionId), null, "nor the UI history");
-      assert.deepEqual(announced, ["Renamed here"], "no client is told of the refused rename");
-      assert.throws(() => g.gateway.renameSession(g.sessionId, "Once more"), /was not renamed/);
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, "nor by a later rename");
-    },
-  );
-
-  await runCase(
-    "a rename of a chat another GyShell process made and deleted, which this process listed but never opened, is refused and does not bring it back; a chat new here, or listed with a transcript only, is stored by its rename",
-    async () => {
-      const g = createGatewayStack();
-      const announced: string[] = [];
-      g.gateway.registerTransport({
-        id: "rename-observer",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => {
-          if (action?.type === "SESSION_RENAMED") announced.push(action.title);
-        },
-      } as any);
-      // the other process (a second connection to the same file), after this one started: two chats with both
-      // histories, and one with a transcript only
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        const otherUi = new UIHistoryService({ store: other });
-        const otherChats = new ChatHistoryService({ store: other });
-        for (const id of ["gone-elsewhere", "going-elsewhere"]) {
-          assert.equal(otherUi.renameSession(id, `Title ${id}`), true);
-          otherChats.renameSession(id, `Title ${id}`);
-        }
-        otherChats.renameSession("transcript-only", "Title transcript-only");
-        // this process lists them (the history panel) and never opens them
-        const listed = g.agent.getAllChatHistory().map((summary: { id: string }) => summary.id);
-        for (const id of ["gone-elsewhere", "going-elsewhere", "transcript-only"]) {
-          assert.ok(listed.includes(id), `precondition: ${id} is listed`);
-        }
-        // the other process deletes the first chat, and of the second so far only its transcript
-        other.deleteChatSessions(["gone-elsewhere"]);
-        other.deleteUiSessions(["gone-elsewhere"]);
-        other.deleteChatSessions(["going-elsewhere"]);
-        // a window registers each chat before renaming it
-        for (const id of ["gone-elsewhere", "going-elsewhere"]) {
-          g.gateway.registerSession(id);
-          assert.throws(
-            () => g.gateway.renameSession(id, "Renamed here"),
-            /was not renamed: it was deleted, or another running GyShell kept changing it/,
-            `${id}: refused`,
-          );
-          assert.equal(g.store.loadChatSessionHeader(id), null, `${id}: the transcript row is not created again`);
-        }
-        assert.equal(g.store.loadUiSession("gone-elsewhere"), null, "nor the UI history");
-        assert.equal(g.store.loadUiSession("going-elsewhere")?.title, "Title going-elsewhere", "the UI history left is not renamed");
-        // chats the other process makes after that listing, each found by this process only one other way: by its id
-        // (a window reading one chat's metadata, on every page read), or in the list of whole stored chats. The other
-        // process then deletes each transcript, not yet its UI history: only the noting refuses the rename
-        const foundBy: Array<[string, () => void]> = [
-          ["found-by-id", () => assert.equal(g.gateway.getSessionMetadata("found-by-id")?.id, "found-by-id")],
-          [
-            "found-in-full-list",
-            () => assert.ok(g.agent.listStoredChatSessions().some((stored: { id: string }) => stored.id === "found-in-full-list")),
-          ],
-        ];
-        for (const [id, find] of foundBy) {
-          assert.equal(otherUi.renameSession(id, `Title ${id}`), true);
-          otherChats.renameSession(id, `Title ${id}`);
-          find();
-          other.deleteChatSessions([id]);
-          g.gateway.registerSession(id);
-          assert.throws(
-            () => g.gateway.renameSession(id, "Renamed here"),
-            /was not renamed: it was deleted, or another running GyShell kept changing it/,
-            `${id}: refused`,
-          );
-          assert.equal(g.store.loadChatSessionHeader(id), null, `${id}: the transcript row is not created again`);
-          assert.equal(g.store.loadUiSession(id)?.title, `Title ${id}`, `${id}: the UI history left is not renamed`);
-        }
-        // a chat this process stored a UI history for, without a transcript, deleted by the other process: the UI
-        // history's rename finds it gone, and the transcript is not created
-        assert.equal(g.uiHistory.renameSession("ui-only", "Title ui-only"), true);
-        other.deleteUiSessions(["ui-only"]);
-        g.gateway.registerSession("ui-only");
-        const mark = warnings.length;
-        assert.throws(
-          () => g.gateway.renameSession("ui-only", "Renamed here"),
-          /was not renamed: it was deleted, or another running GyShell kept changing it/,
-          "ui-only: refused",
-        );
-        assert.equal(warnedSince(mark, /no longer exists/).length, 1, "ui-only: the UI history's save found it gone");
-        assert.equal(g.store.loadChatSessionHeader("ui-only"), null, "ui-only: the transcript row is not created");
-        assert.equal(g.store.loadUiSession("ui-only"), null, "ui-only: nor the UI history");
-        assert.deepEqual(announced, [], "no client is told of the refused renames");
-
-        // a chat new in a window of this process, nothing stored yet: its rename stores it with the title
-        g.gateway.registerSession("new-here");
-        g.gateway.renameSession("new-here", "New, renamed");
-        // the chat listed with a transcript and no UI history: renamed in both
-        g.gateway.registerSession("transcript-only");
-        g.gateway.renameSession("transcript-only", "Transcript, renamed");
-        for (const [id, title] of [["new-here", "New, renamed"], ["transcript-only", "Transcript, renamed"]]) {
-          assert.equal(g.store.loadChatSessionHeader(id)?.title, title, `${id}: transcript renamed`);
-          assert.equal(g.store.loadUiSession(id)?.title, title, `${id}: UI history renamed`);
-        }
-        assert.deepEqual(announced, ["New, renamed", "Transcript, renamed"]);
-      } finally {
-        other.close();
-      }
-    },
-  );
-
-  await runCase(
-    "a rename of a chat this process stored itself (a run, a branch, a rename) and never listed or read by id, whose transcript another GyShell process deleted, is refused and does not bring it back; nor is one this process deleted when the delete failed halfway, which does not run either",
-    async () => {
-      const g = createGatewayStack();
-      g.model.autoRelease = true;
-      const announced: string[] = [];
-      g.gateway.registerTransport({
-        id: "rename-observer",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => {
-          if (action?.type === "SESSION_RENAMED") announced.push(action.title);
-        },
-      } as any);
-      // every way the agent finds stored chats, counted: none is used before the renames below
-      const finds: string[] = [];
-      for (const name of [
-        "listStoredChatSessions",
-        "listStoredChatSessionSummaries",
-        "getStoredChatSessionSummary",
-        "getAllChatHistory",
+      // a chat new in a window, nothing stored yet: its rename stores it with the title
+      g.gateway.registerSession("new-here");
+      g.gateway.renameSession("new-here", "New, renamed");
+      // a chat with a transcript and no UI history
+      g.store.saveChatSession(record("transcript-only", ["u"], { title: "Title transcript-only" }));
+      g.gateway.renameSession("transcript-only", "Transcript, renamed");
+      for (const [id, title] of [
+        [g.sessionId, "Renamed here"],
+        ["new-here", "New, renamed"],
+        ["transcript-only", "Transcript, renamed"],
       ]) {
-        const find = (g.agent as any)[name].bind(g.agent);
-        (g.agent as any)[name] = (...args: unknown[]) => {
-          finds.push(name);
-          return find(...args);
-        };
+        assert.equal(g.store.loadChatSessionHeader(id)?.title, title, `${id}: transcript renamed`);
+        assert.equal(g.store.loadUiSession(id)?.title, title, `${id}: UI history renamed`);
       }
-      // stored here: a run (its run save), a branch of it (a rewrite), and a chat new here, stored by its rename
-      await g.gateway.dispatchTask(g.sessionId, "first question");
-      const branch = await g.gateway.branchSessionFromMessage(
-        g.sessionId,
-        userInputMessageId(g.events, "first question"),
-      );
-      assert.equal(branch.ok, true, branch.reason);
-      const branchId = branch.sessionId!;
-      g.gateway.registerSession("renamed-here");
-      g.gateway.renameSession("renamed-here", "First title");
-      const storedHere = [g.sessionId, branchId, "renamed-here"];
-      const uiTitles = new Map<string, string | undefined>();
-      for (const id of storedHere) {
-        assert.ok(g.store.loadChatSessionHeader(id), `precondition: ${id} has a transcript`);
-        uiTitles.set(id, g.store.loadUiSession(id)?.title);
-        assert.ok(uiTitles.get(id), `precondition: ${id} has a UI history`);
-      }
-      assert.deepEqual(finds, [], "precondition: no chat was listed or read by id");
-      // the other process (a second connection to the same file) deletes each transcript, not yet its UI history
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        other.deleteChatSessions(storedHere);
-      } finally {
-        other.close();
-      }
-      for (const id of storedHere) {
-        assert.throws(
-          () => g.gateway.renameSession(id, "Renamed after the delete"),
-          /was not renamed: it was deleted, or another running GyShell kept changing it/,
-          `${id}: refused`,
-        );
-        assert.equal(g.store.loadChatSessionHeader(id), null, `${id}: the transcript row is not created again`);
-        assert.equal(g.store.loadUiSession(id)?.title, uiTitles.get(id), `${id}: the UI history left is not renamed`);
-      }
+      assert.deepEqual(announced, ["Renamed here", "New, renamed", "Transcript, renamed"]);
+    },
+  );
 
-      // this process deletes chats with a UI history only (never found or stored as a transcript), which a window
-      // shows, one by a single delete and one by a bulk delete, and each UI history's delete fails: the gateway takes
+  await runCase(
+    "a chat whose delete failed halfway is neither renamed nor run, and a second delete finishes it",
+    async () => {
+      const g = createGatewayStack();
+      const announced: string[] = [];
+      g.gateway.registerTransport({
+        id: "rename-observer",
+        type: "other",
+        send: () => {},
+        emitEvent: () => {},
+        sendUIUpdate: (action: any) => {
+          if (action?.type === "SESSION_RENAMED") announced.push(action.title);
+        },
+      } as any);
+      // chats with a UI history only, which a window shows, deleted one by a single delete and one by a bulk delete,
+      // and each UI history's delete fails: the gateway takes
       // the delete back (the window keeps the chat), yet its rename is refused, and so is a run (all its saves would
       // be dropped): the chat is told why, the model is not called, and nothing of the run is kept
       const halfDeletes: Array<[string, (id: string) => Promise<void>]> = [
@@ -1734,7 +1539,7 @@ const run = async (): Promise<void> => {
         ["half-deleted-in-bulk", (id) => g.gateway.deleteChatSessions([id])],
       ];
       for (const [id, remove] of halfDeletes) {
-        assert.equal(g.uiHistory.renameSession(id, `Title ${id}`), true);
+        g.uiHistory.renameSession(id, `Title ${id}`);
         g.gateway.registerSession(id);
         const deleteUiSessions = g.store.deleteUiSessions.bind(g.store);
         (g.store as any).deleteUiSessions = () => {
@@ -1751,7 +1556,7 @@ const run = async (): Promise<void> => {
         );
         assert.throws(
           () => g.gateway.renameSession(id, "Renamed after the delete"),
-          /was not renamed: it was deleted, or another running GyShell kept changing it/,
+          /was deleted, so it was not renamed/,
           `${id}: refused`,
         );
         const modelCalls = g.model.calls;
@@ -1787,94 +1592,7 @@ const run = async (): Promise<void> => {
         await remove(id);
         assert.equal(g.store.loadUiSession(id), null, `${id}: deleted by a second try`);
       }
-      assert.deepEqual(announced, ["First title"], "no client is told of the refused renames");
-    },
-  );
-
-  await runCase(
-    "a run of a chat another GyShell process deleted is refused: the model is not called, neither history comes back or changes, and the window is told why and stops waiting",
-    async () => {
-      const g = createGatewayStack();
-      (g.gateway as any).settingsService = quickSettings();
-      g.model.autoRelease = true;
-      const updates: any[] = [];
-      g.gateway.registerTransport({
-        id: "run-observer",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => updates.push(action),
-      } as any);
-      await g.gateway.dispatchTask(g.sessionId, "first question");
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        const otherUi = new UIHistoryService({ store: other });
-        const otherChats = new ChatHistoryService({ store: other });
-        // run here (its run save stored the transcript), then both histories deleted by the other process
-        other.deleteChatSessions([g.sessionId]);
-        other.deleteUiSessions([g.sessionId]);
-        // a UI history only, stored here; the other process deletes it, and a rename here finds it gone
-        const uiOnly = "ui-found-gone";
-        assert.equal(g.uiHistory.renameSession(uiOnly, "Title ui-found-gone"), true);
-        other.deleteUiSessions([uiOnly]);
-        assert.equal(g.uiHistory.renameSession(uiOnly, "Renamed here"), false, "precondition: found gone");
-        // made by the other process and listed here; the other process deletes its transcript, not yet its UI history
-        const listed = "transcript-gone";
-        assert.equal(otherUi.renameSession(listed, "Title transcript-gone"), true);
-        otherChats.renameSession(listed, "Title transcript-gone");
-        assert.ok(g.gateway.listSessionSummaries().some((summary) => summary.id === listed), "precondition: listed");
-        other.deleteChatSessions([listed]);
-
-        // what the chat shows (a UI update raises the stored ui_revision of a chat this process holds no copy of)
-        const uiContent = (id: string): string | null => {
-          const stored = g.store.loadUiSession(id);
-          return stored ? JSON.stringify({ title: stored.title, messages: stored.messages }) : null;
-        };
-        assert.notEqual(uiContent(listed), null, "precondition: the UI history left");
-        for (const id of [g.sessionId, uiOnly, listed]) {
-          const uiBefore = uiContent(id);
-          for (const attempt of ["first", "second"]) {
-            const modelCalls = g.model.calls;
-            const eventsBefore = g.events.length;
-            const updatesBefore = updates.length;
-            await g.gateway.dispatchTask(id, `a question after the delete (${attempt})`);
-            const label = `${id}, ${attempt} try`;
-            const message = `Chat ${id} was deleted by another running GyShell, so it cannot run.`;
-            assert.equal(g.model.calls, modelCalls, `${label}: the model is not called`);
-            assert.deepEqual(
-              chatErrors(g.events.slice(eventsBefore)).map((event) => [event.sessionId, event.payload?.message]),
-              [[id, message]],
-              `${label}: the chat is told why`,
-            );
-            const shown = updates.slice(updatesBefore).filter((action) => action?.sessionId === id);
-            assert.deepEqual(
-              shown
-                .filter((action) => action.type === "ADD_MESSAGE" && action.message?.type === "error")
-                .map((action) => action.message.content),
-              [message],
-              `${label}: the window shows why, once`,
-            );
-            // the error first: a window's queue stops on it, before SESSION_READY would send its next item
-            const ends = shown
-              .map((action) => (action.type === "ADD_MESSAGE" && action.message?.type === "error" ? "error" : action.type))
-              .filter((type) => type === "error" || type === "DONE" || type === "SESSION_READY");
-            assert.equal(ends[0], "error", `${label}: the window is told why before it stops waiting`);
-            assert.deepEqual(ends.slice(-2), ["DONE", "SESSION_READY"], `${label}: the window stops waiting`);
-            assert.equal(ends.filter((type) => type === "SESSION_READY").length, 1, `${label}: told once`);
-            assert.equal(g.claims().size, 0, `${label}: no revision claim is kept`);
-            // the context the dispatch made is dropped: the chat is not listed as an empty new chat
-            await waitFor(
-              () => !g.gateway.listSessionSummaries().some((summary) => summary.id === id),
-              `${label}: the chat to be listed no more`,
-            );
-            g.uiHistory.flush();
-            assert.equal(g.store.loadChatSessionHeader(id), null, `${label}: the transcript row is not created`);
-            assert.equal(uiContent(id), uiBefore, `${label}: the UI history is not created or written`);
-          }
-        }
-      } finally {
-        other.close();
-      }
+      assert.deepEqual(announced, [], "no client is told of the refused renames");
     },
   );
 
@@ -2006,6 +1724,162 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
+    "a dispatch with no profile set up tells the window once that it is locked to no profile, and gives the lock back",
+    async () => {
+      const g = createGatewayStack();
+      const gateway = g.gateway as any;
+      gateway.settingsService = quickSettings("");
+      const updates: any[] = [];
+      g.gateway.registerTransport({
+        id: "lock-observer",
+        type: "other",
+        send: () => {},
+        emitEvent: () => {},
+        sendUIUpdate: (action: any) => {
+          if (action?.sessionId === g.sessionId) updates.push(action);
+        },
+      } as any);
+      const eventsBefore = g.events.length;
+      await g.gateway.dispatchTask(g.sessionId, "a question without a profile");
+      assert.deepEqual(
+        updates
+          .filter((action) => action.type === "SESSION_PROFILE_LOCKED")
+          .map((action) => action.lockedProfileId),
+        [null],
+        "one lock update",
+      );
+      assert.equal(updates[updates.length - 1]?.type, "SESSION_READY", "the window stops waiting");
+      assert.deepEqual(
+        chatErrors(g.events.slice(eventsBefore)).map((event) => event.payload?.message),
+        ["No model profile is set up. Add a model and a profile in Settings > Model."],
+        "the chat is told why",
+      );
+      assert.equal(g.model.calls, 0, "no model is called");
+      assert.equal(gateway.sessions.get(g.sessionId).lockedProfileId, null, "its run gave the lock back when it ended");
+    },
+  );
+
+  await runCase(
+    "a no-profile lock held while a stopped run finishes takes a profile set up meanwhile, at a new send or admission",
+    async () => {
+      for (const sendsAgain of [true, false]) {
+        const label = sendsAgain ? "a second send" : "the waiting send";
+        const g = createGatewayStack();
+        const gateway = g.gateway as any;
+        gateway.settingsService = quickSettings();
+        const updates: any[] = [];
+        g.gateway.registerTransport({
+          id: "lock-observer",
+          type: "other",
+          send: () => {},
+          emitEvent: () => {},
+          sendUIUpdate: (action: any) => {
+            if (action?.sessionId === g.sessionId) updates.push(action);
+          },
+        } as any);
+        const runLocks: unknown[] = [];
+        const agentRun = (g.agent as any).run;
+        (g.agent as any).run = (context: any, ...rest: unknown[]) => {
+          runLocks.push({ profileId: context.lockedProfileId, flags: { ...context.lockedExperimentalFlags } });
+          return agentRun(context, ...rest);
+        };
+        const running = g.gateway.dispatchTask(g.sessionId, "first question");
+        await g.model.waitBlocked(1);
+        g.model.autoRelease = true;
+        const stopped = g.gateway.stopTask(g.sessionId); // its abort save is still in flight
+        // no profile, and other flags than the profile's settings will have
+        gateway.settingsService = quickSettings("", { ...RUN_FLAGS, loopGuardEnabled: true });
+        const eventsBefore = g.events.length;
+        const mark = updates.length;
+        const sends = [g.gateway.dispatchTask(g.sessionId, "sent with no profile")];
+        assert.equal(gateway.sessions.get(g.sessionId).lockedProfileId, "", `${label}: locked to no profile`);
+        gateway.settingsService = quickSettings(); // a profile is set up and made active
+        if (sendsAgain) {
+          sends.push(g.gateway.dispatchTask(g.sessionId, "sent once a profile is set up"));
+          assert.equal(gateway.sessions.get(g.sessionId).lockedProfileId, PROFILE, `${label}: locks the profile`);
+        }
+        await Promise.all([running, stopped, ...sends]);
+        assert.deepEqual(
+          updates
+            .slice(mark)
+            .filter((action) => action.type === "SESSION_PROFILE_LOCKED")
+            .map((action) => action.lockedProfileId),
+          [null, PROFILE],
+          `${label}: the window is told of both locks`,
+        );
+        assert.deepEqual(chatErrors(g.events.slice(eventsBefore)), [], `${label}: no chat error`);
+        assert.equal(g.model.calls, 2, `${label}: the last send runs on the profile`);
+        const lastSend = sendsAgain ? "sent once a profile is set up" : "sent with no profile";
+        assert.match(textsOf(g.rows()), new RegExp(`${lastSend}[\\s\\S]*Answer 2 ends\\.`), `${label}: its answer`);
+        assert.ok(runLocks.length >= 2, `${label}: the stopped run and the last send ran`);
+        for (const lock of runLocks) {
+          assert.deepEqual(lock, { profileId: PROFILE, flags: RUN_FLAGS }, `${label}: runs use the profile's settings`);
+        }
+        assert.equal(g.maxConcurrentRuns(), 1, `${label}: one run at a time`);
+        assert.equal(gateway.sessions.get(g.sessionId).lockedProfileId, null, `${label}: the lock is given back`);
+      }
+    },
+  );
+
+  await runCase(
+    "a dispatch that waited while a rollback stopped a run admitted meanwhile locks the profile again and runs",
+    async () => {
+      for (const known of [true, false]) {
+        const label = known ? "a rollback to a stored message" : "a rollback to an unknown message";
+        const g = createGatewayStack();
+        const gateway = g.gateway as any;
+        gateway.settingsService = quickSettings();
+        const updates: any[] = [];
+        g.gateway.registerTransport({
+          id: "lock-observer",
+          type: "other",
+          send: () => {},
+          emitEvent: () => {},
+          sendUIUpdate: (action: any) => {
+            if (action?.sessionId === g.sessionId) updates.push(action);
+          },
+        } as any);
+        const runLocks: unknown[] = [];
+        const agentRun = (g.agent as any).run;
+        (g.agent as any).run = (context: any, ...rest: unknown[]) => {
+          runLocks.push(context.lockedProfileId);
+          return agentRun(context, ...rest);
+        };
+        g.model.autoRelease = true;
+        await g.gateway.dispatchTask(g.sessionId, "first question");
+        g.model.autoRelease = false;
+        const running = g.gateway.dispatchTask(g.sessionId, "second question");
+        await g.model.waitBlocked(2);
+        const target = known ? g.rowId("Answer 1 ends.", "ai") : "no-such-message";
+        g.model.autoRelease = true;
+        const eventsBefore = g.events.length;
+        const mark = updates.length;
+        // the first dispatch stops the running run and keeps the lock; the rollback and the last dispatch wait for
+        // its abort save too, and the rollback then stops the run of the first dispatch, which gives the lock back
+        const admittedFirst = g.gateway.dispatchTask(g.sessionId, "admitted first");
+        const rollback = g.gateway.rollbackSessionToMessage(g.sessionId, target);
+        const admittedLast = g.gateway.dispatchTask(g.sessionId, "admitted last");
+        const [, , rolledBack] = await Promise.all([running, admittedFirst, rollback, admittedLast]);
+        assert.equal(rolledBack.ok, known, `${label}: the rollback result`);
+        assert.deepEqual(chatErrors(g.events.slice(eventsBefore)), [], `${label}: no chat error`);
+        assert.deepEqual(runLocks, [PROFILE, PROFILE, PROFILE, PROFILE], `${label}: each run is locked to the profile`);
+        assert.deepEqual(
+          updates
+            .slice(mark)
+            .filter((action) => action.type === "SESSION_PROFILE_LOCKED")
+            .map((action) => action.lockedProfileId),
+          [PROFILE],
+          `${label}: the window is told of the lock taken again`,
+        );
+        assert.equal(g.model.calls, 3, `${label}: the last dispatch runs`);
+        assert.match(textsOf(g.rows()), /admitted last[\s\S]*Answer 3 ends\./, `${label}: its answer`);
+        assert.equal(g.maxConcurrentRuns(), 1, `${label}: one run at a time`);
+        assert.equal(gateway.sessions.get(g.sessionId).lockedProfileId, null, `${label}: the lock is given back`);
+      }
+    },
+  );
+
+  await runCase(
     "a chat one delete removed stays deleted when another delete of it, started first, fails before or after it, single or in bulk",
     async () => {
       for (const failing of ["single", "bulk"] as const) {
@@ -2120,6 +1994,95 @@ const run = async (): Promise<void> => {
         assert.equal(gateway.sessions.has(id), false, `${id}: no context left`);
       }
       assert.throws(() => g.gateway.registerSession(g.sessionId), /Session has been deleted/, "stays tombstoned");
+    },
+  );
+
+  await runCase(
+    "a bulk delete that fails at one chat gives the chats back only once every one settled: a send waiting meanwhile is refused, and no run of a chat given back is stopped",
+    async () => {
+      const g = createGatewayStack();
+      const gateway = g.gateway as any;
+      gateway.settingsService = quickSettings();
+      const other = `${g.sessionId}-other`;
+      const runs: unknown[] = [];
+      const agentRun = (g.agent as any).run;
+      (g.agent as any).run = (context: any, input: unknown, ...rest: unknown[]) => {
+        runs.push([context.sessionId === other ? "other" : "chat", input, context.lockedProfileId]);
+        return agentRun(context, input, ...rest);
+      };
+      let bulkFailed = false;
+      // stops of a run of the chat after the failure that give its lock back (a send's stop keeps it)
+      const plainStopsAfterFailure: string[] = [];
+      const stopTask = gateway.stopTask.bind(gateway);
+      // not async: the wrapper hands back the same promise, so no waiter gains a microtask hop
+      gateway.stopTask = (id: string, options?: { preserveProfileLock?: boolean }) => {
+        const plainStop = !options?.preserveProfileLock;
+        if (bulkFailed && plainStop && id === g.sessionId && gateway.sessions.get(id)?.abortController) {
+          plainStopsAfterFailure.push(JSON.stringify(options ?? {}));
+        }
+        return stopTask(id, options);
+      };
+      const flush = g.uiHistory.flush;
+      let failOtherSave = false;
+      (g.uiHistory as any).flush = (...args: unknown[]) => {
+        if (failOtherSave && args[0] === other) {
+          failOtherSave = false;
+          throw new Error("disk I/O error");
+        }
+        return (flush as any).apply(g.uiHistory, args);
+      };
+      try {
+        g.model.autoRelease = true;
+        await g.gateway.dispatchTask(g.sessionId, "first question");
+        g.model.autoRelease = false;
+        const running = g.gateway.dispatchTask(g.sessionId, "second question");
+        await g.model.waitBlocked(2);
+        const runningOther = g.gateway.dispatchTask(other, "other question");
+        await g.model.waitBlocked(3);
+        g.model.autoRelease = true;
+        const eventsBefore = g.events.length;
+        // the send stops the chat's run, keeping the lock, and waits for its abort save; the bulk delete of both chats
+        // waits for that save too, while its stop of the other chat fails to save
+        const sentBefore = g.gateway
+          .dispatchTask(g.sessionId, "sent before the bulk delete")
+          .then(() => "admitted", (error: unknown) => String(error));
+        failOtherSave = true;
+        const bulk = g.gateway.deleteChatSessions([g.sessionId, other]);
+        assert.equal(failOtherSave, false, "precondition: the stop of the other chat failed to save");
+        await assert.rejects(bulk, /disk I\/O error/, "precondition: the bulk delete fails");
+        bulkFailed = true;
+        for (const id of [g.sessionId, other]) {
+          assert.doesNotThrow(() => g.gateway.registerSession(id), `${id}: given back by the failed delete`);
+        }
+        const sentAfter = g.gateway.dispatchTask(g.sessionId, "sent after the bulk delete failed");
+        await Promise.all([running, runningOther, sentAfter]);
+        assert.deepEqual(
+          plainStopsAfterFailure,
+          [],
+          "no run of the chat is stopped once the failed delete gave it back",
+        );
+        assert.match(await sentBefore, /Session has been deleted/, "the send waiting while the delete is in flight");
+        assert.deepEqual(chatErrors(g.events.slice(eventsBefore)), [], "no chat error");
+      } finally {
+        (g.uiHistory as any).flush = flush;
+        gateway.stopTask = stopTask;
+      }
+      assert.deepEqual(
+        runs,
+        [
+          ["chat", "first question", PROFILE],
+          ["chat", "second question", PROFILE],
+          ["other", "other question", PROFILE],
+          ["chat", "sent after the bulk delete failed", PROFILE],
+        ],
+        "only the send after the failure runs again, locked to the profile",
+      );
+      assert.equal(g.model.calls, 4, "the send after the failure calls the model");
+      assert.match(textsOf(g.rows()), /sent after the bulk delete failed[\s\S]*Answer 4 ends\./, "its answer");
+      for (const id of [g.sessionId, other]) {
+        assert.notEqual(g.store.loadChatSessionHeader(id), null, `${id}: kept`);
+      }
+      assert.equal(gateway.sessions.get(g.sessionId).lockedProfileId, null, "the lock is given back");
     },
   );
 
@@ -2395,392 +2358,6 @@ const run = async (): Promise<void> => {
         assert.equal(g.store.loadUiSession(g.sessionId), null, `${kind}: no UI history is stored again`);
         assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, `${kind}: nor a transcript`);
       }
-    },
-  );
-
-  await runCase(
-    "a run of a chat another GyShell process deleted while it ran is stopped once a save here finds the chat gone: the window is told why, its streaming row stops streaming, it stops waiting, the chat is listed no more, and neither history comes back",
-    async () => {
-      const g = createGatewayStack();
-      const gateway = g.gateway as any;
-      gateway.settingsService = quickSettings();
-      const updates: any[] = [];
-      g.gateway.registerTransport({
-        id: "deleted-elsewhere-observer",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => {
-          if (action?.sessionId === g.sessionId) updates.push(action);
-        },
-      } as any);
-      g.model.autoRelease = true;
-      await g.gateway.dispatchTask(g.sessionId, "first question");
-      g.model.autoRelease = false;
-      const running = g.gateway.dispatchTask(g.sessionId, "second question");
-      await g.model.waitBlocked(2);
-      const streamingIds: string[] = ((g.uiHistory as any).sessionsCache[g.sessionId]?.session.messages ?? [])
-        .filter((message: any) => message.streaming)
-        .map((message: any) => message.id);
-      assert.ok(streamingIds.length > 0, "precondition: a row streams");
-      const eventsBefore = g.events.length;
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        other.deleteChatSessions([g.sessionId]);
-        other.deleteUiSessions([g.sessionId]);
-      } finally {
-        other.close();
-      }
-      const mark = updates.length;
-      // a save here (as a long run's or a background command's) finds the UI history gone
-      g.uiHistory.flush(g.sessionId);
-      assert.equal(g.uiHistory.isSessionDeletedElsewhere(g.sessionId), true, "precondition: found gone");
-      await waitFor(() => g.model.blockedCalls().length === 0, "the run to stop");
-      await running;
-      await waitFor(() => !gateway.sessions.has(g.sessionId), "the chat's context to be dropped");
-      assert.equal(g.model.calls, 2, "the run made no further model call");
-      assert.equal(g.activeRuns(), 0);
-      const message = `Chat ${g.sessionId} was deleted by another running GyShell, so its run here was stopped.`;
-      assert.deepEqual(
-        chatErrors(g.events.slice(eventsBefore)).map((event) => [event.sessionId, event.payload?.message]),
-        [[g.sessionId, message]],
-        "the chat is told why, once",
-      );
-      const ends = updates
-        .slice(mark)
-        .map((action) =>
-          action.type === "UPDATE_MESSAGE" && action.patch?.streaming === false && streamingIds.includes(action.messageId)
-            ? "settled"
-            : action.type === "ADD_MESSAGE" && action.message?.type === "error"
-              ? `error: ${action.message.content}`
-              : action.type,
-        )
-        .filter((type) => type === "settled" || type.startsWith("error") || type === "DONE" || type === "SESSION_READY");
-      // the error before SESSION_READY: a window's queue stops on it, and so sends no next item to the deleted chat
-      assert.deepEqual(
-        ends,
-        [...streamingIds.map(() => "settled"), `error: ${message}`, "DONE", "DONE", "SESSION_READY"],
-        "the window is told the row stopped streaming, why the run stopped, then that it stopped",
-      );
-      assert.equal(
-        g.gateway.listSessionSummaries().some((summary) => summary.id === g.sessionId),
-        false,
-        "the chat is listed no more",
-      );
-      g.uiHistory.flush();
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, "the transcript is not stored again");
-      assert.equal(g.store.loadUiSession(g.sessionId), null, "nor the UI history");
-    },
-  );
-
-  await runCase(
-    "a run of a chat another GyShell process deleted while it ran shows its rows stopped, why, and that it stopped even while writes of the chat's UI revision fail",
-    async () => {
-      const g = createGatewayStack();
-      const gateway = g.gateway as any;
-      gateway.settingsService = quickSettings();
-      const updates: any[] = [];
-      g.gateway.registerTransport({
-        id: "deleted-elsewhere-observer",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => {
-          if (action?.sessionId === g.sessionId) updates.push(action);
-        },
-      } as any);
-      g.model.autoRelease = true;
-      await g.gateway.dispatchTask(g.sessionId, "first question");
-      g.model.autoRelease = false;
-      const running = g.gateway.dispatchTask(g.sessionId, "second question");
-      await g.model.waitBlocked(2);
-      const streamingIds: string[] = ((g.uiHistory as any).sessionsCache[g.sessionId]?.session.messages ?? [])
-        .filter((message: any) => message.streaming)
-        .map((message: any) => message.id);
-      assert.ok(streamingIds.length > 0, "precondition: a row streams");
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        other.deleteChatSessions([g.sessionId]);
-        other.deleteUiSessions([g.sessionId]);
-      } finally {
-        other.close();
-      }
-      g.uiHistory.flush(g.sessionId);
-      assert.equal(g.uiHistory.isSessionDeletedElsewhere(g.sessionId), true, "precondition: found gone");
-      // from now on a write of the chat's UI revision fails, as while the other process holds the write lock past the
-      // busy timeout: the chat has no cached copy here, so such a write would be made at once for each UI update
-      const updateRevision = (g.store as any).updateUiSessionRevision.bind(g.store);
-      let revisionWrites = 0;
-      (g.store as any).updateUiSessionRevision = (sessionId: string, ...rest: unknown[]) => {
-        if (sessionId === g.sessionId) {
-          revisionWrites += 1;
-          throw new Error("database is locked");
-        }
-        return updateRevision(sessionId, ...rest);
-      };
-      const mark = updates.length;
-      await waitFor(() => g.model.blockedCalls().length === 0, "the run to stop");
-      await running;
-      await waitFor(() => !gateway.sessions.has(g.sessionId), "the chat's context to be dropped");
-      assert.equal(revisionWrites, 0, "no write of the deleted chat's UI revision is made");
-      assert.equal(g.model.calls, 2, "the run made no further model call");
-      assert.equal(g.activeRuns(), 0);
-      const message = `Chat ${g.sessionId} was deleted by another running GyShell, so its run here was stopped.`;
-      const shown = updates.slice(mark);
-      const ends = shown
-        .map((action) =>
-          action.type === "UPDATE_MESSAGE" && action.patch?.streaming === false && streamingIds.includes(action.messageId)
-            ? "settled"
-            : action.type === "ADD_MESSAGE" && action.message?.type === "error"
-              ? `error: ${action.message.content}`
-              : action.type,
-        )
-        .filter((type) => type === "settled" || type.startsWith("error") || type === "DONE" || type === "SESSION_READY");
-      assert.deepEqual(
-        ends,
-        [...streamingIds.map(() => "settled"), `error: ${message}`, "DONE", "DONE", "SESSION_READY"],
-        "the window is told the row stopped streaming, why the run stopped, then that it stopped",
-      );
-      for (const id of streamingIds) {
-        assert.equal(
-          shown.filter(
-            (action) =>
-              action.type === "UPDATE_MESSAGE" && action.messageId === id && action.patch?.streaming === false,
-          ).length,
-          1,
-          `row ${id} is settled once`,
-        );
-      }
-      assert.equal(
-        g.gateway.listSessionSummaries().some((summary) => summary.id === g.sessionId),
-        false,
-        "the chat is listed no more",
-      );
-      (g.store as any).updateUiSessionRevision = updateRevision;
-      g.uiHistory.flush();
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, "the transcript is not stored again");
-      assert.equal(g.store.loadUiSession(g.sessionId), null, "nor the UI history");
-    },
-  );
-
-  await runCase(
-    "a run of a chat another GyShell process deleted while it ran is stopped even when a transport fails to tell the window why",
-    async () => {
-      const g = createGatewayStack();
-      const gateway = g.gateway as any;
-      gateway.settingsService = quickSettings();
-      const updates: any[] = [];
-      let failNext = false;
-      let failedSends = 0;
-      g.gateway.registerTransport({
-        id: "deleted-elsewhere-failing-transport",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => {
-          if (action?.sessionId !== g.sessionId) return;
-          if (failNext) {
-            failNext = false;
-            failedSends += 1;
-            throw new Error("transport closed");
-          }
-          updates.push(action);
-        },
-      } as any);
-      g.model.autoRelease = true;
-      await g.gateway.dispatchTask(g.sessionId, "first question");
-      g.model.autoRelease = false;
-      const running = g.gateway.dispatchTask(g.sessionId, "second question");
-      await g.model.waitBlocked(2);
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        other.deleteChatSessions([g.sessionId]);
-        other.deleteUiSessions([g.sessionId]);
-      } finally {
-        other.close();
-      }
-      const errors: string[] = [];
-      const consoleError = console.error;
-      console.error = (...args: unknown[]) => {
-        errors.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(" "));
-      };
-      try {
-        g.uiHistory.flush(g.sessionId);
-        assert.equal(g.uiHistory.isSessionDeletedElsewhere(g.sessionId), true, "precondition: found gone");
-        // the first UI update after the finding is the first of those telling the window why the run stops
-        failNext = true;
-        const mark = updates.length;
-        await waitFor(() => g.model.blockedCalls().length === 0, "the run to stop");
-        await running;
-        await waitFor(() => !gateway.sessions.has(g.sessionId), "the chat's context to be dropped");
-        assert.equal(failedSends, 1, "precondition: telling the window why failed");
-        assert.equal(
-          updates.slice(mark).some((action) => action.type === "ADD_MESSAGE" && action.message?.type === "error"),
-          false,
-          "precondition: no error reached the window",
-        );
-        assert.deepEqual(
-          errors.filter((line) =>
-            line.includes(`Failed while telling the chat ${g.sessionId} another GyShell deleted why its run stops`),
-          ),
-          [
-            `[GatewayService] Failed while telling the chat ${g.sessionId} another GyShell deleted why its run stops: transport closed`,
-          ],
-          "the failure is logged",
-        );
-        assert.equal(g.model.calls, 2, "the run made no further model call");
-        assert.equal(g.activeRuns(), 0);
-        const ends = updates
-          .slice(mark)
-          .map((action) => action.type)
-          .filter((type) => type === "DONE" || type === "SESSION_READY");
-        // the failed message's own DONE is lost with it; the stop's DONE and SESSION_READY remain
-        assert.deepEqual(ends, ["DONE", "SESSION_READY"], "the window stops waiting, told once");
-      } finally {
-        console.error = consoleError;
-      }
-      assert.equal(
-        g.gateway.listSessionSummaries().some((summary) => summary.id === g.sessionId),
-        false,
-        "the chat is listed no more",
-      );
-      g.uiHistory.flush();
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, "the transcript is not stored again");
-      assert.equal(g.store.loadUiSession(g.sessionId), null, "nor the UI history");
-    },
-  );
-
-  await runCase(
-    "a refused run of a chat whose transcript another GyShell process deleted, sent into a run it stops, shows the rows that run left streaming as stopped, then why, then that the chat stopped",
-    async () => {
-      const g = createGatewayStack();
-      const gateway = g.gateway as any;
-      gateway.settingsService = quickSettings();
-      const updates: any[] = [];
-      g.gateway.registerTransport({
-        id: "refused-insert-observer",
-        type: "other",
-        send: () => {},
-        emitEvent: () => {},
-        sendUIUpdate: (action: any) => {
-          if (action?.sessionId === g.sessionId) updates.push(action);
-        },
-      } as any);
-      g.model.autoRelease = true;
-      await g.gateway.dispatchTask(g.sessionId, "first question");
-      g.model.autoRelease = false;
-      const running = g.gateway.dispatchTask(g.sessionId, "second question");
-      await g.model.waitBlocked(2);
-      // the other process deletes the transcript only, so far: no save here finds it, the run goes on
-      const other = new HistorySqliteStore({ filePath: path.join(g.dir, "history.sqlite3") });
-      try {
-        other.deleteChatSessions([g.sessionId]);
-      } finally {
-        other.close();
-      }
-      // the streaming rows of the copy the refusal drops, read as it drops it
-      let noted: string[] | null = null;
-      let refusalFlagged = false;
-      const forget = g.uiHistory.forgetSessionDeletedElsewhere.bind(g.uiHistory);
-      (g.uiHistory as any).forgetSessionDeletedElsewhere = (
-        sessionId: string,
-        options?: { runRefused?: boolean },
-      ) => {
-        if (sessionId === g.sessionId && noted === null) {
-          noted = ((g.uiHistory as any).sessionsCache[sessionId]?.session.messages ?? [])
-            .filter((message: any) => message.streaming)
-            .map((message: any) => message.id);
-          refusalFlagged = options?.runRefused === true;
-        }
-        return forget(sessionId, options);
-      };
-      const eventsBefore = g.events.length;
-      const mark = updates.length;
-      // a dispatch into a running chat stops its run keeping the profile lock (inserted also keeps the agent run), so
-      // no end of that run is recorded and its rows stay streaming; this dispatch's own run is then refused
-      await g.gateway.dispatchTask(g.sessionId, "inserted question", { startMode: "inserted" });
-      await running;
-      await waitFor(() => !gateway.sessions.has(g.sessionId), "the chat's context to be dropped");
-      const streamingIds: string[] = noted ?? [];
-      assert.ok(streamingIds.length > 0, "precondition: the refusal drops a copy with a streaming row");
-      assert.equal(refusalFlagged, true, "precondition: the refusal forgets the chat");
-      assert.equal(g.model.calls, 2, "the refused run calls no model");
-      assert.equal(g.activeRuns(), 0);
-      const message = `Chat ${g.sessionId} was deleted by another running GyShell, so it cannot run.`;
-      assert.deepEqual(
-        chatErrors(g.events.slice(eventsBefore)).map((event) => [event.sessionId, event.payload?.message]),
-        [[g.sessionId, message]],
-        "the chat is told why, once",
-      );
-      const ends = updates
-        .slice(mark)
-        .map((action) =>
-          action.type === "UPDATE_MESSAGE" && action.patch?.streaming === false && streamingIds.includes(action.messageId)
-            ? "settled"
-            : action.type === "ADD_MESSAGE" && action.message?.type === "error"
-              ? `error: ${action.message.content}`
-              : action.type,
-        )
-        .filter((type) => type === "settled" || type.startsWith("error") || type === "DONE" || type === "SESSION_READY");
-      assert.deepEqual(
-        ends.slice(0, streamingIds.length + 1),
-        [...streamingIds.map(() => "settled"), `error: ${message}`],
-        "the window is told the rows stopped streaming, then why",
-      );
-      assert.deepEqual(ends.slice(-2), ["DONE", "SESSION_READY"], "then that the chat stopped");
-      for (const id of streamingIds) {
-        assert.equal(
-          updates
-            .slice(mark)
-            .filter(
-              (action) =>
-                action.type === "UPDATE_MESSAGE" && action.messageId === id && action.patch?.streaming === false,
-            ).length,
-          1,
-          `row ${id} is settled once`,
-        );
-      }
-      assert.equal(ends.filter((type) => type === "SESSION_READY").length, 1, "told once");
-      // its UI history is still stored (the transcript only is deleted, so far): a page read of it carries the newest
-      // revision the window got (kept in memory, not stored), else the window would drop the page as stale
-      const lastRevision = updates[updates.length - 1]?.uiRevision;
-      assert.ok(typeof lastRevision === "number" && lastRevision > 0, "precondition: the window got a revision");
-      assert.equal(g.uiHistory.getMessagePage(g.sessionId)?.uiRevision, lastRevision, "a page read is not stale");
-      assert.equal(
-        g.uiHistory.getMessageGeometryIndex(g.sessionId)?.uiRevision,
-        lastRevision,
-        "nor a read of its row geometry",
-      );
-      g.uiHistory.flush();
-      assert.equal(g.store.loadChatSessionHeader(g.sessionId), null, "the transcript is not stored again");
-    },
-  );
-
-  await runCase(
-    "a run whose deleted-chat check cannot read the transcript fails with that error, and the chat is told why",
-    async () => {
-      const a = createAgentStack();
-      a.model.autoRelease = true;
-      // the run save stores the transcript: the chat is noted as found stored, so the check reads its summary
-      await a.run("first question");
-      const getSessionSummary = a.chatHistory.getSessionSummary;
-      (a.chatHistory as any).getSessionSummary = () => {
-        throw new Error("disk I/O error");
-      };
-      const eventsBefore = a.events.length;
-      try {
-        await assert.rejects(a.run("second question"), /disk I\/O error/);
-      } finally {
-        (a.chatHistory as any).getSessionSummary = getSessionSummary;
-      }
-      assert.equal(a.model.calls, 1, "the model is not called");
-      assert.deepEqual(
-        chatErrors(a.events.slice(eventsBefore)).map((event) => event.message),
-        ["disk I/O error"],
-        "the chat is told why",
-      );
-      assert.equal(a.activeRuns(), 0);
-      assert.equal(a.claims().size, 0);
     },
   );
 

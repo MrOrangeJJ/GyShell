@@ -1,7 +1,7 @@
 import { ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import { hasAnyNormalUserInputTag } from '../prompts'
 import { TokenManager } from '../TokenManager'
-import { cloneMessageWithPatch } from './message_clone'
+import { cloneMessageWithPatch } from '../../llmCore/message_clone'
 
 export interface HistoryMutationResult {
   messages: BaseMessage[]

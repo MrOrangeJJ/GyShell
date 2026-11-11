@@ -2,18 +2,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import {
-  MODEL_API_TYPES,
-  MODEL_CAPABILITY_NAMES,
-  MODEL_CAPABILITY_STATES,
-  MODEL_DIALECT_IDS,
-  resolveModelEndpoint,
-  type ModelSettingsChange
-} from '@gyshell/shared'
+import { resolveModelEndpoint, type ModelSettingsChange } from '@gyshell/shared'
 import type { GyShellAPI } from '../../../../../apps/electron/src/preload/index'
 import { NodeSettingsService } from '../../adapters/node/NodeSettingsService'
 import type { BackendSettings, ModelDefinition, ModelProfile } from '../../types'
-import { API_TYPES, CAPABILITY_NAMES, CAPABILITY_STATES, DIALECT_IDS } from '../model/contracts'
 import { BACKEND_SETTINGS_SCHEMA_VERSION, DEFAULT_BACKEND_SETTINGS, migrateBackendSettings } from './migrations'
 import { deepMerge } from './objectMerge'
 
@@ -28,7 +20,7 @@ type PreloadModel = PreloadSettings['models']['items'][number]
 type PreloadProfile = PreloadSettings['models']['profiles'][number]
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 const preloadModelParity: Same<PreloadModel, ModelDefinition> = true
-// the 2.0.0 probe and structured-output fields are gone from both copies (settings v8 drops them from stored items)
+// the probe and structured-output fields are in neither copy (settings v8 drops them from stored items)
 type RemovedModelKeys = 'profile' | 'structuredOutputMode' | 'supportsStructuredOutput' | 'supportsObjectToolChoice'
 const removedModelKeys: Same<Extract<keyof PreloadModel | keyof ModelDefinition, RemovedModelKeys>, never> = true
 const preloadProfileParity: Same<PreloadProfile, ModelProfile> = true
@@ -91,7 +83,7 @@ const expectedResolution: Record<string, { provider: string; dialect: string }> 
 
 const json = (value: unknown) => JSON.stringify(value)
 
-runCase('schema version and contract vocabulary have one source of truth', () => {
+runCase('schema version and the preload copy of the settings types match the backend', () => {
   assert.equal(preloadModelParity, true)
   assert.equal(removedModelKeys, true)
   assert.equal(preloadProfileParity, true)
@@ -99,10 +91,6 @@ runCase('schema version and contract vocabulary have one source of truth', () =>
   assert.equal(preloadChangeParity, true)
   assert.equal(BACKEND_SETTINGS_SCHEMA_VERSION, 8)
   assert.equal(DEFAULT_BACKEND_SETTINGS.schemaVersion, 8)
-  assert.equal(API_TYPES, MODEL_API_TYPES)
-  assert.equal(DIALECT_IDS, MODEL_DIALECT_IDS)
-  assert.equal(CAPABILITY_NAMES, MODEL_CAPABILITY_NAMES)
-  assert.equal(CAPABILITY_STATES, MODEL_CAPABILITY_STATES)
 })
 
 // fields the v8 step converts (modelSettingsV8.extreme.spec.ts covers each of them)

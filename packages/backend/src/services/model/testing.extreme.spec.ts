@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { MODEL_ROLES, type ModelRole } from '@gyshell/shared'
 import { AIMessageChunk, HumanMessage } from '@langchain/core/messages'
 import { z } from 'zod'
-import { isTerminalEvent, MODEL_ROLES, type CallSite, type ModelRole, type NormalizedEvent } from './contracts'
+import { isTerminalEvent, type CallSite, type NormalizedEvent } from './contracts'
 import { createFakeSessionModelBinding, type LegacySessionBindingShape } from './testing'
 
 const runCase = async (name: string, fn: () => Promise<void> | void): Promise<void> => {

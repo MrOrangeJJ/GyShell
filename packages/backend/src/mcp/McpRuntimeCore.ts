@@ -398,6 +398,8 @@ export class McpRuntimeCore extends EventEmitter {
         env[key] = value
       }
     }
+    // GyShell's data folder is not handed on, as to terminals (NodePtyBackend.getSafeEnv); a server's env can set it
+    delete env.GYSHELL_STORE_DIR
 
     if (extra) {
       for (const [key, value] of Object.entries(extra)) {

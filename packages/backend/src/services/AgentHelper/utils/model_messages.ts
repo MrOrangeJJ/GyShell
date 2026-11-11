@@ -10,13 +10,14 @@ import {
   rewriteCommandOutputEnvelopeContract,
   type CommandOutputSource,
 } from '../tools/command_output_contract'
-import { cloneMessageWithPatch } from './message_clone'
+import { cloneMessageWithPatch } from '../../llmCore/message_clone'
+import { RAW_RESPONSE_KEY } from '../../llmCore/raw_response'
 import {
   migrateLegacyTerminalToolCallsForModelInput,
   type TerminalReferenceMigrationResolver,
 } from './legacy_terminal_tool_calls'
 
-type RetryCapableHelpers = {
+export type RetryCapableHelpers = {
   invokeWithRetry: <T>(
     fn: (attempt: number) => Promise<T>,
     maxRetries?: number,
@@ -25,7 +26,7 @@ type RetryCapableHelpers = {
   ) => Promise<T>
 }
 
-type CommandOutputBackingSourceResolver = (
+export type CommandOutputBackingSourceResolver = (
   terminalId: string,
   historyCommandMatchId: string,
 ) => CommandOutputSource | undefined
@@ -204,8 +205,8 @@ export function stripRawResponseFromStoredMessages(storedMessages: any[]): boole
   let mutated = false
   for (const msg of storedMessages) {
     const additionalKwargs = msg?.data?.additional_kwargs
-    if (additionalKwargs && Object.prototype.hasOwnProperty.call(additionalKwargs, '__raw_response')) {
-      delete additionalKwargs.__raw_response
+    if (additionalKwargs && Object.prototype.hasOwnProperty.call(additionalKwargs, RAW_RESPONSE_KEY)) {
+      delete additionalKwargs[RAW_RESPONSE_KEY]
       mutated = true
     }
   }

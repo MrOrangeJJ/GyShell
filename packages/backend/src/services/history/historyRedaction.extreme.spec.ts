@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { AIMessage } from "@langchain/core/messages";
-import { RAW_RESPONSE_KEY, redactHistoryValue } from "./historyRedaction";
+import { RAW_RESPONSE_KEY } from "../llmCore/raw_response";
+import { redactHistoryValue } from "./historyRedaction";
 
 // Redaction projection of history copies that leave the process: provider-opaque native material
 // is removed by shape (at any depth below a reasoning carrier) or by a name that says it cannot be read, readable

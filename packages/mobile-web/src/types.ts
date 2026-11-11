@@ -224,13 +224,6 @@ export interface GatewaySshConnectionSummary {
 
 export type CreateTerminalTarget = { type: 'local' } | { type: 'ssh'; connectionId: string }
 
-export interface GatewayProfileSummary {
-  id: string
-  name: string
-  globalModelId: string
-  modelName?: string
-}
-
 export type CommandPolicyMode = 'safe' | 'standard' | 'smart'
 
 export interface CommandPolicyLists {

@@ -63,15 +63,18 @@ function createAgent(options?: {
     { getActiveTools: () => [] } as any,
     {} as any,
     {} as any,
-    { flush: () => undefined, isSessionDeletedElsewhere: () => false } as any,
+    { flush: () => undefined } as any,
     {
-      ...(options?.saveSession
-        ? { saveRuntimeSession: options.saveSession }
-        : {}),
+      saveRuntimeSession: options?.saveSession || (() => undefined),
       saveSession: options?.saveSession || (() => undefined),
       loadSession: () => null,
+      loadRuntimeSession: () => null,
+      claimSessionRevision: () => 1,
+      loadSessionSnapshot: () => null,
+      loadNativeSidecars: () => ({ records: [], invalid: 0 }),
       getAllSessions: () => [],
       getAllSessionSummaries: () => [],
+      getSessionSummary: () => null,
       deleteSession: () => undefined,
       deleteSessions: () => undefined,
       renameSession: () => undefined,

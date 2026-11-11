@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { HumanMessage } from '@langchain/core/messages'
 import { z } from 'zod'
 import type { ModelDefinition } from '../../types'
-import { invokeWithRetry, isAbortError, isRetryableError } from '../AgentHelper/utils/runtime'
+import { invokeDecisionWithRetry } from '../AgentHelper/utils/model_decision'
+import { invokeWithRetry, isRetryableError } from '../AgentHelper/utils/runtime'
+import { isAbortError } from '../llmCore/error_predicates'
 import { OPENAI_CHAT_REGISTRATION } from './adapters/openaiChat'
 import { rememberedErrorClassification, rememberErrorClassification } from './classifiedErrors'
 import type { ErrorClassification, ProviderRegistrationV1 } from './contracts'
@@ -68,7 +70,7 @@ await runCase('unwrapModelCallError returns the provider error, classification a
   const provider = Object.assign(new Error('401 Incorrect API key provided'), { status: 401, error: { code: 'invalid_api_key' } })
   const auth = classification(false)
   const unwrapped = unwrapModelCallError(new ModelCallError(provider, auth, ORIGIN))
-  assert.equal(unwrapped, provider, 'the provider error itself (message, status, body as before the gate)')
+  assert.equal(unwrapped, provider, 'the provider error itself, with its message, status and body')
   assert.equal(rememberedErrorClassification(provider), auth)
 
   // a primitive cause cannot carry a classification: the ModelCallError is returned and carries it
@@ -87,7 +89,7 @@ await runCase('unwrapModelCallError returns the provider error, classification a
   assert.equal(rememberedErrorClassification(plain), undefined)
 })
 
-await runCase('invokeWithRetry stops at a non-retryable classification without waiting; unclassified errors keep the legacy retry', async () => {
+await runCase('invokeWithRetry stops at a non-retryable classification without waiting; unclassified errors are retried', async () => {
   const LONG = [10000, 10000, 10000, 10000]
   const attempts = async (error: unknown, delays: number[]) => {
     let calls = 0
@@ -115,10 +117,10 @@ await runCase('invokeWithRetry stops at a non-retryable classification without w
   rememberErrorClassification(server, classification(true))
   assert.deepEqual((({ calls, thrown }) => ({ calls, thrown }))(await attempts(server, [0, 0, 0, 0])), { calls: 4, thrown: server })
 
-  // no classification (errors the gate never saw): retried as before the gate, whatever their status says
+  // no classification (errors the gate never saw): retried, whatever their status says
   const unclassified = Object.assign(new Error('401 from elsewhere'), { status: 401 })
   assert.equal((await attempts(unclassified, [0, 0, 0, 0])).calls, 4)
-  // legacy stops are untouched
+  // aborts and context overflows still stop at once
   assert.equal((await attempts(new Error('AbortError'), LONG)).calls, 1)
   const overflow = Object.assign(new Error('maximum context length exceeded'), { status: 400, error: { code: 'context_length_exceeded' } })
   assert.equal((await attempts(overflow, LONG)).calls, 1)
@@ -175,7 +177,7 @@ await runCase('property: invokeWithRetry over random outcome sequences matches t
   }
 })
 
-await runCase('isRetryableError reads the remembered classification after the legacy checks', () => {
+await runCase('isRetryableError reads the remembered classification after the abort and context-overflow checks', () => {
   const retryable = new Error('500')
   rememberErrorClassification(retryable, classification(true))
   const nonRetryable = new Error('401')
@@ -220,26 +222,21 @@ await runCase('end to end: a gate decision failure is unwrapped to the provider 
       { ...OPENAI_CHAT_REGISTRATION, createTransport: () => client } as unknown as ProviderRegistrationV1
     ])
     const { gate } = createSingleModelGate(definition, { registry })
-    // the decision call shape of AgentService_v2 (invokeModelDecision): rethrow unwrapModelCallError(error)
+    // the decision path of AgentService_v2 (invokeModelDecision)
     const thrown = await quietly(() =>
-      invokeWithRetry(
-        async (attempt) => {
-          try {
-            return await gate.invokeDecision({
-              role: 'thinking',
-              callSite: 'guard_task_completion',
-              decisionName: 'guard',
-              schema: z.object({ ok: z.boolean() }),
-              messages: [new HumanMessage('q')],
-              run: { sessionId: 's', turnId: 't', physicalRunId: '', attemptId: String(attempt + 1) }
-            })
-          } catch (error) {
-            throw unwrapModelCallError(error)
-          }
-        },
-        4,
-        [0, 0, 0, 0]
-      ).then(
+      invokeDecisionWithRetry({
+        gate,
+        role: 'thinking',
+        callSite: 'guard_task_completion',
+        decisionName: 'guard',
+        schema: z.object({ ok: z.boolean() }),
+        messages: [new HumanMessage('q')],
+        run: { sessionId: 's', turnId: 't' },
+        signal: undefined,
+        helpers: { invokeWithRetry },
+        maxRetries: 4,
+        delaysMs: [0, 0, 0, 0]
+      }).then(
         () => assert.fail('must reject'),
         (reason: unknown) => reason
       )

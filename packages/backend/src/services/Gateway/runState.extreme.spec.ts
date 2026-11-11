@@ -151,6 +151,16 @@ class FakeUIHistoryService {
   getSession(): null {
     return null;
   }
+
+  getMaxUiRevision(): number {
+    return 0;
+  }
+
+  getUiRevision(): number {
+    return 0;
+  }
+
+  noteUiRevision(): void {}
 }
 
 const createGatewayWithUiHistory = (

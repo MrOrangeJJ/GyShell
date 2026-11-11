@@ -102,8 +102,11 @@ export class MobileWebServerService {
     const server = this.server
     this.server = null
     this.currentPort = null
+    // close() alone waits for every open connection: one that never finishes its request (from any device on the
+    // network) would hold GyShell's quit, and with it every later launch
     await new Promise<void>((resolve) => {
       server.close(() => resolve())
+      server.closeAllConnections()
     })
     console.log('[MobileWebServerService] Stopped')
   }

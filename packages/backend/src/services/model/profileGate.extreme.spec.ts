@@ -2,13 +2,13 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { AIMessageChunk, HumanMessage } from '@langchain/core/messages'
-import type { ModelReasoning, ReasoningEffort } from '@gyshell/shared'
+import { MODEL_ROLES, type ModelReasoning, type ModelRole, type ReasoningEffort } from '@gyshell/shared'
 import type { ModelDefinition, ModelProfile } from '../../types'
 import { createBuiltinProviderRegistry } from './adapters'
 import { OPENAI_CHAT_REGISTRATION } from './adapters/openaiChat'
 import type { ModelCallGate, ModelCallSpan } from './callGate'
 import { CallPolicyError } from './callPolicy'
-import { isTerminalEvent, MODEL_ROLES, type CallSite, type ModelRole, type NormalizedEvent, type ProviderRegistrationV1 } from './contracts'
+import { isTerminalEvent, type CallSite, type NormalizedEvent, type ProviderRegistrationV1 } from './contracts'
 import { createProfileModelGate, createRoleBinding, createSingleModelGate, profileRoleEfforts } from './profileGate'
 import { createProviderRegistrationRegistry, ModelTargetError, resolveTargetIdentity } from './registry'
 
@@ -251,10 +251,9 @@ await runCase('the built-in registry serves every API type, each role through it
   // the main role's client is the Anthropic adapter's, on the SDK base of the configured URL
   const main = createRoleBinding('main', targets.main.target, targets.main.definition, createBuiltinProviderRegistry())
   const client = main.transportFactory() as any
-  assert.equal(client.constructor.name, 'ChatAnthropic')
-  assert.equal(client.model, 'main-model')
-  assert.equal(client.apiUrl, 'https://openrouter.ai/api')
-  assert.equal(client.temperature, undefined, 'no temperature is passed to the client')
+  assert.equal(client.constructor.name, 'Anthropic')
+  assert.equal(client.baseURL, 'https://openrouter.ai/api')
+  assert.equal(client.maxRetries, 0)
 })
 
 await runCase('createRoleBinding refuses a target whose adapter is missing from the registry it is given', () => {

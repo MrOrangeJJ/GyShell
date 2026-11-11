@@ -1,5 +1,5 @@
 import { BaseMessage, ToolMessage } from '@langchain/core/messages'
-import { cloneMessageWithPatch } from './utils/message_clone'
+import { cloneMessageWithPatch } from '../llmCore/message_clone'
 
 export interface PruneLabelResult {
   messages: BaseMessage[]

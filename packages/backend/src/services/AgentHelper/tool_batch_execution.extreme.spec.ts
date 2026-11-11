@@ -162,9 +162,12 @@ function createAgent(input?: {
   chatHistoryRuntime?: any
 }) {
   const mcpToolNames = new Set(input?.mcpToolNames || [])
+  const saveSession = input?.saveSession || (() => {})
   const chatHistoryRuntime = {
-    saveSession: input?.saveSession || (() => {}),
+    saveSession,
+    saveRuntimeSession: (session: any) => saveSession(session),
     loadSession: input?.loadSession || (() => null),
+    loadRuntimeSession: input?.loadSession || (() => null),
     getAllSessions: () => [],
     getAllSessionSummaries: () => []
   }

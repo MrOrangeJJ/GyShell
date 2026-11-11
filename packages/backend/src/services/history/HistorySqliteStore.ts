@@ -1,21 +1,25 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import type {
   ChatMessage,
   DeferredUiMessageField,
   UIChatSession,
 } from "../../types/ui-chat";
-import type {
-  ChatSessionSummaryRecord,
-  PositionedUiMessage,
-  StoredChatMessageRecord,
-  StoredChatSessionHeader,
-  StoredChatSessionRecord,
-  UiMessagePage,
-  UiMessagePageRequest,
-  UiMessageSearchResult,
-  UISessionSummaryRecord,
+import {
+  StaleChatSessionWriteError,
+  type ChatSessionMergeOptions,
+  type ChatSessionRewriteOptions,
+  type ChatSessionSummaryRecord,
+  type ChatSessionWindowOptions,
+  type ChatSessionWriteFence,
+  type PositionedUiMessage,
+  type StoredChatMessageRecord,
+  type StoredChatSessionHeader,
+  type StoredChatSessionRecord,
+  type UiMessagePage,
+  type UiMessagePageRequest,
+  type UiMessageSearchResult,
+  type UISessionSummaryRecord,
 } from "./historyTypes";
 import {
   createChatTextGeometryShape,
@@ -32,10 +36,41 @@ import {
 import {
   applyStandardSqlitePragmas,
   openBetterSqlite3Database,
+  type DatabaseHandle,
 } from "./betterSqlite3Runtime";
 import { resolveHistoryStoragePaths } from "./historyStoragePaths";
-
-type DatabaseHandle = InstanceType<typeof import("better-sqlite3")>;
+import {
+  HISTORY_SCHEMA_VERSION,
+  HISTORY_V2_PLAN,
+  HistorySchemaTooNewError,
+  SqliteHistoryMigrationTarget,
+  applyHistorySchemaV2Additions,
+  isUninitializedHistoryDatabase,
+  readRecordedHistorySchemaVersion,
+  writeHistorySchemaVersion,
+} from "./historySchemaV2";
+import { runJournaledMigration, type MigrationProgress } from "./migrationJournal";
+import type { NativeSidecarRecord } from "../model/nativeSidecar";
+import { GY_TURN_META_KEY } from "../model/turnMetaKey";
+import {
+  copyNativeRecords,
+  prepareNativeRecords,
+  pruneNativeRecords as pruneNativeRecordsIn,
+  readNativeSidecars,
+  writeNativeRecords,
+} from "./nativeSidecarTable";
+import {
+  markReadFileImageSupplementRepairDone,
+  noReadFileImageSupplementRepair,
+  readFileImageSupplementRepairDone,
+  runReadFileImageSupplementRepair,
+  type ReadFileImageSupplementRepairResult,
+} from "./readFileImageRepair";
+import {
+  asStoredMessageData,
+  storedRowRole,
+  type ChatSessionMessageRow,
+} from "./storedChatMessageRows";
 
 const readHistorySessionId = (value: unknown): string | undefined =>
   readOpaqueNonBlankWellFormedString(value);
@@ -54,21 +89,86 @@ const requireHistorySessionIds = (value: unknown): string[] => {
   return Array.from(new Set(sessionIds));
 };
 
-interface HistorySqliteStoreOptions {
+export interface HistoryOpenOptions {
+  /** Hears the progress of the history-v2 upgrade when the database needs it (see runJournaledMigration). */
+  onUpgradeProgress?: (progress: MigrationProgress) => void;
+}
+
+interface HistorySqliteStoreOptions extends HistoryOpenOptions {
   filePath?: string;
 }
 
-export interface ReadFileImageSupplementRepairResult {
-  sessionsScanned: number;
-  sessionsRepaired: number;
-  removedMessages: number;
-  assignedMessageIds: number;
+export interface ReadFileImageSupplementRepairOptions {
+  /**
+   * Reported only when the repair runs: 0 of 0 before the scan for candidate sessions, then work done of the scan
+   * (two units per candidate session, at least one) plus one unit per candidate session.
+   */
+  onProgress?: (done: number, total: number) => void;
 }
 
-const READ_FILE_IMAGE_SUPPLEMENT_REPAIR_VERSION = "1";
-const READ_FILE_IMAGE_BRIDGE_TEXT = "let me see";
-const READ_FILE_IMAGE_PROMPT_TEXT =
-  "This is the image of the file that was read. Please Continue.";
+const readExpectedRevision = (
+  fence: ChatSessionWriteFence | undefined,
+): number | null | undefined => {
+  const expected = fence?.expectedRevision;
+  if (expected === undefined || expected === null) return expected;
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    throw new Error(`Invalid expected chat session revision: ${String(expected)}.`);
+  }
+  return expected;
+};
+
+/**
+ * One UI history write lists each UI message once: rows are keyed by UI message id, so
+ * a repeated id would keep one of the two messages and leave its position empty.
+ */
+const requireDistinctUiMessageIds = (
+  sessionId: string,
+  messages: readonly ChatMessage[],
+): void => {
+  const seen = new Set<string>();
+  for (const message of messages) {
+    if (seen.has(message.id)) {
+      throw new Error(
+        `Invalid UI history for session ${JSON.stringify(sessionId)}: message ${JSON.stringify(message.id)} is listed more than once; nothing was written.`,
+      );
+    }
+    seen.add(message.id);
+  }
+};
+
+/** Store-wide transcript epoch counter (history_meta). */
+const CHAT_SESSION_EPOCH_META_KEY = "chat_session_epoch";
+
+/**
+ * A transcript holds each message id once: the store keys rows, positions and native records by message id, so two
+ * different messages under one id would silently collapse into one row. An append-preserving merge, being
+ * idempotent, accepts an exact repeat of a message (same type and data: it is the same message, written once);
+ * an authoritative rewrite accepts no repeat at all.
+ */
+const requireDistinctMessageIds = (
+  sessionId: string,
+  messages: readonly StoredChatMessageRecord[],
+  acceptExactRepeats: boolean,
+): void => {
+  const firstById = new Map<string, StoredChatMessageRecord>();
+  for (const message of messages) {
+    const first = firstById.get(message.id);
+    if (!first) {
+      firstById.set(message.id, message);
+      continue;
+    }
+    if (
+      acceptExactRepeats &&
+      first.type === message.type &&
+      JSON.stringify(first.data) === JSON.stringify(message.data)
+    ) {
+      continue;
+    }
+    throw new Error(
+      `Invalid transcript for chat session ${JSON.stringify(sessionId)}: message ${JSON.stringify(message.id)} is listed more than once${acceptExactRepeats ? " with different content" : ""}; nothing was written.`,
+    );
+  }
+};
 
 interface ChatSessionRow {
   id: string;
@@ -77,14 +177,6 @@ interface ChatSessionRow {
   last_profile_max_tokens: number | null;
   created_at: number;
   updated_at: number;
-}
-
-interface ChatSessionMessageRow {
-  position?: number;
-  message_id: string;
-  message_type: string;
-  message_data_json: string;
-  is_compaction_marker?: number | null;
 }
 
 interface UiSessionRow {
@@ -107,101 +199,6 @@ interface UiSessionMessageRow {
   timestamp: number;
   streaming: number;
 }
-
-type StoredMessageData = Record<string, any>;
-
-const asStoredMessageData = (value: unknown): StoredMessageData | null =>
-  value && typeof value === "object" && !Array.isArray(value)
-    ? (value as StoredMessageData)
-    : null;
-
-const parseJsonSafely = (value: string): unknown => {
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
-  }
-};
-
-const getStoredMessagePayload = (
-  data: unknown,
-): StoredMessageData => {
-  const record = asStoredMessageData(data);
-  if (!record) return {};
-  const nested = record.data;
-  return nested && typeof nested === "object" && !Array.isArray(nested)
-    ? nested
-    : record;
-};
-
-const getStoredMessageAdditionalKwargs = (
-  data: unknown,
-): Record<string, any> => {
-  const value = getStoredMessagePayload(data).additional_kwargs;
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value
-    : {};
-};
-
-const hasStoredMessageId = (data: StoredMessageData): boolean => {
-  const value = getStoredMessageAdditionalKwargs(data)._gyshellMessageId;
-  return typeof value === "string" && value.trim().length > 0;
-};
-
-const isReadFileImageMessage = (
-  row: ChatSessionMessageRow,
-  data: StoredMessageData,
-): boolean => {
-  if (row.message_type !== "human" || hasStoredMessageId(data)) return false;
-  const content = getStoredMessagePayload(data).content;
-  if (!Array.isArray(content)) return false;
-  return (
-    content.some(
-      (part: any) =>
-        part &&
-        typeof part === "object" &&
-        part.type === "text" &&
-        part.text === READ_FILE_IMAGE_PROMPT_TEXT,
-    ) &&
-    content.some(
-      (part: any) =>
-        part &&
-        typeof part === "object" &&
-        part.type === "image_url" &&
-        typeof part.image_url?.url === "string" &&
-        part.image_url.url.length > 0,
-    )
-  );
-};
-
-const isReadFileImageBridgeMessage = (
-  row: ChatSessionMessageRow,
-  data: StoredMessageData,
-): boolean =>
-  row.message_type === "ai" &&
-  !hasStoredMessageId(data) &&
-  getStoredMessagePayload(data).content === READ_FILE_IMAGE_BRIDGE_TEXT;
-
-const readFileImageSignature = (data: StoredMessageData): string =>
-  createHash("sha256")
-    .update(JSON.stringify(getStoredMessagePayload(data).content))
-    .digest("hex");
-
-const assignStoredMessageId = (
-  data: StoredMessageData,
-  messageId: string,
-): StoredMessageData => {
-  const payload = getStoredMessagePayload(data);
-  const hasNestedPayload = payload !== data;
-  const updatedPayload = {
-    ...payload,
-    additional_kwargs: {
-      ...getStoredMessageAdditionalKwargs(data),
-      _gyshellMessageId: messageId,
-    },
-  };
-  return hasNestedPayload ? { ...data, data: updatedPayload } : updatedPayload;
-};
 
 interface UiCommandOutputProjectionFields {
   metadata_command_output_contract_version: unknown;
@@ -939,17 +936,96 @@ export const projectUiMessageForList = (message: ChatMessage): ChatMessage => {
 const serializeUiMessageMetadata = (message: ChatMessage): string | null =>
   message.metadata ? JSON.stringify(message.metadata) : null;
 
+const readStoredTurnMeta = (data: any): unknown =>
+  data?.data?.additional_kwargs?.[GY_TURN_META_KEY] ??
+  data?.additional_kwargs?.[GY_TURN_META_KEY];
+
+/**
+ * JSON of an incoming merge row. Merges never drop turn metadata: when the incoming row has none, the
+ * stored row's metadata is carried over (a merge writes a snapshot that may predate the commit annotation).
+ * The caller's object is never mutated.
+ */
+const serializeMergedMessageData = (
+  incoming: StoredChatMessageRecord,
+  storedJson: string | undefined,
+): string => {
+  const json = JSON.stringify(incoming.data);
+  if (storedJson === undefined || readStoredTurnMeta(incoming.data) != null) {
+    return json;
+  }
+  let storedMeta: unknown;
+  try {
+    storedMeta = readStoredTurnMeta(JSON.parse(storedJson));
+  } catch {
+    return json;
+  }
+  if (storedMeta == null) return json;
+  const copy = JSON.parse(json);
+  const holder =
+    copy?.data && typeof copy.data === "object" && !Array.isArray(copy.data)
+      ? copy.data
+      : copy && typeof copy === "object" && !Array.isArray(copy)
+        ? copy
+        : null;
+  if (!holder) return json;
+  const kwargs = holder.additional_kwargs;
+  holder.additional_kwargs = {
+    ...(kwargs && typeof kwargs === "object" && !Array.isArray(kwargs)
+      ? kwargs
+      : {}),
+    [GY_TURN_META_KEY]: storedMeta,
+  };
+  return JSON.stringify(copy);
+};
+
 const isStoredCompactionMarker = (message: StoredChatMessageRecord): boolean =>
   message.data?.data?.additional_kwargs?.last_compaction === true ||
   message.data?.additional_kwargs?.last_compaction === true;
 
+/**
+ * null: the row's stored JSON is unreadable (damaged on disk, or a legacy row the v2 migration kept as it was).
+ * The record's type is the row's role (storedRowRole), not the column as stored.
+ */
 const mapStoredChatMessageRow = (
   message: ChatSessionMessageRow,
-): StoredChatMessageRecord => ({
-  id: message.message_id,
-  type: message.message_type,
-  data: JSON.parse(message.message_data_json),
-});
+): StoredChatMessageRecord | null => {
+  let data: unknown;
+  try {
+    data = JSON.parse(message.message_data_json);
+  } catch {
+    return null;
+  }
+  return {
+    id: message.message_id,
+    type: storedRowRole(message, asStoredMessageData(data)),
+    data,
+  };
+};
+
+/**
+ * The readable messages of some rows of one session. An unreadable row is skipped (logged with its position, never
+ * its content), so one damaged row cannot make the session, or the history list, fail to load. Append-preserving
+ * saves leave the skipped row in place; an authoritative rewrite (rollback) replaces the transcript as loaded,
+ * without it.
+ */
+const mapReadableChatMessageRows = (
+  sessionId: string,
+  rows: readonly ChatSessionMessageRow[],
+): StoredChatMessageRecord[] => {
+  const messages: StoredChatMessageRecord[] = [];
+  const skipped: Array<number | string> = [];
+  for (const row of rows) {
+    const message = mapStoredChatMessageRow(row);
+    if (message) messages.push(message);
+    else skipped.push(row.position ?? row.message_id);
+  }
+  if (skipped.length > 0) {
+    console.warn(
+      `[HistorySqliteStore] Skipped ${skipped.length} unreadable stored message(s) of chat session ${JSON.stringify(sessionId)} (positions ${skipped.slice(0, 10).join(", ")}${skipped.length > 10 ? ", …" : ""}).`,
+    );
+  }
+  return messages;
+};
 
 const createGeometryPreview = (
   value: string,
@@ -1146,311 +1222,91 @@ export class HistorySqliteStore {
     this.filePath =
       options?.filePath || resolveHistoryStoragePaths().sqliteDbPath;
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    this.db = openBetterSqlite3Database(this.filePath);
-    HistorySqliteStore.initializeDatabase(this.db);
+    this.db = HistorySqliteStore.openAtCurrentSchema(this.filePath, options);
   }
 
-  repairReadFileImageSupplementDuplicates(): ReadFileImageSupplementRepairResult {
-    const marker = this.db
-      .prepare(
-        `SELECT value
-         FROM history_meta
-         WHERE key = ?`,
-      )
-      .get("read_file_image_supplement_repair_version") as
-      | { value: string }
-      | undefined;
-    if (marker?.value === READ_FILE_IMAGE_SUPPLEMENT_REPAIR_VERSION) {
-      return {
-        sessionsScanned: 0,
-        sessionsRepaired: 0,
-        removedMessages: 0,
-        assignedMessageIds: 0,
-      };
-    }
-
-    const candidateSessions = this.db
-      .prepare(
-        `SELECT DISTINCT session_id
-         FROM chat_session_messages
-         WHERE message_type = 'human'
-           AND message_data_json LIKE '%This is the image of the file that was read. Please Continue.%'
-           AND message_data_json LIKE '%"image_url"%'`,
-      )
-      .all() as Array<{ session_id: string }>;
-    const selectMessages = this.db.prepare(
-      `SELECT position, message_id, message_type, message_data_json,
-              is_compaction_marker
-       FROM chat_session_messages
-       WHERE session_id = ?
-       ORDER BY position ASC`,
-    );
-    const deleteMessages = this.db.prepare(
-      `DELETE FROM chat_session_messages WHERE session_id = ?`,
-    );
-    const insertMessage = this.db.prepare(
-      `INSERT INTO chat_session_messages (
-         session_id, position, message_id, message_type, message_data_json,
-         is_compaction_marker
-       ) VALUES (?, ?, ?, ?, ?, ?)`,
-    );
-    const updateSessionTimestamp = this.db.prepare(
-      `UPDATE chat_sessions SET updated_at = ? WHERE id = ?`,
-    );
-
-    let sessionsRepaired = 0;
-    let removedMessages = 0;
-    let assignedMessageIds = 0;
-    const repair = this.db.transaction(() => {
-      for (const candidate of candidateSessions) {
-        const rows = selectMessages.all(
-          candidate.session_id,
-        ) as ChatSessionMessageRow[];
-        const readFileImageToolCount = rows.reduce((count, row) => {
-          if (row.message_type !== "tool") return count;
-          const data = asStoredMessageData(
-            parseJsonSafely(row.message_data_json),
-          );
-          return getStoredMessagePayload(data).name === "read_file" &&
-            getStoredMessagePayload(data).content === "Image read successfully."
-            ? count + 1
-            : count;
-        }, 0);
-        const readFileImageSignatureCount = new Set(
-          rows.flatMap((row) => {
-            const data = asStoredMessageData(
-              parseJsonSafely(row.message_data_json),
-            );
-            return data && isReadFileImageMessage(row, data)
-              ? [readFileImageSignature(data)]
-              : [];
-          }),
-        ).size;
-        const repairedRows: Array<
-          ChatSessionMessageRow & { data: StoredMessageData; rawData?: string }
-        > = [];
-        let changed = false;
-
-        const parseStoredData = (raw: string): StoredMessageData | null => {
-          try {
-            return asStoredMessageData(JSON.parse(raw));
-          } catch {
-            return null;
-          }
-        };
-        const findSafeRepeatedSupplementCount = (
-          signatures: string[],
-        ): number => {
-          if (readFileImageToolCount < 1 || signatures.length < 2) {
-            return signatures.length;
-          }
-          const uniqueSignatures = new Set(signatures);
-          if (
-            readFileImageToolCount >= 1 &&
-            readFileImageSignatureCount === readFileImageToolCount &&
-            uniqueSignatures.size === 1 &&
-            signatures.length >= 3
-          ) {
-            return 1;
-          }
-          if (uniqueSignatures.size !== readFileImageToolCount) {
-            return signatures.length;
-          }
-          let runCount = 0;
-          let shortestRun = Number.POSITIVE_INFINITY;
-          let previous = signatures[0];
-          let currentRunLength = 0;
-          const seenRuns = new Set<string>();
-          for (const signature of signatures) {
-            if (signature !== previous) {
-              seenRuns.add(previous);
-              runCount += 1;
-              shortestRun = Math.min(shortestRun, currentRunLength);
-              previous = signature;
-              currentRunLength = 0;
-            }
-            currentRunLength += 1;
-          }
-          seenRuns.add(previous);
-          runCount += 1;
-          shortestRun = Math.min(shortestRun, currentRunLength);
-          // Block-shaped repetition is the historical save amplification
-          // shape. A short run remains ambiguous with legitimate reads.
-          return runCount === uniqueSignatures.size &&
-            seenRuns.size === uniqueSignatures.size &&
-            shortestRun >= 3
-            ? uniqueSignatures.size
-            : signatures.length;
-        };
-
-        for (let index = 0; index < rows.length; ) {
-          const row = rows[index];
-          let data: StoredMessageData;
-          const parsed = parseStoredData(row.message_data_json);
-          if (!parsed) {
-            repairedRows.push({
-              ...row,
-              data: {},
-              rawData: row.message_data_json,
-            });
-            index += 1;
-            continue;
-          }
-          data = parsed;
-
-          const imageRow = isReadFileImageMessage(row, data);
-          if (isReadFileImageBridgeMessage(row, data)) {
-            const pairs: Array<{
-              bridgeRow: ChatSessionMessageRow;
-              bridgeData: StoredMessageData;
-              imageRow: ChatSessionMessageRow;
-              imageData: StoredMessageData;
-              signature: string;
-            }> = [];
-            let cursor = index;
-            while (cursor + 1 < rows.length) {
-              const bridgeRow = rows[cursor];
-              const imageRowAtCursor = rows[cursor + 1];
-              const bridgeData = parseStoredData(bridgeRow.message_data_json);
-              const imageData = parseStoredData(
-                imageRowAtCursor.message_data_json,
-              );
-              if (
-                !bridgeData ||
-                !imageData ||
-                !isReadFileImageBridgeMessage(bridgeRow, bridgeData) ||
-                !isReadFileImageMessage(imageRowAtCursor, imageData)
-              ) {
-                break;
-              }
-              pairs.push({
-                bridgeRow,
-                bridgeData,
-                imageRow: imageRowAtCursor,
-                imageData,
-                signature: readFileImageSignature(imageData),
-              });
-              cursor += 2;
-            }
-            const keepPairCount = findSafeRepeatedSupplementCount(
-              pairs.map((pair) => pair.signature),
-            );
-            pairs.slice(0, keepPairCount).forEach((pair) => {
-              repairedRows.push({
-                ...pair.bridgeRow,
-                data: assignStoredMessageId(
-                  pair.bridgeData,
-                  pair.bridgeRow.message_id,
-                ),
-              });
-              repairedRows.push({
-                ...pair.imageRow,
-                data: assignStoredMessageId(
-                  pair.imageData,
-                  pair.imageRow.message_id,
-                ),
-              });
-              if (
-                !hasStoredMessageId(pair.bridgeData) ||
-                !hasStoredMessageId(pair.imageData)
-              ) {
-                assignedMessageIds += 2;
-                changed = true;
-              }
-            });
-            if (keepPairCount < pairs.length) {
-              removedMessages += (pairs.length - keepPairCount) * 2;
-              changed = true;
-            }
-            index = cursor;
-            continue;
-          }
-
-          if (imageRow) {
-            const imageRows: Array<{
-              row: ChatSessionMessageRow;
-              data: StoredMessageData;
-              signature: string;
-            }> = [];
-            let cursor = index;
-            while (cursor < rows.length) {
-              const imageRowAtCursor = rows[cursor];
-              const imageData = parseStoredData(
-                imageRowAtCursor.message_data_json,
-              );
-              if (
-                !imageData ||
-                !isReadFileImageMessage(imageRowAtCursor, imageData)
-              ) {
-                break;
-              }
-              imageRows.push({
-                row: imageRowAtCursor,
-                data: imageData,
-                signature: readFileImageSignature(imageData),
-              });
-              cursor += 1;
-            }
-            const keepImageCount = findSafeRepeatedSupplementCount(
-              imageRows.map((image) => image.signature),
-            );
-            imageRows.slice(0, keepImageCount).forEach((image) => {
-              repairedRows.push({
-                ...image.row,
-                data: assignStoredMessageId(image.data, image.row.message_id),
-              });
-              if (!hasStoredMessageId(image.data)) {
-                assignedMessageIds += 1;
-                changed = true;
-              }
-            });
-            if (keepImageCount < imageRows.length) {
-              removedMessages += imageRows.length - keepImageCount;
-              changed = true;
-            }
-            index = cursor;
-            continue;
-          }
-
-          repairedRows.push({ ...row, data });
-          index += 1;
-        }
-
-        if (!changed) continue;
-        deleteMessages.run(candidate.session_id);
-        repairedRows.forEach((row, position) => {
-          insertMessage.run(
-            candidate.session_id,
-            position,
-            row.message_id,
-            row.message_type,
-            row.rawData ?? JSON.stringify(row.data),
-            row.is_compaction_marker ?? null,
-          );
-        });
-        updateSessionTimestamp.run(Date.now(), candidate.session_id);
-        sessionsRepaired += 1;
+  /**
+   * Opens the history database at the current schema: a new database is created at v2; an older one is upgraded by
+   * the journaled history-v2 migration (backup, per-step transactions, verify, restore on failure); a newer one is
+   * refused. Throws (with no connection left open) when the database cannot be brought to the current schema.
+   *
+   * The recorded version is read before the first write (pragmas and DDL included): a database written by a newer
+   * release, even one that holds only its version record, is refused exactly as it was found. One GyShell process
+   * uses a data folder at a time (see dataFolderLock), so nothing else writes the file meanwhile.
+   */
+  static openAtCurrentSchema(filePath: string, options?: HistoryOpenOptions): DatabaseHandle {
+    let db = openBetterSqlite3Database(filePath);
+    try {
+      const recorded = readRecordedHistorySchemaVersion(db);
+      if (recorded !== undefined && recorded > HISTORY_SCHEMA_VERSION) {
+        throw new HistorySchemaTooNewError(recorded, HISTORY_SCHEMA_VERSION);
       }
+      const fresh = isUninitializedHistoryDatabase(db);
+      HistorySqliteStore.initializeDatabase(db);
+      if (fresh) {
+        db.transaction(() => {
+          applyHistorySchemaV2Additions(db);
+          writeHistorySchemaVersion(db, HISTORY_SCHEMA_VERSION);
+          // nothing to repair: this release writes every read_file supplement with its id (without the mark, the
+          // next start would run the repair's scan, and show it as an upgrade)
+          markReadFileImageSupplementRepairDone(db);
+        })();
+        return db;
+      }
+      const target = new SqliteHistoryMigrationTarget(filePath, db);
+      try {
+        const outcome = runJournaledMigration(target, HISTORY_V2_PLAN, {
+          onProgress: options?.onUpgradeProgress,
+        });
+        if (outcome.status === "migrated") {
+          target.removeStaleBackups(outcome.backup);
+          console.log(
+            `[HistorySqliteStore] Conversation history upgraded to schema v${outcome.version}${outcome.resumed ? " (resumed)" : ""}; the previous database is kept as ${outcome.backup.ref}.`,
+          );
+        } else {
+          // idempotent: a current database also holds every object of the current schema
+          target.transaction(() => applyHistorySchemaV2Additions(target.handle()));
+        }
+      } finally {
+        // a byte-copy backup, the check of restored data against one and restore() replace the connection
+        db = target.handle();
+      }
+      return db;
+    } catch (error) {
+      try {
+        if (db.open) db.close();
+      } catch {
+        // surface the original error
+      }
+      throw error;
+    }
+  }
 
-      this.db
-        .prepare(
-          `INSERT INTO history_meta (key, value)
-           VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        )
-        .run(
-          "read_file_image_supplement_repair_version",
-          READ_FILE_IMAGE_SUPPLEMENT_REPAIR_VERSION,
-        );
-    });
-    repair();
-
-    return {
-      sessionsScanned: candidateSessions.length,
-      sessionsRepaired,
-      removedMessages,
-      assignedMessageIds,
+  /**
+   * The one-time read_file supplement repair (see readFileImageRepair.ts). Each session is rewritten in its own
+   * transaction; the mark is written after the last one.
+   */
+  repairReadFileImageSupplementDuplicates(
+    options?: ReadFileImageSupplementRepairOptions,
+  ): ReadFileImageSupplementRepairResult {
+    if (readFileImageSupplementRepairDone(this.db)) return noReadFileImageSupplementRepair();
+    const listener = options?.onProgress;
+    // progress is advisory: a listener that throws must not stop the repair part way
+    const report = (done: number, total: number): void => {
+      try {
+        listener?.(done, total);
+      } catch {
+        // ignored
+      }
     };
+    return runReadFileImageSupplementRepair(
+      this.db,
+      {
+        nextChatSessionEpoch: () => this.nextChatSessionEpoch(),
+        pruneNativeRecords: (sessionId) => this.pruneNativeRecords(sessionId),
+      },
+      report,
+    );
   }
 
   static initializeDatabase(db: DatabaseHandle): void {
@@ -1548,26 +1404,6 @@ export class HistorySqliteStore {
     }
   }
 
-  static hasInitializedStore(filePath: string): boolean {
-    if (!fs.existsSync(filePath)) {
-      return false;
-    }
-    const db = openBetterSqlite3Database(filePath, { readonly: true });
-    try {
-      const row = db
-        .prepare(
-          `SELECT name
-           FROM sqlite_master
-           WHERE type = 'table'
-             AND name IN ('history_meta', 'chat_sessions', 'ui_sessions')
-           LIMIT 1`,
-        )
-        .get() as { name: string } | undefined;
-      return Boolean(row?.name);
-    } finally {
-      db.close();
-    }
-  }
 
   getFilePath(): string {
     return this.filePath;
@@ -1584,6 +1420,7 @@ export class HistorySqliteStore {
     return Math.max(0, Math.floor(Number(row?.value || 0)));
   }
 
+  /** Raises the stored ui_revision; changes no content. */
   updateUiSessionRevision(sessionId: string, uiRevision: number): boolean {
     sessionId = requireHistorySessionId(sessionId);
     const normalizedRevision = Math.max(0, Math.floor(uiRevision));
@@ -1595,6 +1432,39 @@ export class HistorySqliteStore {
       )
       .run(normalizedRevision, sessionId);
     return result.changes > 0;
+  }
+
+  /**
+   * Call inside the write transaction, before writing the given messages to the UI session. UI message ids are unique
+   * across the store (ui_session_messages UNIQUE (ui_message_id)) while every read and write addresses a row by
+   * session and id, so an id stored under another session is refused (writing it would change the other session's
+   * row and leave this one without it). With keptBefore, an id stored in this session
+   * before that position is refused too: the write keeps those rows, so the id would be listed twice.
+   */
+  private requireWritableUiMessageIds(
+    sessionId: string,
+    messages: readonly ChatMessage[],
+    keptBefore?: number,
+  ): void {
+    const findStored = this.db.prepare(
+      "SELECT session_id, position FROM ui_session_messages WHERE ui_message_id = ?",
+    );
+    for (const message of messages) {
+      const stored = findStored.get(message.id) as
+        | { session_id: string; position: number }
+        | undefined;
+      if (!stored) continue;
+      if (stored.session_id !== sessionId) {
+        throw new Error(
+          `Invalid UI history for session ${JSON.stringify(sessionId)}: message ${JSON.stringify(message.id)} belongs to another session; nothing was written.`,
+        );
+      }
+      if (keptBefore !== undefined && Number(stored.position) < keptBefore) {
+        throw new Error(
+          `Invalid UI history for session ${JSON.stringify(sessionId)}: message ${JSON.stringify(message.id)} is already stored at position ${Number(stored.position)}, before the written range (from ${keptBefore}); nothing was written.`,
+        );
+      }
+    }
   }
 
   getMeta(key: string): string | null {
@@ -1631,7 +1501,7 @@ export class HistorySqliteStore {
 
     const messageRows = this.db
       .prepare(
-        `SELECT message_id, message_type, message_data_json
+        `SELECT position, message_id, message_type, message_data_json
          FROM chat_session_messages
          WHERE session_id = ?
          ORDER BY position ASC`,
@@ -1641,7 +1511,7 @@ export class HistorySqliteStore {
     return {
       id: row.id,
       title: row.title,
-      messages: messageRows.map(mapStoredChatMessageRow),
+      messages: mapReadableChatMessageRows(sessionId, messageRows),
       lastCheckpointOffset: row.last_checkpoint_offset,
       lastProfileMaxTokens: row.last_profile_max_tokens ?? undefined,
       createdAt: row.created_at,
@@ -1721,7 +1591,7 @@ export class HistorySqliteStore {
         .all(sessionId, safeLimit) as ChatSessionMessageRow[]
     ).reverse();
     return {
-      messages: rows.map(mapStoredChatMessageRow),
+      messages: mapReadableChatMessageRows(sessionId, rows),
       startPosition: rows[0]?.position ?? header.messagesCount,
       totalCount: header.messagesCount,
     };
@@ -1746,7 +1616,7 @@ export class HistorySqliteStore {
         sessionId,
         Math.max(0, Math.floor(startPosition)),
       ) as ChatSessionMessageRow[];
-    return rows.map(mapStoredChatMessageRow);
+    return mapReadableChatMessageRows(sessionId, rows);
   }
 
   loadLeadingChatSystemMessages(
@@ -1775,7 +1645,8 @@ export class HistorySqliteStore {
       if (rows.length === 0) break;
       for (const row of rows) {
         const message = mapStoredChatMessageRow(row);
-        if (message.data?.type !== "system") return leading;
+        // an unreadable row is not a system prompt: the leading run ends there
+        if (message?.data?.type !== "system") return leading;
         leading.push(message);
       }
       if (rows.length < pageSize) break;
@@ -1796,8 +1667,10 @@ export class HistorySqliteStore {
 
     this.db
       .prepare(
+        // CASE tests its branches in order: json_extract never sees an unreadable row (it would throw)
         `UPDATE chat_session_messages
          SET is_compaction_marker = CASE
+           WHEN NOT json_valid(message_data_json) THEN 0
            WHEN json_extract(
              message_data_json,
              '$.data.additional_kwargs.last_compaction'
@@ -1877,36 +1750,170 @@ export class HistorySqliteStore {
       );
   }
 
-  saveChatSession(session: StoredChatSessionRecord): void {
+  saveChatSession(
+    session: StoredChatSessionRecord,
+    options?: ChatSessionRewriteOptions,
+  ): void {
     requireHistorySessionId(session?.id);
-    this.saveChatSessionWindow(session);
+    this.saveChatSessionWindow(session, options);
   }
 
-  mergeChatSessionTranscript(session: StoredChatSessionRecord): void {
-    requireHistorySessionId(session?.id);
-    const existingRows = this.db
+  /** Records of messages the session no longer holds (call inside the transaction that removed them). */
+  private pruneNativeRecords(sessionId: string): void {
+    pruneNativeRecordsIn(this.db, sessionId);
+  }
+
+  /**
+   * Stored sidecars of a session (optionally only of some messages), re-validated on read: a record that no longer
+   * validates is skipped (its turn simply is not replayed natively) and counted. With message ids, only those
+   * messages' rows are read (idx_native_sidecars_message): a request asks for the few messages it replays, while the
+   * session keeps the records of every message it still holds.
+   */
+  loadNativeSidecars(
+    sessionId: string,
+    messageIds?: readonly string[],
+  ): { records: NativeSidecarRecord[]; invalid: number } {
+    const exactSessionId = readHistorySessionId(sessionId);
+    if (exactSessionId === undefined) return { records: [], invalid: 0 };
+    if (messageIds && messageIds.length === 0) return { records: [], invalid: 0 };
+    return readNativeSidecars(this.db, exactSessionId, messageIds);
+  }
+
+  /**
+   * Current transcript epoch: the stored session's revision, or the pending claim of a session whose first save has
+   * not happened yet; null when there is neither (never saved nor claimed, or deleted).
+   */
+  loadChatSessionRevision(sessionId: string): number | null {
+    const exactSessionId = readHistorySessionId(sessionId);
+    if (exactSessionId === undefined) return null;
+    const row = this.db
+      .prepare("SELECT revision FROM chat_sessions WHERE id = ?")
+      .get(exactSessionId) as { revision: number } | undefined;
+    if (row) return Number(row.revision);
+    const claim = this.db
+      .prepare("SELECT revision FROM chat_session_claims WHERE session_id = ?")
+      .get(exactSessionId) as { revision: number } | undefined;
+    return claim ? Number(claim.revision) : null;
+  }
+
+  /**
+   * A consistent snapshot for an authoritative rewrite: the session and the revision it was read at (one read
+   * transaction). Fence the rewrite with that revision, so it is refused when another writer committed meanwhile.
+   */
+  loadChatSessionSnapshot(
+    sessionId: string,
+  ): { session: StoredChatSessionRecord; revision: number } | null {
+    return this.db.transaction(() => {
+      const session = this.loadChatSession(sessionId);
+      const revision = session ? this.loadChatSessionRevision(session.id) : null;
+      return session && revision !== null ? { session, revision } : null;
+    })();
+  }
+
+  /**
+   * Starts a writer epoch: gives the session a new revision and returns it. Saves fenced with the returned revision
+   * are refused after any later claim, authoritative rewrite or delete. A session without a stored row keeps the
+   * claim in chat_session_claims; its first save creates the row at the claimed revision.
+   */
+  claimChatSessionRevision(sessionId: string): number {
+    sessionId = requireHistorySessionId(sessionId);
+    return this.db
+      .transaction(() => {
+        const revision = this.nextChatSessionEpoch();
+        const claimed = this.db
+          .prepare("UPDATE chat_sessions SET revision = ? WHERE id = ?")
+          .run(revision, sessionId);
+        if (claimed.changes === 0) {
+          this.db
+            .prepare(
+              `INSERT INTO chat_session_claims (session_id, revision) VALUES (?, ?)
+               ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision`,
+            )
+            .run(sessionId, revision);
+        }
+        return revision;
+      })
+      .immediate();
+  }
+
+  /**
+   * Next transcript epoch (call inside the write transaction). Store-wide and increasing, so no revision is ever
+   * handed out twice, whatever was deleted since. Never below a stored revision, even one written without the
+   * counter (databases from before it, or edited by hand).
+   */
+  private nextChatSessionEpoch(): number {
+    const row = this.db
       .prepare(
-        `SELECT position, message_id
-         FROM chat_session_messages
-         WHERE session_id = ?
-         ORDER BY position ASC`,
+        `SELECT 1 + MAX(
+           COALESCE((SELECT CAST(value AS INTEGER) FROM history_meta WHERE key = ?), 0),
+           COALESCE((SELECT MAX(revision) FROM chat_sessions), 0),
+           COALESCE((SELECT MAX(revision) FROM chat_session_claims), 0)
+         ) AS next`,
       )
-      .all(session.id) as Array<{ position: number; message_id: string }>;
-    const positionById = new Map(
-      existingRows.map((row) => [row.message_id, row.position] as const),
+      .get(CHAT_SESSION_EPOCH_META_KEY) as { next: number };
+    const next = Number(row.next);
+    this.setMeta(CHAT_SESSION_EPOCH_META_KEY, String(next));
+    return next;
+  }
+
+  /**
+   * Revision for a session row this write creates (call inside the write transaction, only when the row does not
+   * exist): the pending claim, which it consumes, so the claiming run keeps its epoch; else a new epoch, so a session
+   * deleted and created again never takes back a revision that a writer may still hold as its fence.
+   */
+  private takeNewRowRevision(sessionId: string): number {
+    const claim = this.db
+      .prepare("SELECT revision FROM chat_session_claims WHERE session_id = ?")
+      .get(sessionId) as { revision: number } | undefined;
+    if (!claim) return this.nextChatSessionEpoch();
+    this.dropPendingClaim(sessionId);
+    return Number(claim.revision);
+  }
+
+  /** A stored row carries the epoch from now on (call inside the transaction that wrote it). */
+  private dropPendingClaim(sessionId: string): void {
+    this.db.prepare("DELETE FROM chat_session_claims WHERE session_id = ?").run(sessionId);
+  }
+
+  /** Call inside the write transaction: throws StaleChatSessionWriteError when the fence no longer holds. */
+  private assertChatSessionRevision(
+    sessionId: string,
+    expectedRevision: number | null | undefined,
+  ): void {
+    if (expectedRevision === undefined) return;
+    const actual = this.loadChatSessionRevision(sessionId);
+    if (actual !== expectedRevision) {
+      throw new StaleChatSessionWriteError(sessionId, expectedRevision, actual);
+    }
+  }
+
+  mergeChatSessionTranscript(
+    session: StoredChatSessionRecord,
+    options?: ChatSessionMergeOptions,
+  ): void {
+    requireHistorySessionId(session?.id);
+    const expectedRevision = readExpectedRevision(options);
+    requireDistinctMessageIds(session.id, session.messages, true);
+    const nativeRecords = prepareNativeRecords(session.id, options?.nativeRecords);
+    const selectExistingRows = this.db.prepare(
+      `SELECT position, message_id
+       FROM chat_session_messages
+       WHERE session_id = ?
+       ORDER BY position ASC`,
     );
     const incomingIds = session.messages.map((message) => message.id);
     const incomingById = new Map(
       session.messages.map((message) => [message.id, message] as const),
     );
 
+    // an existing row keeps its revision (a merge is not a new epoch)
     const upsertSession = this.db.prepare(
       `INSERT INTO chat_sessions (
          id, title, last_checkpoint_offset, last_profile_max_tokens,
-         created_at, updated_at
+         created_at, updated_at, revision
        ) VALUES (
          @id, @title, @lastCheckpointOffset, @lastProfileMaxTokens,
-         @createdAt, @updatedAt
+         @createdAt, @updatedAt, @revision
        )
        ON CONFLICT(id) DO UPDATE SET
          title = excluded.title,
@@ -1919,6 +1926,12 @@ export class HistorySqliteStore {
        SET message_type = ?, message_data_json = ?, is_compaction_marker = ?
        WHERE session_id = ? AND message_id = ?`,
     );
+    const selectStoredTurnMetaRow = this.db.prepare(
+      `SELECT message_data_json
+       FROM chat_session_messages
+       WHERE session_id = ? AND message_id = ?
+         AND instr(message_data_json, '"${GY_TURN_META_KEY}"') > 0`,
+    );
     const insertMessage = this.db.prepare(
       `INSERT INTO chat_session_messages (
          session_id, position, message_id, message_type, message_data_json,
@@ -1926,7 +1939,16 @@ export class HistorySqliteStore {
        ) VALUES (?, ?, ?, ?, ?, ?)`,
     );
 
+    // immediate: the rows this merge positions against are read under the write lock
     this.db.transaction(() => {
+      this.assertChatSessionRevision(session.id, expectedRevision);
+      const existingRows = selectExistingRows.all(session.id) as Array<{
+        position: number;
+        message_id: string;
+      }>;
+      const positionById = new Map(
+        existingRows.map((row) => [row.message_id, row.position] as const),
+      );
       const existingCreatedAt = this.db
         .prepare("SELECT created_at FROM chat_sessions WHERE id = ?")
         .get(session.id) as { created_at: number } | undefined;
@@ -1937,6 +1959,8 @@ export class HistorySqliteStore {
         lastProfileMaxTokens: session.lastProfileMaxTokens ?? null,
         createdAt: existingCreatedAt?.created_at ?? session.createdAt,
         updatedAt: session.updatedAt,
+        // unused for an existing row (the upsert keeps its revision)
+        revision: existingCreatedAt ? 0 : this.takeNewRowRevision(session.id),
       });
 
       let incomingIndex = 0;
@@ -2011,15 +2035,22 @@ export class HistorySqliteStore {
       }
 
       for (const message of session.messages) {
+        const storedRow =
+          readStoredTurnMeta(message.data) == null
+            ? (selectStoredTurnMetaRow.get(session.id, message.id) as
+                | { message_data_json: string }
+                | undefined)
+            : undefined;
         updateIncomingMessage.run(
           message.type,
-          JSON.stringify(message.data),
+          serializeMergedMessageData(message, storedRow?.message_data_json),
           isStoredCompactionMarker(message) ? 1 : 0,
           session.id,
           message.id,
         );
       }
-    })();
+      if (nativeRecords) writeNativeRecords(this.db, session.id, nativeRecords);
+    }).immediate();
   }
 
   private shiftChatMessagePositions(
@@ -2044,18 +2075,19 @@ export class HistorySqliteStore {
       .run(amount - 1, sessionId);
   }
 
+  /**
+   * Authoritative rewrite of the transcript from startPosition on. It starts a new transcript epoch (a new
+   * store-wide revision), so saves fenced with an earlier claim or snapshot are refused afterwards. Writers that can
+   * race a run fence it: rollback with the revision of the snapshot it rewrites
+   * (loadChatSessionSnapshot), branch with null (the new session must not exist yet).
+   */
   saveChatSessionWindow(
     session: StoredChatSessionRecord,
-    options?: {
-      startPosition?: number;
-      leadingMessages?: StoredChatMessageRecord[];
-    },
+    options?: ChatSessionWindowOptions,
   ): void {
     requireHistorySessionId(session?.id);
-    const existingCreatedAt = this.db
-      .prepare("SELECT created_at FROM chat_sessions WHERE id = ?")
-      .get(session.id) as { created_at: number } | undefined;
-    const createdAt = existingCreatedAt?.created_at ?? session.createdAt;
+    const expectedRevision = readExpectedRevision(options);
+    requireDistinctMessageIds(session.id, session.messages, false);
     const requestedStartPosition = options?.startPosition;
     const startPosition =
       typeof requestedStartPosition === "number" &&
@@ -2065,15 +2097,18 @@ export class HistorySqliteStore {
 
     const upsertSession = this.db.prepare(
       `INSERT INTO chat_sessions (
-         id, title, last_checkpoint_offset, last_profile_max_tokens, created_at, updated_at
+         id, title, last_checkpoint_offset, last_profile_max_tokens, created_at, updated_at,
+         revision
        ) VALUES (
-         @id, @title, @lastCheckpointOffset, @lastProfileMaxTokens, @createdAt, @updatedAt
+         @id, @title, @lastCheckpointOffset, @lastProfileMaxTokens, @createdAt, @updatedAt,
+         @revision
        )
        ON CONFLICT(id) DO UPDATE SET
          title = excluded.title,
          last_checkpoint_offset = excluded.last_checkpoint_offset,
          last_profile_max_tokens = excluded.last_profile_max_tokens,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         revision = excluded.revision`,
     );
     const deleteMessages = this.db.prepare(
       `DELETE FROM chat_session_messages
@@ -2092,14 +2127,21 @@ export class HistorySqliteStore {
     );
 
     this.db.transaction(() => {
+      this.assertChatSessionRevision(session.id, expectedRevision);
+      const existingCreatedAt = this.db
+        .prepare("SELECT created_at FROM chat_sessions WHERE id = ?")
+        .get(session.id) as { created_at: number } | undefined;
       upsertSession.run({
         id: session.id,
         title: session.title,
         lastCheckpointOffset: session.lastCheckpointOffset,
         lastProfileMaxTokens: session.lastProfileMaxTokens ?? null,
-        createdAt,
+        createdAt: existingCreatedAt?.created_at ?? session.createdAt,
         updatedAt: session.updatedAt,
+        revision: this.nextChatSessionEpoch(),
       });
+      // the rewrite supersedes a pending claim: its writer's fenced saves are refused
+      this.dropPendingClaim(session.id);
       for (const message of options?.leadingMessages || []) {
         updateLeadingMessage.run(
           message.type,
@@ -2120,7 +2162,13 @@ export class HistorySqliteStore {
           isStoredCompactionMarker(message) ? 1 : 0,
         );
       });
-    })();
+      // prune first: only records of messages the session still holds can conflict with copied ones
+      this.pruneNativeRecords(session.id);
+      const copyFrom = options?.copyNativeRecordsFrom;
+      if (typeof copyFrom === "string" && copyFrom.length > 0 && copyFrom !== session.id) {
+        copyNativeRecords(this.db, copyFrom, session.id);
+      }
+    }).immediate();
   }
 
   loadChatMessagesByIds(
@@ -2142,7 +2190,7 @@ export class HistorySqliteStore {
          ORDER BY position ASC`,
       )
       .all(sessionId, ...ids) as ChatSessionMessageRow[];
-    return rows.map(mapStoredChatMessageRow);
+    return mapReadableChatMessageRows(sessionId, rows);
   }
 
   updateChatMessage(
@@ -2171,21 +2219,36 @@ export class HistorySqliteStore {
     return true;
   }
 
+  /** Deletes sessions and their pending claims: a run that claimed one before the delete cannot recreate it. */
   deleteChatSessions(sessionIds: string[]): void {
     const ids = requireHistorySessionIds(sessionIds);
     if (ids.length === 0) return;
     const deleteSession = this.db.prepare(
       "DELETE FROM chat_sessions WHERE id = ?",
     );
-    this.db.transaction(() => {
-      ids.forEach((id) => deleteSession.run(id));
-    })();
+    this.db
+      .transaction(() => {
+        ids.forEach((id) => {
+          deleteSession.run(id);
+          this.dropPendingClaim(id);
+        });
+      })
+      .immediate();
   }
 
   clearChatSessions(): void {
-    this.db.prepare("DELETE FROM chat_sessions").run();
+    this.db
+      .transaction(() => {
+        this.db.prepare("DELETE FROM chat_sessions").run();
+        this.db.prepare("DELETE FROM chat_session_claims").run();
+      })
+      .immediate();
   }
 
+  /**
+   * A rename keeps the revision. A rename of a session without a row creates it, at its pending claim's revision
+   * (its first run keeps writing) or at a new epoch.
+   */
   renameChatSession(
     sessionId: string,
     newTitle: string,
@@ -2193,15 +2256,20 @@ export class HistorySqliteStore {
   ): void {
     sessionId = requireHistorySessionId(sessionId);
     this.db
-      .prepare(
-        `INSERT INTO chat_sessions (
-           id, title, last_checkpoint_offset, last_profile_max_tokens, created_at, updated_at
-         ) VALUES (?, ?, 0, NULL, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title,
-           updated_at = excluded.updated_at`,
-      )
-      .run(sessionId, newTitle, updatedAt, updatedAt);
+      .transaction(() => {
+        const renamed = this.db
+          .prepare("UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?")
+          .run(newTitle, updatedAt, sessionId);
+        if (renamed.changes > 0) return;
+        this.db
+          .prepare(
+            `INSERT INTO chat_sessions (
+               id, title, last_checkpoint_offset, last_profile_max_tokens, created_at, updated_at, revision
+             ) VALUES (?, ?, 0, NULL, ?, ?, ?)`,
+          )
+          .run(sessionId, newTitle, updatedAt, updatedAt, this.takeNewRowRevision(sessionId));
+      })
+      .immediate();
   }
 
   loadUiSession(sessionId: string): UIChatSession | null {
@@ -2247,6 +2315,7 @@ export class HistorySqliteStore {
     };
   }
 
+  /** The newest messages of a UI session (one read transaction). */
   loadUiSessionTail(
     sessionId: string,
     limit = UI_MESSAGE_PAGE_DEFAULT_LIMIT,
@@ -2258,41 +2327,43 @@ export class HistorySqliteStore {
     const exactSessionId = readHistorySessionId(sessionId);
     if (exactSessionId === undefined) return null;
     sessionId = exactSessionId;
-    const row = this.db
-      .prepare(
-        `SELECT id, title, updated_at, messages_count, last_message_preview,
-                ui_revision
-         FROM ui_sessions
-         WHERE id = ?`,
-      )
-      .get(sessionId) as UiSessionRow | undefined;
-    if (!row || row.id !== sessionId) return null;
     const safeLimit = normalizePageLimit(limit);
-    const rows = (
-      this.db
+    return this.db.transaction(() => {
+      const row = this.db
         .prepare(
-          `SELECT ${UI_MESSAGE_LIST_COLUMNS}
-           FROM ui_session_messages
-           WHERE session_id = ?
-           ORDER BY position DESC
-           LIMIT ?`,
+          `SELECT id, title, updated_at, messages_count, last_message_preview,
+                  ui_revision
+           FROM ui_sessions
+           WHERE id = ?`,
         )
-        .all(sessionId, safeLimit) as UiSessionMessageProjectionRow[]
-    ).reverse();
-    return {
-      session: {
-        id: row.id,
-        title: row.title,
-        updatedAt: row.updated_at,
-        uiRevision: row.ui_revision,
-        messages: rows.map(parseUiMessageProjectionRow),
-      },
-      startPosition:
-        rows.length > 0
-          ? Number(rows[0].position)
-          : Math.max(0, row.messages_count),
-      totalCount: row.messages_count,
-    };
+        .get(sessionId) as UiSessionRow | undefined;
+      if (!row || row.id !== sessionId) return null;
+      const rows = (
+        this.db
+          .prepare(
+            `SELECT ${UI_MESSAGE_LIST_COLUMNS}
+             FROM ui_session_messages
+             WHERE session_id = ?
+             ORDER BY position DESC
+             LIMIT ?`,
+          )
+          .all(sessionId, safeLimit) as UiSessionMessageProjectionRow[]
+      ).reverse();
+      return {
+        session: {
+          id: row.id,
+          title: row.title,
+          updatedAt: row.updated_at,
+          uiRevision: row.ui_revision,
+          messages: rows.map(parseUiMessageProjectionRow),
+        },
+        startPosition:
+          rows.length > 0
+            ? Number(rows[0].position)
+            : Math.max(0, row.messages_count),
+        totalCount: row.messages_count,
+      };
+    })();
   }
 
   getUiSessionSummary(sessionId: string): UISessionSummaryRecord | null {
@@ -2546,20 +2617,21 @@ export class HistorySqliteStore {
     };
   }
 
+  /** False when the session has no such message (nothing was written). */
   deleteUiMessage(
     sessionId: string,
     messageId: string,
     updatedAt: number,
   ): boolean {
-    const row = this.db
-      .prepare(
-        `SELECT position
-         FROM ui_session_messages
-         WHERE session_id = ? AND ui_message_id = ?`,
-      )
-      .get(sessionId, messageId) as { position: number } | undefined;
-    if (!row) return false;
-    this.db.transaction(() => {
+    return this.db.transaction((): boolean => {
+      const row = this.db
+        .prepare(
+          `SELECT position
+           FROM ui_session_messages
+           WHERE session_id = ? AND ui_message_id = ?`,
+        )
+        .get(sessionId, messageId) as { position: number } | undefined;
+      if (!row) return false;
       this.db
         .prepare(
           `DELETE FROM ui_session_messages
@@ -2580,38 +2652,41 @@ export class HistorySqliteStore {
            WHERE id = ?`,
         )
         .run(updatedAt, sessionId);
-    })();
-    return true;
+      return true;
+    }).immediate();
   }
 
+  /** False when the session has no such message (nothing was written). */
   updateUiMessage(
     sessionId: string,
     message: ChatMessage,
     updatedAt: number,
   ): boolean {
-    const result = this.db
-      .prepare(
-        `UPDATE ui_session_messages
-         SET backend_message_id = ?, role = ?, message_type = ?, content = ?,
-             metadata_json = ?, timestamp = ?, streaming = ?
-         WHERE session_id = ? AND ui_message_id = ?`,
-      )
-      .run(
-        message.backendMessageId ?? null,
-        message.role,
-        message.type,
-        message.content,
-        serializeUiMessageMetadata(message),
-        message.timestamp,
-        message.streaming ? 1 : 0,
-        sessionId,
-        message.id,
-      );
-    if (result.changes === 0) return false;
-    this.db
-      .prepare("UPDATE ui_sessions SET updated_at = ? WHERE id = ?")
-      .run(updatedAt, sessionId);
-    return true;
+    return this.db.transaction((): boolean => {
+      const result = this.db
+        .prepare(
+          `UPDATE ui_session_messages
+           SET backend_message_id = ?, role = ?, message_type = ?, content = ?,
+               metadata_json = ?, timestamp = ?, streaming = ?
+           WHERE session_id = ? AND ui_message_id = ?`,
+        )
+        .run(
+          message.backendMessageId ?? null,
+          message.role,
+          message.type,
+          message.content,
+          serializeUiMessageMetadata(message),
+          message.timestamp,
+          message.streaming ? 1 : 0,
+          sessionId,
+          message.id,
+        );
+      if (result.changes === 0) return false;
+      this.db
+        .prepare("UPDATE ui_sessions SET updated_at = ? WHERE id = ?")
+        .run(updatedAt, sessionId);
+      return true;
+    }).immediate();
   }
 
   findUiMessageByFeedbackId(
@@ -2641,49 +2716,50 @@ export class HistorySqliteStore {
     };
   }
 
+  /** Null when the session has no message with that backend id (nothing was written). */
   truncateUiSessionBeforeBackendMessage(
     sessionId: string,
     backendMessageId: string,
     updatedAt: number,
   ): { removedCount: number; remainingCount: number } | null {
-    const row = this.db
-      .prepare(
-        `SELECT position
-         FROM ui_session_messages
-         WHERE session_id = ? AND backend_message_id = ?
-         ORDER BY position ASC
-         LIMIT 1`,
-      )
-      .get(sessionId, backendMessageId) as { position: number } | undefined;
-    if (!row) return null;
-    const currentSummary = this.getUiSessionSummary(sessionId);
-    if (!currentSummary) return null;
-    const remainingCount = Math.max(0, row.position);
-    const removedCount = Math.max(
-      0,
-      currentSummary.messagesCount - remainingCount,
-    );
-    const lastMessage =
-      remainingCount > 0
-        ? (this.db
-            .prepare(
-              `SELECT position, ui_message_id, backend_message_id, role,
-                    message_type, content, metadata_json, timestamp, streaming
-             FROM ui_session_messages
-             WHERE session_id = ? AND position < ?
-             ORDER BY position DESC
-             LIMIT 1`,
-            )
-            .get(sessionId, row.position) as UiSessionMessageRow | undefined)
-        : undefined;
-    const lastPreview = lastMessage
-      ? String(
-          parseUiMessageRow(lastMessage).content ||
-            parseUiMessageRow(lastMessage).metadata?.output ||
-            "",
+    return this.db.transaction(() => {
+      const row = this.db
+        .prepare(
+          `SELECT position
+           FROM ui_session_messages
+           WHERE session_id = ? AND backend_message_id = ?
+           ORDER BY position ASC
+           LIMIT 1`,
         )
-      : "";
-    this.db.transaction(() => {
+        .get(sessionId, backendMessageId) as { position: number } | undefined;
+      if (!row) return null;
+      const currentSummary = this.getUiSessionSummary(sessionId);
+      if (!currentSummary) return null;
+      const remainingCount = Math.max(0, row.position);
+      const removedCount = Math.max(
+        0,
+        currentSummary.messagesCount - remainingCount,
+      );
+      const lastMessage =
+        remainingCount > 0
+          ? (this.db
+              .prepare(
+                `SELECT position, ui_message_id, backend_message_id, role,
+                      message_type, content, metadata_json, timestamp, streaming
+               FROM ui_session_messages
+               WHERE session_id = ? AND position < ?
+               ORDER BY position DESC
+               LIMIT 1`,
+              )
+              .get(sessionId, row.position) as UiSessionMessageRow | undefined)
+          : undefined;
+      const lastPreview = lastMessage
+        ? String(
+            parseUiMessageRow(lastMessage).content ||
+              parseUiMessageRow(lastMessage).metadata?.output ||
+              "",
+          )
+        : "";
       this.db
         .prepare(
           `DELETE FROM ui_session_messages
@@ -2697,8 +2773,8 @@ export class HistorySqliteStore {
            WHERE id = ?`,
         )
         .run(updatedAt, remainingCount, lastPreview, sessionId);
-    })();
-    return { removedCount, remainingCount };
+      return { removedCount, remainingCount };
+    }).immediate();
   }
 
   searchUiMessages(
@@ -2786,6 +2862,7 @@ export class HistorySqliteStore {
     }));
   }
 
+  /** Rewrites whole UI sessions, all or none (one transaction). */
   saveUiSessions(
     entries: Array<{ session: UIChatSession; summary: UISessionSummaryRecord }>,
   ): void {
@@ -2795,11 +2872,20 @@ export class HistorySqliteStore {
         throw new Error("UI session summary id must match the session id.");
       }
     });
-    entries.forEach(({ session, summary }) => {
-      this.saveUiSessionWindow(session, summary, 0);
-    });
+    this.db
+      .transaction(() =>
+        entries.forEach(({ session, summary }) =>
+          this.saveUiSessionWindow(session, summary, 0),
+        ),
+      )
+      .immediate();
   }
 
+  /**
+   * Writes the listed (else every) message of a UI session window starting at startPosition, keeping the other rows;
+   * false when the positions collide with the stored ordering (nothing was written; the caller rewrites the window
+   * instead).
+   */
   upsertUiMessagesIncremental(
     session: UIChatSession,
     summary: UISessionSummaryRecord,
@@ -2810,6 +2896,7 @@ export class HistorySqliteStore {
     if (summary?.id !== sessionId) {
       throw new Error("UI session summary id must match the session id.");
     }
+    requireDistinctUiMessageIds(sessionId, session.messages);
     const normalizedStart = Math.max(0, Math.floor(startPosition));
     const upsertSession = this.db.prepare(
       `INSERT INTO ui_sessions (
@@ -2841,7 +2928,18 @@ export class HistorySqliteStore {
     );
 
     try {
-      this.db.transaction(() => {
+      return this.db.transaction(() => {
+        const messagesToPersist =
+          dirtyMessageIds !== undefined
+            ? session.messages.filter((message) =>
+                dirtyMessageIds.has(message.id),
+              )
+            : session.messages;
+        this.requireWritableUiMessageIds(
+          sessionId,
+          messagesToPersist,
+          normalizedStart,
+        );
         upsertSession.run(
           session.id,
           summary.title,
@@ -2855,12 +2953,6 @@ export class HistorySqliteStore {
             (message, index) => [message.id, index] as const,
           ),
         );
-        const messagesToPersist =
-          dirtyMessageIds !== undefined
-            ? session.messages.filter((message) =>
-                dirtyMessageIds.has(message.id),
-              )
-            : session.messages;
         messagesToPersist.forEach((message) => {
           const index = messageIndexById.get(message.id);
           if (index === undefined) return;
@@ -2896,8 +2988,8 @@ export class HistorySqliteStore {
             message.streaming ? 1 : 0,
           );
         });
-      })();
-      return true;
+        return true;
+      }).immediate();
     } catch (error) {
       // A position collision means the cached tail no longer describes the
       // durable ordering (for example after rollback). The caller can safely
@@ -2909,6 +3001,10 @@ export class HistorySqliteStore {
     }
   }
 
+  /**
+   * Writes a UI session window starting at startPosition, updating rows already stored under its message ids and
+   * keeping every other row.
+   */
   appendUiSessionTail(
     session: UIChatSession,
     summary: UISessionSummaryRecord,
@@ -2918,6 +3014,7 @@ export class HistorySqliteStore {
     if (summary?.id !== sessionId) {
       throw new Error("UI session summary id must match the session id.");
     }
+    requireDistinctUiMessageIds(sessionId, session.messages);
     const normalizedStart = Math.max(0, Math.floor(startPosition));
     const upsertSession = this.db.prepare(
       `INSERT INTO ui_sessions (
@@ -2930,6 +3027,7 @@ export class HistorySqliteStore {
          last_message_preview = excluded.last_message_preview,
          ui_revision = MAX(ui_sessions.ui_revision, excluded.ui_revision)`,
     );
+    // requireWritableUiMessageIds below leaves only conflicts with this session's own rows
     const upsertMessage = this.db.prepare(
       `INSERT INTO ui_session_messages (
          session_id, position, ui_message_id, backend_message_id, role,
@@ -2947,6 +3045,11 @@ export class HistorySqliteStore {
     );
 
     this.db.transaction(() => {
+      this.requireWritableUiMessageIds(
+        sessionId,
+        session.messages,
+        normalizedStart,
+      );
       upsertSession.run(
         session.id,
         summary.title,
@@ -2969,9 +3072,10 @@ export class HistorySqliteStore {
           message.streaming ? 1 : 0,
         );
       });
-    })();
+    }).immediate();
   }
 
+  /** Replaces the UI session's rows from startPosition on with the given window, keeping the rows before it. */
   saveUiSessionWindow(
     session: UIChatSession,
     summary: UISessionSummaryRecord,
@@ -2981,6 +3085,7 @@ export class HistorySqliteStore {
     if (summary?.id !== sessionId) {
       throw new Error("UI session summary id must match the session id.");
     }
+    requireDistinctUiMessageIds(sessionId, session.messages);
     const normalizedStart = Math.max(0, Math.floor(startPosition));
     const upsertSession = this.db.prepare(
       `INSERT INTO ui_sessions (
@@ -3007,6 +3112,11 @@ export class HistorySqliteStore {
     );
 
     this.db.transaction(() => {
+      this.requireWritableUiMessageIds(
+        sessionId,
+        session.messages,
+        normalizedStart,
+      );
       upsertSession.run({
         id: session.id,
         title: summary.title,
@@ -3030,9 +3140,10 @@ export class HistorySqliteStore {
           message.streaming ? 1 : 0,
         );
       });
-    })();
+    }).immediate();
   }
 
+  /** False when the session has no message with the anchor backend id (nothing was written). */
   insertUiMessageRelativeToBackendId(
     sessionId: string,
     message: ChatMessage,
@@ -3044,19 +3155,6 @@ export class HistorySqliteStore {
     if (summary?.id !== sessionId) {
       throw new Error("UI session summary id must match the session id.");
     }
-    const anchor = this.db
-      .prepare(
-        `SELECT position
-         FROM ui_session_messages
-         WHERE session_id = ? AND backend_message_id = ?
-         ORDER BY position ASC
-         LIMIT 1`,
-      )
-      .get(sessionId, anchorBackendMessageId) as
-      | { position: number }
-      | undefined;
-    if (!anchor) return false;
-    const insertPosition = anchor.position + (placement === "after" ? 1 : 0);
     const shiftNegative = this.db.prepare(
       `UPDATE ui_session_messages
        SET position = -position - 1
@@ -3080,7 +3178,27 @@ export class HistorySqliteStore {
        WHERE id = ?`,
     );
 
-    this.db.transaction(() => {
+    return this.db.transaction((): boolean => {
+      const anchor = this.db
+        .prepare(
+          `SELECT position
+           FROM ui_session_messages
+           WHERE session_id = ? AND backend_message_id = ?
+           ORDER BY position ASC
+           LIMIT 1`,
+        )
+        .get(sessionId, anchorBackendMessageId) as
+        | { position: number }
+        | undefined;
+      if (!anchor) return false;
+      // an inserted message is new: refuse its id when this or another session already stores it
+      this.requireWritableUiMessageIds(sessionId, [message]);
+      if (this.loadUiMessage(sessionId, message.id)) {
+        throw new Error(
+          `Invalid UI history for session ${JSON.stringify(sessionId)}: message ${JSON.stringify(message.id)} is already stored in this session; nothing was written.`,
+        );
+      }
+      const insertPosition = anchor.position + (placement === "after" ? 1 : 0);
       shiftNegative.run(sessionId, insertPosition);
       restoreShifted.run(sessionId);
       insertMessage.run(
@@ -3103,8 +3221,8 @@ export class HistorySqliteStore {
         summary.uiRevision,
         sessionId,
       );
-    })();
-    return true;
+      return true;
+    }).immediate();
   }
 
   deleteUiSessions(sessionIds: string[]): void {

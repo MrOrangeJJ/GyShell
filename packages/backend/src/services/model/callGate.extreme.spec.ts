@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import type { ModelCapabilityStates, ModelRole } from '@gyshell/shared'
 import { AIMessage, AIMessageChunk, ChatMessageChunk, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import { toJsonSchema } from '@langchain/core/utils/json_schema'
 import { z } from 'zod'
-import { isAbortError } from '../AgentHelper/utils/runtime'
+import { isAbortError } from '../llmCore/error_predicates'
 import { OPENAI_CHAT_DESCRIPTOR, OPENAI_CHAT_REGISTRATION } from './adapters/openaiChat'
 import {
   createModelCallGate,
@@ -16,8 +17,6 @@ import { CallPolicyError } from './callPolicy'
 import { digestOf } from './canonical'
 import {
   isTerminalEvent,
-  type CapabilityMap,
-  type ModelRole,
   type NativeReplayEntry,
   type NormalizedEvent,
   type PreparedRequest,
@@ -43,7 +42,7 @@ const prng = (seed: number) => () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296
 }
 
-const target = (capabilities: Partial<CapabilityMap> = {}, overrides: Partial<TargetIdentity> = {}): TargetIdentity => {
+const target = (capabilities: Partial<ModelCapabilityStates> = {}, overrides: Partial<TargetIdentity> = {}): TargetIdentity => {
   const fields = {
     apiType: 'openai-chat' as const,
     provider: 'openai',
@@ -87,7 +86,7 @@ const finishChunk = (reason: string) =>
     usage_metadata: { input_tokens: 10, output_tokens: 5, total_tokens: 15 }
   })
 
-/** payload-free tool-call finish (GLM via OpenRouter), the pre-gate non-stream fallback trigger */
+/** payload-free tool-call finish (GLM via OpenRouter), which triggers the non-stream fallback */
 const emptyToolCallFinishChunk = () =>
   new ChatMessageChunk({
     content: '',
@@ -362,7 +361,7 @@ const main = async () => {
   await runCase('a call without tools streams from the bare transport (no bindTools); skipped metadata-only chunks are counted', async () => {
     const fake = new FakeChat({
       stream: async function* () {
-        // a metadata-free generic chunk before any output is skipped by the aggregate (pre-gate SKIPPED_EMPTY_GENERIC_CHUNKS_KEY)
+        // a metadata-free generic chunk before any output is skipped by the aggregate and counted
         yield new ChatMessageChunk({ content: '', role: '' } as any)
         yield textChunk('ok')
       }
@@ -645,7 +644,7 @@ const main = async () => {
     assert.equal(plainTerminal.type, 'completed')
     assert.equal(plainTerminal.result.fallback, undefined)
 
-    // the pre-gate trigger is `requiresNonStreamingFallback || isEmptyMalformedToolCallFinish`: the second also reads
+    // the trigger is `requiresNonStreamingFallback || isEmptyMalformedToolCallFinish`: the second also reads
     // camelCase finish reasons, which the integrity check does not, so it alone must still recover
     const camel = new FakeChat({
       stream: async function* () {
@@ -706,7 +705,7 @@ const main = async () => {
     assert.equal(failedTerminal.partial.partialText, 'so far')
   })
 
-  await runCase('empty streams fail as empty_response after the stream, with the pre-gate messages', async () => {
+  await runCase('empty streams fail as empty_response after the stream, with fixed error messages', async () => {
     const run = async (chunk: unknown) => {
       const fake = new FakeChat({
         stream: async function* () {
@@ -722,12 +721,12 @@ const main = async () => {
       assert.equal(terminal.afterStream, true)
       return String(terminal.error.message)
     }
-    // a merged but empty assistant message (AgentService 2221-2235)
+    // a merged but empty assistant message
     assert.equal(
       await run(new AIMessageChunk({ content: '', response_metadata: { finish_reason: 'stop' } })),
       'Model stream ended with an empty unusable response (finish_reason=stop).'
     )
-    // only metadata-only generic chunks, which the aggregate skips (AgentService 2100-2101)
+    // only metadata-only generic chunks, which the aggregate skips
     assert.equal(
       await run(new ChatMessageChunk({ content: '', role: '', response_metadata: { finish_reason: 'stop' } } as any)),
       'Model stream ended without a usable response.'
@@ -1233,7 +1232,7 @@ const main = async () => {
     assert.equal(spans[0].cancelReason, 'caller_abort')
   })
 
-  await runCase('decision: the 2.0.0 plain tool, its instruction and first-matching-call parsing', async () => {
+  await runCase('decision: the plain tool, its instruction and first-matching-call parsing', async () => {
     let boundTools: any[] = []
     let sentMessages: BaseMessage[] = []
     const reply = (calls: any[]) =>
@@ -1254,7 +1253,7 @@ const main = async () => {
     }
     const name = defaultPlainToolName(input.decisionName)
     assert.equal(name, 'decision_task_completion_guard')
-    // 2.0.0's name: other characters become '_', and the whole name is cut at 60 characters
+    // characters outside A-Z, a-z, 0-9 and _ become '_', and the whole name is cut at 60 characters
     assert.equal(defaultPlainToolName('x'.repeat(80)), `decision_${'x'.repeat(51)}`)
     assert.equal(defaultPlainToolName('a.b c'), 'decision_a_b_c')
     const fake = reply([
@@ -1348,7 +1347,7 @@ const main = async () => {
     const gate = gateFor(limited)
     await assert.rejects(gate.invokeDecision(input), (error: unknown) => {
       assert.ok(error instanceof ModelCallError)
-      assert.equal(error.message, 'Rate limit reached', 'legacy message-based helpers keep working')
+      assert.equal(error.message, 'Rate limit reached', 'the provider message is kept for message-based checks')
       assert.equal(error.classification.kind, 'rate_limit')
       assert.equal(error.classification.status, 429)
       assert.equal(error.classification.stage, 'pre-header')

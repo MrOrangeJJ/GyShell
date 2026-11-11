@@ -201,6 +201,8 @@ interface Harness {
   agent: AgentService_v2;
   uiHistory: UIHistoryService;
   events: Array<{ sessionId: string; event: any; actions: any[] }>;
+  /** the agent's event publisher: records each event into the UI history and events */
+  publish: (sessionId: string, event: any) => void;
   cleanup: () => void;
 }
 
@@ -225,14 +227,16 @@ const createHarness = (): Harness => {
   );
   const events: Harness["events"] = [];
   // like GatewayService: every agent event goes to the UI history
-  agent.setEventPublisher((sessionId, event) => {
+  const publish: Harness["publish"] = (sessionId, event) => {
     const actions = uiHistory.recordEvent(sessionId, event);
     events.push({ sessionId, event, actions });
-  });
+  };
+  agent.setEventPublisher(publish);
   return {
     agent,
     uiHistory,
     events,
+    publish,
     cleanup: () => {
       store.close();
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -382,20 +386,20 @@ try {
       name: "no global model",
       setup: (target) => target.updateSettings(settingsWith([profileOf({ globalModelId: "missing" })], [item()])),
       profileId: "p",
-      reason: 'Profile "P" has no global model. Choose one in Settings > Models.',
+      reason: 'Profile "P" has no global model. Choose one in Settings > Model.',
     },
     {
       name: "global model without key (label falls back to the model id)",
       setup: (target) => target.updateSettings(settingsWith([profileOf({ name: "" })], [item({ name: "", apiKey: "" })])),
       profileId: "p",
-      reason: 'The global model "model-g" of profile "p" has no API key. Add it in Settings > Models.',
+      reason: 'The global model "model-g" of profile "p" has no API key. Add it in Settings > Model.',
     },
     {
       // only whitespace is no key (it bound and was sent before)
       name: "global model with a key of only whitespace",
       setup: (target) => target.updateSettings(settingsWith([profileOf()], [item({ apiKey: " \t\n\u00a0 " })])),
       profileId: "p",
-      reason: 'The global model "Model g" of profile "P" has no API key. Add it in Settings > Models.',
+      reason: 'The global model "Model g" of profile "P" has no API key. Add it in Settings > Model.',
     },
     {
       // a key that cannot be sent is a key: the role is refused, it does not silently run on the main model
@@ -406,7 +410,8 @@ try {
         ),
       profileId: "p",
       reason:
-        'Model "Thinker" of profile "P" cannot be used (thinking role): its API key contains a line break, a control character or a non-ASCII character and cannot be sent; enter it again in Settings > Models.',
+        'Model "Thinker" of profile "P" cannot be used (thinking role): its API key contains a line break, ' +
+        "a control character or a non-ASCII character and cannot be sent; enter it again in Settings > Model.",
       code: "invalid_credential",
     },
     {
@@ -487,33 +492,181 @@ try {
     }
   });
 
-  await runCase("a bindable profile starts the run: active run registered after binding, no error event from the binding step", async () => {
-    agent.updateSettings(settingsWith([profileOf()], [item({ capabilities: { imageInput: "forbidden" } })]));
-    const sessionId = "run-ok";
-    harness.uiHistory.recordEvent(sessionId, { type: "user_input", content: "hello", messageId: "u-ok" } as any);
-    harness.events.length = 0;
-    const stop = new Error("stop after binding");
-    let activeAtLoad: unknown;
-    const original = (agent as any).loadRuntimeChatSession;
+  await runCase(
+    "a run whose transcript cannot be read shows one chat error, leaves no active run or claim behind and still fails",
+    async () => {
+      agent.updateSettings(settingsWith([profileOf()], [item()]));
+      const sessionId = "run-unreadable";
+      harness.uiHistory.recordEvent(
+        sessionId,
+        { type: "user_input", content: "hello", messageId: "u-unreadable" } as any,
+      );
+      const messagesBefore = harness.uiHistory.getMessages(sessionId).length;
+      harness.events.length = 0;
+      const unreadable = new Error("history unreadable");
+      const original = (agent as any).loadRuntimeChatSession;
+      (agent as any).loadRuntimeChatSession = () => {
+        throw unreadable;
+      };
+      try {
+        await assert.rejects(
+          agent.run(
+            { sessionId, lockedProfileId: "p", metadata: { agentRunId: "agent-run-unreadable" } },
+            "hello",
+            new AbortController().signal,
+          ),
+          (error: unknown) => error === unreadable,
+        );
+      } finally {
+        (agent as any).loadRuntimeChatSession = original;
+      }
+      assert.equal(harness.events.length, 1, "exactly one event");
+      const [{ event, actions }] = harness.events;
+      assert.equal(event.type, "error");
+      assert.equal(event.message, "history unreadable");
+      assert.ok(actions.some((action: any) => action.type === "DONE"), "the chat stops waiting");
+      const messages = harness.uiHistory.getMessages(sessionId);
+      assert.equal(messages.length, messagesBefore + 1);
+      assert.equal((messages[messages.length - 1] as any).content, "history unreadable");
+      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, "no stale active run");
+      assert.equal((agent as any).runRevisionClaims.size, 0, "no claim left");
+    },
+  );
+
+  await runCase("a start failure whose chat report fails too fails with its own error; both are logged", async () => {
+    agent.updateSettings(settingsWith([profileOf()], [item()]));
+    const sessionId = "run-report-fails";
+    harness.uiHistory.recordEvent(
+      sessionId,
+      { type: "user_input", content: "hello", messageId: "u-report-fails" } as any,
+    );
+    const messagesBefore = harness.uiHistory.getMessages(sessionId).length;
+    const unreadable = new Error("transcript unreadable");
+    const reportFailure = new Error("ui history write failed");
+    const originalLoad = (agent as any).loadRuntimeChatSession;
+    const originalError = console.error;
+    const logged: unknown[][] = [];
     (agent as any).loadRuntimeChatSession = () => {
-      activeAtLoad = (agent as any).activeAgentRunIdsBySession.get(sessionId);
-      throw stop;
+      throw unreadable;
+    };
+    agent.setEventPublisher(() => {
+      throw reportFailure;
+    });
+    console.error = (...args: unknown[]) => {
+      logged.push(args);
     };
     try {
       await assert.rejects(
-        agent.run({ sessionId, lockedProfileId: "p", metadata: { agentRunId: "agent-run-ok" } }, "hello", new AbortController().signal),
-        (error: unknown) => error === stop,
+        agent.run(
+          { sessionId, lockedProfileId: "p", metadata: { agentRunId: "agent-run-report-fails" } },
+          "hello",
+          new AbortController().signal,
+        ),
+        (error: unknown) => error === unreadable,
       );
     } finally {
-      (agent as any).loadRuntimeChatSession = original;
-      (agent as any).activeAgentRunIdsBySession.delete(sessionId);
+      console.error = originalError;
+      (agent as any).loadRuntimeChatSession = originalLoad;
+      agent.setEventPublisher(harness.publish);
     }
-    assert.equal(activeAtLoad, "agent-run-ok");
-    assert.deepEqual(harness.events, [], "a later failure is not reported by the binding step");
-    const binding = (agent as any).sessionModelBindings.get(sessionId);
-    assert.equal(binding.profileId, "p");
-    assert.deepEqual(binding.readFileSupport, { image: false }, "the images switch decides");
+    assert.ok(
+      logged.some((args) => args.includes(unreadable) && args.includes(reportFailure)),
+      "the start error and the report failure are logged together",
+    );
+    assert.equal(harness.uiHistory.getMessages(sessionId).length, messagesBefore, "nothing reaches the chat");
+    assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, "no stale active run");
+    assert.equal((agent as any).runRevisionClaims.size, 0, "no claim left");
   });
+
+  await runCase("a run with no profile set up shows one chat error saying what to fix, and fails", async () => {
+    // the gateway locks a chat to the active profile, which settings only leave empty when there is no profile
+    agent.updateSettings(settingsWith([], []));
+    const reason = "No model profile is set up. Add a model and a profile in Settings > Model.";
+    for (const lockedProfileId of ["", undefined]) {
+      const sessionId = `run-no-profile-${lockedProfileId === undefined ? "unset" : "empty"}`;
+      const userInput = { type: "user_input", content: "hello", messageId: `u-${sessionId}` };
+      harness.uiHistory.recordEvent(sessionId, userInput as any);
+      const messagesBefore = harness.uiHistory.getMessages(sessionId).length;
+      harness.events.length = 0;
+      const context = { sessionId, lockedProfileId, metadata: { agentRunId: `agent-run-${sessionId}` } };
+      await assert.rejects(
+        agent.run(context, "hello", new AbortController().signal),
+        (error: any) => error?.message === reason,
+        sessionId,
+      );
+      assert.equal(harness.events.length, 1, `${sessionId}: exactly one event`);
+      const [{ event, actions }] = harness.events;
+      assert.equal(event.type, "error", sessionId);
+      assert.equal(event.message, reason, sessionId);
+      assert.ok(actions.some((action: any) => action.type === "DONE"), `${sessionId}: the chat stops waiting`);
+      const messages = harness.uiHistory.getMessages(sessionId);
+      assert.equal(messages.length, messagesBefore + 1, sessionId);
+      assert.equal((messages[messages.length - 1] as any).content, reason, sessionId);
+      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, `${sessionId}: no active run`);
+      assert.equal((agent as any).runRevisionClaims.size, 0, `${sessionId}: no claim`);
+      assert.equal((agent as any).sessionModelBindings.has(sessionId), false, `${sessionId}: nothing bound`);
+    }
+  });
+
+  await runCase(
+    "a bindable profile starts the run: active run registered while it runs, no error event from the binding step",
+    async () => {
+      agent.updateSettings(settingsWith([profileOf()], [item({ capabilities: { imageInput: "forbidden" } })]));
+      const sessionId = "run-ok";
+      harness.uiHistory.recordEvent(sessionId, { type: "user_input", content: "hello", messageId: "u-ok" } as any);
+      harness.events.length = 0;
+      const stop = new Error("stop after binding");
+      let activeWhileRunning: unknown;
+      const original = (agent as any).graph;
+      (agent as any).graph = {
+        invoke: async () => {
+          activeWhileRunning = (agent as any).activeAgentRunIdsBySession.get(sessionId);
+          throw stop;
+        },
+        // the failed run saves what its checkpoint holds: nothing here
+        getState: async () => ({ values: { messages: [] } }),
+      };
+      const { error: originalError, warn: originalWarn } = console;
+      const logged: unknown[][] = [];
+      const warned: unknown[][] = [];
+      console.error = (...args: unknown[]) => {
+        logged.push(args);
+      };
+      console.warn = (...args: unknown[]) => {
+        warned.push(args);
+      };
+      try {
+        await assert.rejects(
+          agent.run(
+            { sessionId, lockedProfileId: "p", metadata: { agentRunId: "agent-run-ok" } },
+            "hello",
+            new AbortController().signal,
+          ),
+          (error: unknown) => error === stop,
+        );
+      } finally {
+        console.error = originalError;
+        console.warn = originalWarn;
+        (agent as any).graph = original;
+      }
+      assert.deepEqual(
+        logged.map(([line, error]) => [line, error]),
+        [[`[AgentService_v2] Run task failed (sessionId=${sessionId}):`, stop]],
+        "the run's failure is logged once",
+      );
+      assert.deepEqual(warned, [], "the failed run's checkpoint save does not fail");
+      assert.equal(activeWhileRunning, "agent-run-ok");
+      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, "the run's end removes it");
+      assert.deepEqual(
+        harness.events.map(({ event }: any) => event.message),
+        ["stop after binding"],
+        "only the run's own failure is reported, not the binding step",
+      );
+      const binding = (agent as any).sessionModelBindings.get(sessionId);
+      assert.equal(binding.profileId, "p");
+      assert.deepEqual(binding.readFileSupport, { image: false }, "the images switch decides");
+    },
+  );
 } finally {
   harness.cleanup();
 }

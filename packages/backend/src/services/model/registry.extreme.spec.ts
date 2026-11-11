@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_MODEL_MAX_TOKENS,
   MODEL_API_TYPES,
+  MODEL_CAPABILITY_NAMES,
   MODEL_CAPABILITY_STATES,
   MODEL_DIALECT_IDS,
+  MODEL_ROLES,
   modelCapabilityDefaults,
   normalizeModelCapabilityOverrides,
   resolveModelEndpoint,
   resolveProfileRoleModels,
-  resolvedModelCapability
+  resolvedModelCapability,
+  type ModelCapabilityStates,
+  type ModelRole
 } from '@gyshell/shared'
 import type { ModelDefinition, ModelProfile } from '../../types'
 import { capabilitySwitchesV8, withoutPreV8ModelFields } from '../settings/modelSettingsV8'
@@ -15,17 +20,8 @@ import { createBuiltinProviderRegistry } from './adapters'
 import { OPENAI_CHAT_ADAPTER_VERSION, OPENAI_CHAT_DESCRIPTOR, OPENAI_CHAT_REGISTRATION } from './adapters/openaiChat'
 import { CALL_SITE_SPECS, resolveCallPolicy } from './callPolicy'
 import { canonicalJson, deepFreeze, digestOf, secretRef } from './canonical'
+import type { CallSite, ProviderDescriptorV1, ProviderRegistrationV1 } from './contracts'
 import {
-  CAPABILITY_NAMES,
-  MODEL_ROLES,
-  type CallSite,
-  type CapabilityMap,
-  type ModelRole,
-  type ProviderDescriptorV1,
-  type ProviderRegistrationV1
-} from './contracts'
-import {
-  DEFAULT_CONTEXT_WINDOW,
   ModelTargetError,
   OPTIONAL_PROVIDER_REGISTRATION_METHODS,
   PROVIDER_REGISTRATION_METHODS,
@@ -91,8 +87,8 @@ const chatRegistry = (): ProviderRegistry => {
   return registry
 }
 
-const allCapabilities = (state: CapabilityMap[keyof CapabilityMap]): CapabilityMap =>
-  Object.fromEntries(CAPABILITY_NAMES.map((name) => [name, state])) as unknown as CapabilityMap
+const allCapabilities = (state: ModelCapabilityStates[keyof ModelCapabilityStates]): ModelCapabilityStates =>
+  Object.fromEntries(MODEL_CAPABILITY_NAMES.map((name) => [name, state])) as unknown as ModelCapabilityStates
 
 const testDescriptor = (overrides: Partial<ProviderDescriptorV1> = {}): ProviderDescriptorV1 => ({
   v: 1,
@@ -223,9 +219,9 @@ runCase('fingerprint changes with every identity field and ignores display-only 
 
 runCase('context window and output cap fall back exactly like the pre-boundary binding', () => {
   const registry = chatRegistry()
-  assert.equal(resolveTargetIdentity(item({ maxTokens: undefined as any }), registry).contextWindow, DEFAULT_CONTEXT_WINDOW)
-  assert.equal(resolveTargetIdentity(item({ maxTokens: 0 }), registry).contextWindow, DEFAULT_CONTEXT_WINDOW)
-  assert.equal(resolveTargetIdentity(item({ maxTokens: Number.NaN }), registry).contextWindow, DEFAULT_CONTEXT_WINDOW)
+  assert.equal(resolveTargetIdentity(item({ maxTokens: undefined as any }), registry).contextWindow, DEFAULT_MODEL_MAX_TOKENS)
+  assert.equal(resolveTargetIdentity(item({ maxTokens: 0 }), registry).contextWindow, DEFAULT_MODEL_MAX_TOKENS)
+  assert.equal(resolveTargetIdentity(item({ maxTokens: Number.NaN }), registry).contextWindow, DEFAULT_MODEL_MAX_TOKENS)
   assert.equal(resolveTargetIdentity(item({ maxTokens: 1 }), registry).contextWindow, 1)
   for (const bad of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2, '4096' as any]) {
     assert.equal('maxOutputTokens' in resolveTargetIdentity(item({ maxOutputTokens: bad }), registry), false, String(bad))
@@ -259,7 +255,7 @@ runCase('resolution fails closed instead of serving a definition through another
 runCase('capability precedence: user switch > API default; the reasoning section is carried, not a capability; removed fields are not read', () => {
   const defaults = OPENAI_CHAT_DESCRIPTOR.defaultCapabilities
   assert.deepEqual(resolveCapabilities(item(), defaults), defaults)
-  assert.deepEqual(Object.keys(defaults), [...CAPABILITY_NAMES])
+  assert.deepEqual(Object.keys(defaults), [...MODEL_CAPABILITY_NAMES])
   // 2.0.0 structured flags, stored probe results and removed switches are not read (settings normalization removed
   // them; the probe result became switches)
   const leftovers = [
@@ -286,7 +282,7 @@ runCase('capability precedence: user switch > API default; the reasoning section
   )
   assert.equal(overridden.imageInput, 'unknown')
   assert.equal(overridden.midHistorySystem, 'forbidden')
-  assert.deepEqual(Object.keys(overridden), [...CAPABILITY_NAMES], 'only current capabilities, in canonical order')
+  assert.deepEqual(Object.keys(overridden), [...MODEL_CAPABILITY_NAMES], 'only current capabilities, in canonical order')
   // whether a model thinks is its reasoning section (carried on the target in stored form), never a capability
   const registry = chatRegistry()
   const withSection = (reasoning: unknown) =>
@@ -710,7 +706,7 @@ export function randomProfileWorld(rand: () => number): { profile: ModelProfile;
  * are removed.
  */
 function upgraded(stored: StoredModelV2): ModelDefinition {
-  const switches = capabilitySwitchesV8(stored as unknown as Record<string, unknown>, normalizeModelCapabilityOverrides(stored.capabilities))
+  const switches = capabilitySwitchesV8(stored, normalizeModelCapabilityOverrides(stored.capabilities))
   const definition: ModelDefinition = { ...withoutPreV8ModelFields(stored), capabilities: switches }
   for (const field of ['structuredOutputMode', 'supportsStructuredOutput', 'supportsObjectToolChoice', 'profile']) {
     assert.equal(field in definition, false, field)
@@ -940,7 +936,7 @@ runCase('the settings window reads switches and role models as calls do: shared 
   for (let i = 0; i < 4000; i += 1) {
     const definitions = Array.from({ length: 1 + Math.floor(rand() * 4) }, (_, n) => {
       const capabilities: Record<string, string> = {}
-      for (const name of CAPABILITY_NAMES) {
+      for (const name of MODEL_CAPABILITY_NAMES) {
         if (rand() < 0.4) capabilities[name] = pick(MODEL_CAPABILITY_STATES)
       }
       return item({
@@ -958,7 +954,7 @@ runCase('the settings window reads switches and role models as calls do: shared 
       const target = resolveTargetIdentity(definition, registry)
       assert.equal(target.apiType, resolveModelEndpoint(definition).apiType, label)
       assert.equal(target.dialect, resolveModelEndpoint(definition).dialect, label)
-      for (const name of CAPABILITY_NAMES) {
+      for (const name of MODEL_CAPABILITY_NAMES) {
         // resolvedModelCapability is what the editor's switches and the image tags read
         assert.equal(target.capabilities[name], resolvedModelCapability(definition, name), `${label} ${definition.id} ${name}`)
       }

@@ -18,7 +18,7 @@ import {
   STREAM_TOOL_CALL_INTEGRITY_ERROR_KEY,
   rebuildResponseWithToolCalls,
   type CanonicalToolCall,
-} from "./streamed_tool_call_integrity";
+} from "../../llmCore/streamed_tool_call_integrity";
 
 /**
  * Silent loop guard for one main `model_request`.

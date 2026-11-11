@@ -3,6 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import {
+  writePrivateFileAtomic,
+  writePrivateFileAtomicSync,
+} from "./privateFileWrite";
 
 export interface PassChatTempExportInput {
   sessionId: string;
@@ -35,14 +39,12 @@ export class PassChatTempExportService {
     this.groupBySession = options?.groupBySession === true;
   }
 
+  // The file name is predictable, so whatever already sits at it (a symlink, a wider-mode file) is replaced, never
+  // written through (privateFileWrite.ts).
   async exportMarkdown(input: PassChatTempExportInput): Promise<string> {
     await this.ensurePrivateBaseDir();
     const filePath = this.buildFilePath(input);
-    await fs.writeFile(filePath, input.markdown, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    await this.chmodFileOwnerOnly(filePath);
+    await writePrivateFileAtomic(filePath, input.markdown);
     await this.cleanupIfNeeded();
     return filePath;
   }
@@ -50,11 +52,7 @@ export class PassChatTempExportService {
   exportMarkdownSync(input: PassChatTempExportInput): string {
     this.ensurePrivateBaseDirSync();
     const filePath = this.buildFilePath(input);
-    fsSync.writeFileSync(filePath, input.markdown, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    this.chmodFileOwnerOnlySync(filePath);
+    writePrivateFileAtomicSync(filePath, input.markdown);
     this.cleanupIfNeededSync();
     return filePath;
   }
@@ -207,22 +205,6 @@ export class PassChatTempExportService {
       fsSync.chmodSync(dirPath, 0o700);
     } catch {
       // Some filesystems do not support chmod; exported files are still written 0600 when supported.
-    }
-  }
-
-  private async chmodFileOwnerOnly(filePath: string): Promise<void> {
-    try {
-      await fs.chmod(filePath, 0o600);
-    } catch {
-      // Some filesystems do not support chmod; the file still lives in the OS temp directory.
-    }
-  }
-
-  private chmodFileOwnerOnlySync(filePath: string): void {
-    try {
-      fsSync.chmodSync(filePath, 0o600);
-    } catch {
-      // Some filesystems do not support chmod; the file still lives in the configured export directory.
     }
   }
 

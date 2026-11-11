@@ -1,17 +1,32 @@
 import type {
   BackendSettings,
   CommandPolicyMode,
+  ModelDefinition,
+  ModelProfile,
   WsGatewayAccess,
 } from "../../types";
-import { normalizeModelRequestParameters } from "@gyshell/shared";
+import {
+  DEFAULT_MODEL_MAX_TOKENS,
+  isModelApiType,
+  normalizeModelApiKey,
+  normalizeModelEndpointSettings,
+  normalizeModelReasoning,
+  normalizeModelRequestParameters,
+} from "@gyshell/shared";
 import { BUILTIN_TOOL_INFO } from "../AgentHelper/builtInToolMetadata";
 import {
   AGENT_RECURSION_LIMIT,
   normalizeAgentSettingState,
 } from "./agentSettings";
+import {
+  capabilitySwitchesV8,
+  migrateModelItemToV8,
+  normalizeModelProfileV8,
+  withoutPreV8ModelFields,
+} from "./modelSettingsV8";
 import { deepMerge, isObject } from "./objectMerge";
 
-export const BACKEND_SETTINGS_SCHEMA_VERSION = 6;
+export const BACKEND_SETTINGS_SCHEMA_VERSION = 8;
 
 /** Command Policy Mode for new installs (schema v6+). */
 const DEFAULT_COMMAND_POLICY_MODE: CommandPolicyMode = "smart";
@@ -102,26 +117,115 @@ function pickBackendSnapshot(raw: unknown): Partial<BackendSettings> {
   } as Partial<BackendSettings>;
 }
 
-function normalizeBackendSettings(settings: BackendSettings): BackendSettings {
-  const next = deepMerge(DEFAULT_BACKEND_SETTINGS, settings);
+/** Id of a list entry for a log line; never the entry itself (a model carries its API key). */
+function entryIdForLog(entry: unknown): string {
+  return isObject(entry) && typeof entry.id === "string"
+    ? JSON.stringify(entry.id)
+    : "(no id)";
+}
 
-  next.models.items = next.models.items.map((item) => ({
+function errorMessageForLog(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The entries of a stored model or profile list, each normalized on its own. A list that is not an array is empty
+ * and an entry that is not an object is dropped: neither can be a model or a profile. An entry whose normalization
+ * fails is kept as `fallback` makes it. Never throws, so one odd entry cannot cost the user the rest of the settings.
+ */
+function normalizeSettingsList<T>(
+  label: "model" | "profile",
+  list: unknown,
+  normalize: (entry: T) => T,
+  fallback: (entry: T) => T,
+): T[] {
+  if (list === undefined) return [];
+  if (!Array.isArray(list)) {
+    console.warn(
+      `[settings] The stored ${label} list is not a list (${typeof list}); it is read as empty.`,
+    );
+    return [];
+  }
+  const out: T[] = [];
+  for (const entry of list) {
+    if (!isObject(entry)) {
+      console.warn(
+        `[settings] Dropped a stored ${label} entry that is not an object (${entry === null ? "null" : typeof entry}).`,
+      );
+      continue;
+    }
+    try {
+      out.push(normalize(entry as T));
+    } catch (error) {
+      console.warn(
+        `[settings] Kept ${label} ${entryIdForLog(entry)} as stored; it could not be normalized: ${errorMessageForLog(error)}`,
+      );
+      out.push(fallback(entry as T));
+    }
+  }
+  return out;
+}
+
+function normalizeModelItem(item: ModelDefinition): ModelDefinition {
+  const endpoint = normalizeModelEndpointSettings(item);
+  const requestParameters = normalizeModelRequestParameters(
+    item.requestParameters,
+  );
+  return withoutPreV8ModelFields({
     ...item,
+    // the stored form of the key (whitespace around it removed), on every read and write, so a file written by any
+    // client or an older build is canonical after the next start. A key that cannot be sent is kept as entered (it
+    // is the user's data) and refused when a model is bound.
+    ...(typeof item.apiKey === "string"
+      ? { apiKey: normalizeModelApiKey(item.apiKey) }
+      : {}),
+    // v7 endpoint fields; invalid overrides are dropped so they resolve again.
+    ...endpoint,
+    // v8: every model has the image switch; pre-v8 probe results become switches (modelSettingsV8.ts).
+    capabilities: capabilitySwitchesV8(item, endpoint.capabilities),
+    // v8: the levels a reasoning model offers; invalid parts are dropped (absent = not a reasoning model).
+    reasoning: normalizeModelReasoning(item.reasoning, endpoint.apiType),
     maxTokens:
       typeof item.maxTokens === "number" && item.maxTokens > 0
         ? item.maxTokens
-        : 200000,
-    requestParameters: (() => {
-      const normalized = normalizeModelRequestParameters(item.requestParameters);
-      return Object.keys(normalized).length > 0 ? normalized : undefined;
-    })(),
-    structuredOutputMode:
-      item.structuredOutputMode === "on" || item.structuredOutputMode === "off"
-        ? item.structuredOutputMode
-        : "auto",
-    supportsStructuredOutput: item.supportsStructuredOutput === true,
-    supportsObjectToolChoice: item.supportsObjectToolChoice === true,
-  }));
+        : DEFAULT_MODEL_MAX_TOKENS,
+    requestParameters:
+      Object.keys(requestParameters).length > 0 ? requestParameters : undefined,
+  });
+}
+
+function normalizeBackendSettings(settings: BackendSettings): BackendSettings {
+  const next = deepMerge(DEFAULT_BACKEND_SETTINGS, settings);
+
+  const storedModels: Record<string, any> = isObject(next.models)
+    ? next.models
+    : {};
+  const items = normalizeSettingsList<ModelDefinition>(
+    "model",
+    storedModels.items,
+    normalizeModelItem,
+    withoutPreV8ModelFields,
+  );
+  const modelIds = new Set(
+    items
+      .map((item) => item.id)
+      .filter((id): id is string => typeof id === "string"),
+  );
+  next.models = {
+    ...storedModels,
+    items,
+    profiles: normalizeSettingsList<ModelProfile>(
+      "profile",
+      storedModels.profiles,
+      (profile) => normalizeModelProfileV8(profile, modelIds),
+      // composable keeps every role the profile names
+      (profile) => ({ ...profile, kind: "composable" }),
+    ),
+    activeProfileId:
+      typeof storedModels.activeProfileId === "string"
+        ? storedModels.activeProfileId
+        : "",
+  };
 
   const builtIn = { ...(next.tools?.builtIn ?? {}) };
   if (builtIn.send_char !== undefined && builtIn.write_stdin === undefined) {
@@ -278,6 +382,90 @@ function migrateBackendToV6(
   return next;
 }
 
+/**
+ * v7 (model layer v2)
+ * - Model definitions gain endpoint fields. apiType selects the wire API and endpoint of an item, and GyShell (not
+ *   the client library) picks the transport for it. Before v7 every item was served by Chat Completions
+ *   (POST {baseUrl}/chat/completions), so this step writes apiType 'openai-chat' on every existing item that has no
+ *   valid apiType. Upgraded items keep their endpoint, including model names that LangChain would route to the
+ *   Responses API on its own.
+ * - A valid apiType on a pre-v7 file is kept: no pre-v7 build ever wrote the field, but a pre-v7 build that reads a
+ *   v7 file keeps the fields it does not know and stores the file as v6. Without this, a downgrade and upgrade
+ *   would silently move an Anthropic or Responses item back to Chat Completions. Any other value is replaced.
+ *   The step writes 'openai-chat' itself instead of leaving it to normalizeBackendSettings: what a pre-v7 item meant
+ *   is fixed, while the normalization default belongs to the current schema.
+ * - Optional provider/dialect overrides (absent = resolved from apiType + baseUrl), maxOutputTokens and capability
+ *   overrides start absent; values kept through such a round trip are validated like any other.
+ * - normalizeBackendSettings validates those fields on every read and write; an item written later without an
+ *   apiType (by a client that predates v7) gets 'openai-chat' there.
+ */
+function migrateBackendToV7(
+  settings: Partial<BackendSettings>,
+): Partial<BackendSettings> {
+  const next: Partial<BackendSettings> = {
+    ...(settings as any),
+    schemaVersion: 7,
+  };
+  const models = settings.models;
+  if (models && Array.isArray(models.items)) {
+    next.models = {
+      ...models,
+      items: models.items.map((item) =>
+        isObject(item)
+          ? {
+              ...item,
+              apiType: isModelApiType(item.apiType)
+                ? item.apiType
+                : "openai-chat",
+            }
+          : item,
+      ),
+    };
+  }
+  return next;
+}
+
+/**
+ * v8 (model flow)
+ * - Raw reasoning request parameters become the model's reasoning section (one level, the same value), but only
+ *   when the converted model sends the same reasoning fields (a Responses model at a level whose request parameters
+ *   set no summary also asks for one on chat turns and the thinking pass): any other form stays raw and is sent as
+ *   before.
+ * - Capability names of development v7 files that v8 does not store (thinking, JSON-schema output, forced tool,
+ *   sampling, reasoning summary) go.
+ * - normalizeBackendSettings does the rest on every read and write, because old-shaped models and profiles can also
+ *   arrive later (a raw settings write, an older client, the env bootstrap, a file a pre-v8 build stored again):
+ *   probe results become the image and reasoning-replay switches, the structured-output and probe fields are deleted (a
+ *   merge cannot delete them, it skips undefined), and each profile gets its kind (modelSettingsV8.ts).
+ * - Each model is converted on its own and the step never throws: one it cannot convert is kept as stored.
+ */
+function migrateBackendToV8(
+  settings: Partial<BackendSettings>,
+): Partial<BackendSettings> {
+  const next: Partial<BackendSettings> = {
+    ...(settings as any),
+    schemaVersion: 8,
+  };
+  const models = settings.models;
+  if (isObject(models) && Array.isArray(models.items)) {
+    next.models = {
+      ...models,
+      items: models.items.map((item) => {
+        if (!isObject(item)) return item;
+        try {
+          return migrateModelItemToV8(item);
+        } catch (error) {
+          console.warn(
+            `[settings] Kept model ${entryIdForLog(item)} as stored; it could not be upgraded to v8: ${errorMessageForLog(error)}`,
+          );
+          return item;
+        }
+      }),
+    };
+  }
+  return next;
+}
+
 export function migrateBackendSettings(
   raw: unknown,
   legacyRaw?: unknown,
@@ -324,6 +512,12 @@ export function migrateBackendSettings(
         isUpgrade ? { storedCommandPolicyMode } : null,
       ) as any,
     );
+  }
+  if (fromVersion < 7) {
+    merged = deepMerge(merged, migrateBackendToV7(merged as any) as any);
+  }
+  if (fromVersion < 8) {
+    merged = deepMerge(merged, migrateBackendToV8(merged as any) as any);
   }
 
   return normalizeBackendSettings(merged);

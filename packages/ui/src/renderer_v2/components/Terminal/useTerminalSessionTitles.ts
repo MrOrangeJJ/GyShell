@@ -7,6 +7,29 @@ import {
 
 export interface TerminalSessionTitleState extends TerminalSessionTitleMaps {}
 
+/**
+ * Titles of the stored chat sessions by id, or null when there are none to load.
+ * The panel can mount before the main process registers `session:list` (that happens in its
+ * history startup task), so this waits for the same startup barrier as `AppStore.bootstrap`.
+ */
+export const loadHistoricalSessionTitles = async (): Promise<Record<
+  string,
+  string
+> | null> => {
+  if (typeof window.gyshell.agent.listSessionSummaries !== "function") {
+    return null;
+  }
+  const startup = await window.gyshell.historyMigration.waitUntilSettled();
+  if (startup.status === "error") return null;
+  const summaries = await window.gyshell.agent.listSessionSummaries();
+  if (!Array.isArray(summaries)) return null;
+  const titleMap: Record<string, string> = {};
+  for (const item of summaries) {
+    if (item?.id && item?.title) titleMap[item.id] = item.title;
+  }
+  return titleMap;
+};
+
 /** Loads historical titles once and overlays live Chat tabs on every render. */
 export const useTerminalSessionTitles = (
   activeSessions: readonly TerminalSessionTitleEntry[],
@@ -25,16 +48,8 @@ export const useTerminalSessionTitles = (
     let cancelled = false;
     const loadSessionSummaries = async (): Promise<void> => {
       try {
-        if (typeof window.gyshell.agent.listSessionSummaries !== "function") {
-          return;
-        }
-        const summaries = await window.gyshell.agent.listSessionSummaries();
-        if (cancelled || !Array.isArray(summaries)) return;
-        const titleMap: Record<string, string> = {};
-        for (const item of summaries) {
-          if (item?.id && item?.title) titleMap[item.id] = item.title;
-        }
-        if (!cancelled) {
+        const titleMap = await loadHistoricalSessionTitles();
+        if (!cancelled && titleMap) {
           setHistoricalTitles((previous) => ({ ...previous, ...titleMap }));
         }
       } catch (error) {

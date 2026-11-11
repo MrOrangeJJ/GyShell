@@ -14,8 +14,12 @@ import type { SkillInfo, CreateSkillResult } from "./SkillService";
 import type { McpServerSummary } from "./McpToolService";
 import type { MemorySnapshot } from "../memory/FileMemoryStore";
 import type { StartTaskInput, StartTaskMode } from "./Gateway/types";
-import type { StoredChatSession } from "./ChatHistoryService";
-import type { ChatSessionSummaryRecord } from "./history/historyTypes";
+import type {
+  ChatSessionMergeOptions,
+  ChatSessionRewriteOptions,
+  ChatSessionSummaryRecord,
+  StoredChatSessionRecord,
+} from "./history/historyTypes";
 import type {
   RunBackgroundExecCommandCompleter,
   RunBackgroundExecCommandRegistrar,
@@ -28,6 +32,7 @@ import type {
   UnfinishedRunBackgroundFileTransferProvider,
   UnfinishedRunBackgroundExecCommandProvider,
 } from "./AgentHelper/queuedInsertions";
+import type { NativeSidecarRecord } from "./model/nativeSidecar";
 
 export interface ISettingsRuntime {
   getSettings(): BackendSettings;
@@ -35,20 +40,37 @@ export interface ISettingsRuntime {
 }
 
 export interface IChatHistoryRuntime {
-  saveSession(session: ChatSession): void;
+  /** Authoritative rewrite; options.expectedRevision fences it (see loadSessionSnapshot; null: must not exist). */
+  saveSession(
+    session: ChatSession,
+    options?: ChatSessionRewriteOptions,
+  ): void;
+  /** The session and the revision it was read at, for a fenced rewrite. */
+  loadSessionSnapshot(
+    sessionId: string,
+  ): { session: ChatSession; revision: number } | null;
+  /** Starts and returns a new transcript revision for the session (a run's writer epoch). */
+  claimSessionRevision(sessionId: string): number;
+  /** options: the run's write fence and the native records of the messages being written (one transaction). */
   saveRuntimeSession(
     session: ChatSession,
     rawSession?: ChatSession,
+    options?: ChatSessionMergeOptions,
   ): void;
+  /** Stored native sidecars of some messages (validated on read; `invalid` counts skipped records). */
+  loadNativeSidecars(
+    sessionId: string,
+    messageIds?: readonly string[],
+  ): { records: NativeSidecarRecord[]; invalid: number };
   loadSession(sessionId: string): ChatSession | null;
   loadRuntimeSession(sessionId: string): ChatSession | null;
-  getAllSessions(): StoredChatSession[];
+  getAllSessions(): StoredChatSessionRecord[];
   getAllSessionSummaries(): ChatSessionSummaryRecord[];
   getSessionSummary(sessionId: string): ChatSessionSummaryRecord | null;
   deleteSession(sessionId: string): void;
   deleteSessions(sessionIds: string[]): void;
   renameSession(sessionId: string, newTitle: string): void;
-  exportSession(sessionId: string): StoredChatSession | null;
+  exportSession(sessionId: string): StoredChatSessionRecord | null;
 }
 
 export interface ICommandPolicyRuntime {
@@ -181,14 +203,14 @@ export interface IAgentRuntime {
   ): Promise<void>;
   isAbortError(error: unknown): boolean;
   releaseSessionModelBinding(sessionId: string): void;
-  listStoredChatSessions(): StoredChatSession[];
+  listStoredChatSessions(): StoredChatSessionRecord[];
   listStoredChatSessionSummaries(): ChatSessionSummaryRecord[];
   getStoredChatSessionSummary(sessionId: string): ChatSessionSummaryRecord | null;
   loadChatSession(sessionId: string): ChatSession | null;
   deleteChatSession(sessionId: string): void;
   deleteChatSessions(sessionIds: string[]): void;
   renameChatSession(sessionId: string, newTitle: string): void;
-  exportChatSession(sessionId: string): StoredChatSession | null;
+  exportChatSession(sessionId: string): StoredChatSessionRecord | null;
   rollbackToMessage(
     sessionId: string,
     messageId: string,

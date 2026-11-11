@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import type { CapabilityMap, TargetIdentity } from './contracts'
+import type { ModelCapabilityStates } from '@gyshell/shared'
+import type { TargetIdentity } from './contracts'
 import {
   MAX_SIDECAR_PAYLOAD_BYTES,
   SIDECAR_SCHEMA_VERSION,
@@ -30,7 +31,7 @@ const SIGNATURE = 'SIG-SENTINEL-EqQBCkgIBhAB'
 const REDACTED_DATA = 'REDACTED-SENTINEL-EmwKAhgB'
 const DETAILS_ENC = 'DETAILS-ENC-SENTINEL'
 
-const capabilities = (replay: CapabilityMap['nativeReasoningReplay']): CapabilityMap => ({
+const capabilities = (replay: ModelCapabilityStates['nativeReasoningReplay']): ModelCapabilityStates => ({
   imageInput: 'unknown',
   midHistorySystem: 'forbidden',
   nativeReasoningReplay: replay

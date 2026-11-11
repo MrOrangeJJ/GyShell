@@ -14,7 +14,7 @@ import { HistorySqliteStore } from "../../history/HistorySqliteStore";
 import { LOOP_GUARD_INPUT_TAG } from "../prompts";
 import { isEphemeral } from "./common";
 import { ResponseLoopMonitor } from "./loop_guard";
-import { STREAM_TOOL_CALL_INTEGRITY_ERROR_KEY } from "./streamed_tool_call_integrity";
+import { STREAM_TOOL_CALL_INTEGRITY_ERROR_KEY } from "../../llmCore/streamed_tool_call_integrity";
 import { createFakeSessionModelBinding } from "../../model/testing";
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {

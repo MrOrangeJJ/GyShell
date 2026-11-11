@@ -26,13 +26,13 @@ import {
   prepareModelInputMessagesForInvocation,
 } from "./AgentHelper/utils/model_messages";
 import { buildDeterministicCompactionDigest } from "./AgentHelper/utils/deterministic_compaction_digest";
+import { isCompactionPlanWithinBudget } from "./AgentHelper/utils/compaction_plan";
 import { sanitizeCompressionAfterRollback } from "./AgentHelper/utils/history_compression_maintenance";
-import {
-  invokeWithRetry,
-  isContextWindowExceededError,
-} from "./AgentHelper/utils/runtime";
+import { invokeWithRetry } from "./AgentHelper/utils/runtime";
+import { isContextWindowExceededError } from "./llmCore/error_predicates";
 import { MAX_LINE_LENGTH, readTextFile } from "./AgentHelper/tools/read_tools";
 import { HistorySqliteStore } from "./history/HistorySqliteStore";
+import type { ModelRole } from "@gyshell/shared";
 import type { ModelDefinition } from "../types";
 import { createBuiltinProviderRegistry } from "./model/adapters";
 import {
@@ -41,7 +41,7 @@ import {
   type ModelRoleBinding,
   type RoleEfforts,
 } from "./model/callGate";
-import type { ModelRole, TargetIdentity } from "./model/contracts";
+import type { TargetIdentity } from "./model/contracts";
 import {
   SIDECAR_SCHEMA_VERSION,
   computeReplayKey,
@@ -1641,45 +1641,40 @@ await runCase(
 await runCase(
   "a cut's fit counts the memory message that compaction carries across it",
   () => {
-    const { agent, cleanup } = createAgentHarness();
-    try {
-      // 100k window: 90k usable, 15k summary reserve; the memory and the first a-1 are 40k tokens each
-      const memory = createGlobalMemoryMessage(
-        { text: "M".repeat(160_000), digest: "memory-digest" },
-        "memory-1",
-      );
-      const before: BaseMessage[] = [
-        new SystemMessage("system"),
-        makeUser("u-0", "zero"),
-        makeAssistant("a-0", "zero"),
-        memory,
-        makeUser("u-1", "first"),
-        makeAssistant("a-1", "A".repeat(160_000)),
-      ];
-      // the memory before the cut is carried after the summary: 40k + 40k + 15k overflows
-      assert.equal((agent as any).isCompactionPlanWithinBudget(before, 4, 100_000), false);
-      assert.equal(
-        (agent as any).isCompactionPlanWithinBudget(
-          before.filter((message) => message !== memory),
-          3,
-          100_000,
-        ),
-        true,
-        "control: no memory",
-      );
-      // a memory message after the cut is counted once: 40k + 25k + 15k fits
-      const after: BaseMessage[] = [
-        new SystemMessage("system"),
-        makeUser("u-0", "zero"),
-        makeAssistant("a-0", "zero"),
-        makeUser("u-1", "first"),
-        memory,
-        makeAssistant("a-1", "A".repeat(100_000)),
-      ];
-      assert.equal((agent as any).isCompactionPlanWithinBudget(after, 3, 100_000), true);
-    } finally {
-      cleanup();
-    }
+    // 100k window: 90k usable, 15k summary reserve; the memory and the first a-1 are 40k tokens each
+    const memory = createGlobalMemoryMessage(
+      { text: "M".repeat(160_000), digest: "memory-digest" },
+      "memory-1",
+    );
+    const before: BaseMessage[] = [
+      new SystemMessage("system"),
+      makeUser("u-0", "zero"),
+      makeAssistant("a-0", "zero"),
+      memory,
+      makeUser("u-1", "first"),
+      makeAssistant("a-1", "A".repeat(160_000)),
+    ];
+    // the memory before the cut is carried after the summary: 40k + 40k + 15k overflows
+    assert.equal(isCompactionPlanWithinBudget(before, 4, 100_000), false);
+    assert.equal(
+      isCompactionPlanWithinBudget(
+        before.filter((message) => message !== memory),
+        3,
+        100_000,
+      ),
+      true,
+      "control: no memory",
+    );
+    // a memory message after the cut is counted once: 40k + 25k + 15k fits
+    const after: BaseMessage[] = [
+      new SystemMessage("system"),
+      makeUser("u-0", "zero"),
+      makeAssistant("a-0", "zero"),
+      makeUser("u-1", "first"),
+      memory,
+      makeAssistant("a-1", "A".repeat(100_000)),
+    ];
+    assert.equal(isCompactionPlanWithinBudget(after, 3, 100_000), true);
   },
 );
 

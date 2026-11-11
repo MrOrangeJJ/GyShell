@@ -20,20 +20,19 @@ import {
 } from "../../../backend/src/services/FileSystemService";
 import type { FileTransferService } from "../../../backend/src/services/FileTransferService";
 import type { AgentService_v2 } from "../../../backend/src/services/AgentService_v2";
-import type {
-  UIHistoryService,
-  HistoryExportMode,
-} from "../../../backend/src/services/UIHistoryService";
+import type { UIHistoryService } from "../../../backend/src/services/UIHistoryService";
+import type { HistoryExportMode } from "../../../backend/src/services/history/historyExport";
+import { writePrivateFileAtomic } from "../../../backend/src/services/privateFileWrite";
 import type { CommandPolicyService } from "../../../backend/src/services/CommandPolicy/CommandPolicyService";
 import type { ImageAttachmentService } from "../../../backend/src/services/ImageAttachmentService";
 import type { SkillService } from "../../../backend/src/services/SkillService";
 import type { MemoryService } from "../../../backend/src/services/MemoryService";
 import type { SettingsService } from "../../../backend/src/services/SettingsService";
-import type { ModelCapabilityService } from "../../../backend/src/services/ModelCapabilityService";
 import type { McpToolService } from "../../../backend/src/services/McpToolService";
 import type { VersionService } from "../../../backend/src/services/VersionService";
 import type { TerminalCommandDraftService } from "../../../backend/src/services/TerminalCommandDraftService";
 import type { AgentSettingProfileService } from "../../../backend/src/services/AgentSettingProfileService";
+import { parseModelSettingsChange } from "@gyshell/shared";
 import {
   assertSettingsPatchDoesNotEnableExperimentalTools,
   isExperimentalToolConfirmationRequired,
@@ -108,7 +107,6 @@ export class ElectronGatewayIpcAdapter {
     private memoryService: MemoryService,
     private settingsService: SettingsService,
     private uiSettingsStore: UiSettingsStore,
-    private modelCapabilityService: ModelCapabilityService,
     private mcpToolService: McpToolService,
     private themeStore: ThemeConfigStore,
     private versionService: VersionService,
@@ -368,11 +366,10 @@ export class ElectronGatewayIpcAdapter {
         mode: HistoryExportMode = "detailed",
       ) => {
         await this.gateway.waitForRunCompletion(sessionId);
-        const backendSession = this.agentService.exportChatSession(sessionId);
-        if (!backendSession) {
+        const exported = this.agentService.exportHistory(sessionId, mode);
+        if (!exported) {
           throw new Error(`Session with ID ${sessionId} not found`);
         }
-        const uiSession = this.uiHistoryService.getSession(sessionId);
 
         const safeFileBaseName = (input: string): string => {
           const raw = String(input || "").trim();
@@ -390,11 +387,9 @@ export class ElectronGatewayIpcAdapter {
         };
 
         const { dialog } = require("electron");
-        const baseName = safeFileBaseName(
-          uiSession?.title || backendSession.title,
-        );
+        const baseName = safeFileBaseName(exported.title);
         const ts = formatTimestamp(new Date());
-        const isSimple = mode === "simple";
+        const isSimple = exported.mode === "simple";
         const { filePath } = await dialog.showSaveDialog({
           title: isSimple
             ? "Export Conversation (Markdown)"
@@ -414,32 +409,13 @@ export class ElectronGatewayIpcAdapter {
         });
 
         if (filePath) {
-          const fs = require("fs");
-          if (isSimple) {
-            const markdown = this.uiHistoryService.toReadableMarkdown(
-              uiSession?.messages || [],
-              uiSession?.title || backendSession.title,
-            );
-            await fs.promises.writeFile(filePath, markdown, "utf8");
-          } else {
-            const historyToExport = {
-              sessionId: backendSession.id,
-              title: uiSession?.title || backendSession.title,
-              lastCheckpointOffset: backendSession.lastCheckpointOffset,
-              createdAt: new Date(backendSession.createdAt).toISOString(),
-              updatedAt: new Date(backendSession.updatedAt).toISOString(),
-              frontendMessages: uiSession?.messages || [],
-              backendMessages: backendSession.messages.map((msg: any) => ({
-                messageId: msg.id,
-                messageType: msg.type,
-                messageData: msg.data,
-              })),
-            };
-            await fs.promises.writeFile(
-              filePath,
-              JSON.stringify(historyToExport, null, 2),
-            );
-          }
+          // a symlink or a wider-mode file at the chosen path is replaced, never written through
+          await writePrivateFileAtomic(
+            filePath,
+            exported.mode === "simple"
+              ? exported.content
+              : JSON.stringify(exported, null, 2),
+          );
         }
       },
     );
@@ -738,6 +714,13 @@ export class ElectronGatewayIpcAdapter {
       );
     });
 
+    // one change to the model settings, applied to the stored settings in the settings queue
+    ipcMain.handle("settings:changeModels", async (_: any, value: unknown) => {
+      const change = parseModelSettingsChange(value);
+      if (!change) throw new Error("Invalid model settings change");
+      await this.agentSettingProfileService.changeModelSettings(change);
+    });
+
     ipcMain.on("settings:setSync", (event: any, settings: any) => {
       try {
         const patch = normalizeSyncSettingsPatch(settings);
@@ -798,10 +781,6 @@ export class ElectronGatewayIpcAdapter {
     ipcMain.handle("ui-settings:set", async (_: any, settings: any) => {
       this.uiSettingsStore.setSettings(settings);
       this.updateWindowsThemeIfNeeded();
-    });
-
-    ipcMain.handle("models:probe", async (_evt: any, model: any) => {
-      return await this.modelCapabilityService.probe(model);
     });
 
     ipcMain.handle("settings:openCommandPolicyFile", async () => {

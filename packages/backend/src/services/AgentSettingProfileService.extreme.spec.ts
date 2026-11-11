@@ -2,9 +2,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ModelSettingsChangeRefusedError } from '@gyshell/shared'
 import type { BackendSettings } from '../types'
 import { NodeSettingsService } from '../adapters/node/NodeSettingsService'
-import { AgentSettingProfileService } from './AgentSettingProfileService'
+import {
+  AgentSettingProfileService,
+  SETTINGS_PATCH_MODELS_REFUSED,
+} from './AgentSettingProfileService'
 import { migrateBackendSettings } from './settings/migrations'
 import { createModelProfileBridge } from './settings/modelProfileBridge'
 import { deepMerge } from './settings/objectMerge'
@@ -710,10 +714,10 @@ const run = async (): Promise<void> => {
           ...harness.settingsService.getSettings().experimental!,
           firstTurnThinkingModelEnabled: true,
         },
-        models: {
-          ...harness.settingsService.getSettings().models,
-          activeProfileId: 'profile-deep',
-        },
+      })
+      await harness.service.changeModelSettings({
+        type: 'setActiveProfile',
+        id: 'profile-deep',
       })
       await harness.service.setBuiltInToolEnabled('exec_command', false)
       await harness.service.setMcpToolEnabled('search', false)
@@ -776,7 +780,7 @@ const run = async (): Promise<void> => {
       )
       assertEqual(
         harness.activeProfileSnapshotChangedCount,
-        6,
+        7,
         'each supported mutation should publish the refreshed profile snapshot',
       )
     },
@@ -1106,6 +1110,42 @@ const run = async (): Promise<void> => {
   )
 
   await runCase(
+    'a settings patch naming the model settings is refused before anything runs or is written: they change only one named change at a time',
+    async () => {
+      const harness = createHarness()
+      const before = JSON.stringify(harness.settingsService.getSettings())
+      const changes = harness.settingsChangedCount
+      let beforeCommitRan = false
+      const patches: Array<Record<string, unknown>> = [
+        { models: { ...harness.settingsService.getSettings().models, activeProfileId: 'profile-deep' } },
+        { commandPolicyMode: 'safe', models: { activeProfileId: 'profile-deep' } },
+        { models: undefined },
+        { models: null },
+        { models: {} },
+      ]
+      for (const patch of patches) {
+        const refusal = await harness.service
+          .applySettingsPatch(patch as never, async () => {
+            beforeCommitRan = true
+          })
+          .then(
+            () => 'applied',
+            // a refusal, as the gateway reports it to a client (a bad request)
+            (error: unknown) => (error instanceof ModelSettingsChangeRefusedError ? error.message : String(error)),
+          )
+        assertEqual(refusal, SETTINGS_PATCH_MODELS_REFUSED, `refused: ${JSON.stringify(patch)}`)
+      }
+      assertEqual(/settings:changeModels/.test(SETTINGS_PATCH_MODELS_REFUSED), true, 'the refusal names the method to use')
+      assertEqual(beforeCommitRan, false, 'nothing of the patch runs (the gateway policy of a desktop patch applies there)')
+      assertEqual(JSON.stringify(harness.settingsService.getSettings()), before, 'nothing is written, not even the other keys')
+      assertEqual(harness.settingsChangedCount, changes, 'nothing reaches the running agent')
+      // a patch without the key is applied as before, and the queue goes on
+      await harness.service.applySettingsPatch({ commandPolicyMode: 'safe' })
+      assertEqual(harness.settingsService.getSettings().commandPolicyMode, 'safe', 'other patches still apply')
+    },
+  )
+
+  await runCase(
     'a model settings change applies to what is stored when it runs, in the settings queue; the profile bridge chooses a profile the same way',
     async () => {
       const harness = createHarness()
@@ -1202,8 +1242,8 @@ const run = async (): Promise<void> => {
       assertEqual(stored().activeProfileId, 'profile-deep', 'the next change still runs')
       await assertRejects(
         () => bridge.setActiveProfile('profile-missing'),
-        /Profile not found: profile-missing/,
-        'the bridge refuses a profile that does not exist',
+        /^Unknown model profile: profile-missing$/,
+        'the bridge refuses a profile that does not exist (the change itself refuses it)',
       )
       assertEqual(stored().activeProfileId, 'profile-deep', 'and changes nothing')
     },
@@ -1306,7 +1346,7 @@ const run = async (): Promise<void> => {
       const count = harness.settingsChangedCount
       await assertRejects(
         () => bridge.setProfileEffort('profile-missing', 'main', 'low'),
-        /^Profile not found: profile-missing$/,
+        /^Unknown model profile: profile-missing$/,
         'an unknown profile',
       )
       await assertRejects(
@@ -1396,7 +1436,7 @@ const run = async (): Promise<void> => {
   )
 
   await runCase(
-    'every stored model settings change is announced once to every window and client, also with no Agent Setting profile active; a refused one is not',
+    'every stored model settings change calls onModelSettingsChanged once (which sends the stored settings to every window and client), also with no Agent Setting profile active; a refused one calls nothing',
     async () => {
       const harness = createHarness()
       const bridge = createModelProfileBridge({
@@ -1442,14 +1482,15 @@ const run = async (): Promise<void> => {
       assertEqual(said[3].storedThen, said[3].announced, 'made after it is stored')
 
       const count = said.length
-      await assertRejects(() => bridge.setProfileEffort('profile-missing', 'main', 'low'), /Profile not found/, 'unknown profile')
+      await assertRejects(() => bridge.setProfileEffort('profile-missing', 'main', 'low'), /Unknown model profile/, 'unknown profile')
       await assertRejects(() => bridge.setProfileEffort('profile-fast', 'main', 'low'), /has no effort levels/, 'no levels')
       await assertRejects(() => bridge.setProfileEffort('profile-think', 'action', 'low'), /is global/, 'global, not main')
       await assertRejects(() => bridge.setProfileEffort('profile-think', 'main', 'bogus' as never), /Unknown reasoning effort/, 'unknown level')
-      await assertRejects(() => bridge.setActiveProfile('profile-missing'), /Profile not found/, 'unknown active profile')
+      await assertRejects(() => bridge.setActiveProfile('profile-missing'), /Unknown model profile/, 'unknown active profile')
       assertEqual(said.length, count, 'a refused change announces nothing')
 
-      // with an Agent Setting profile active the snapshot path announces too: the same stored settings, twice
+      // with an Agent Setting profile active the snapshot callback runs too; both runtimes send the stored settings for
+      // each, so windows and clients get the same settings twice
       await harness.service.saveCurrent()
       const snapshots = harness.activeProfileSnapshotChangedCount
       await bridge.setProfileEffort('profile-think', 'main', 'off')
@@ -1508,6 +1549,13 @@ const run = async (): Promise<void> => {
         for (const forbidden of ['setActiveProfile', 'getSettings', 'setSettings', 'applySettingsPatch', 'probeModel']) {
           assertEqual(bridge.includes(forbidden), false, `${label}: no ${forbidden} of its own`)
         }
+        // a remote client changes the model settings with the same named change (WebSocket settings:changeModels)
+        const settingsBridge = section(source(relative), 'settingsBridge: {', 'commandPolicyBridge: {', `${label} settings bridge`)
+        assertEqual(
+          /\bchangeModels: \(change\) =>\s+agentSettingProfileService\.changeModelSettings\(change\),/.test(settingsBridge),
+          true,
+          `${label}: settings:changeModels reaches changeModelSettings`,
+        )
         // a stored model change goes to every window and client as the settings they already apply
         const options = section(source(relative), 'new AgentSettingProfileService({', '});', `${label} settings service`)
         assertEqual(

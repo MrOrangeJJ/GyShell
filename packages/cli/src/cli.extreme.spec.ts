@@ -658,6 +658,107 @@ await runCase(
   },
 );
 
+await runCase(
+  "settings change-models sends one change and answers with the stored settings, credentials redacted",
+  async () => {
+    const client = new FakeClient();
+    client.responses.set("settings:changeModels", {
+      models: {
+        items: [{ id: "m", name: "M", apiKey: "sk-secret" }],
+        profiles: [],
+        activeProfileId: "",
+      },
+    });
+    const change = {
+      type: "upsertModel",
+      model: { id: "m", name: "M", apiKey: "sk-secret" },
+    };
+    const result = await executeCommand(
+      args(["settings", "change-models", "--json", JSON.stringify(change)]),
+      client,
+      io().io,
+    );
+    assert.deepEqual(client.calls, [
+      { method: "settings:changeModels", params: { change } },
+    ]);
+    assert.deepEqual(result, {
+      command: "settings.change-models",
+      data: {
+        models: {
+          items: [{ id: "m", name: "M", apiKey: "[REDACTED]" }],
+          profiles: [],
+          activeProfileId: "",
+        },
+      },
+    });
+    const fromStdin = new FakeClient();
+    await executeCommand(
+      args(["settings", "change-models", "--stdin"]),
+      fromStdin,
+      io(JSON.stringify({ type: "setActiveProfile", id: "p" })).io,
+    );
+    assert.deepEqual(fromStdin.calls, [
+      {
+        method: "settings:changeModels",
+        params: { change: { type: "setActiveProfile", id: "p" } },
+      },
+    ]);
+    assert.throws(
+      () => validateCommand(args(["settings", "change-models", "--params", "{}"])),
+      /Unknown option\(s\): --params\./,
+    );
+    // input mistakes are usage errors before any connection
+    assert.throws(
+      () => validateCommand(args(["settings", "change-models"])),
+      /Model settings change is required\./,
+    );
+    assert.throws(
+      () => validateCommand(args(["settings", "change-models", "--json", "{}", "--stdin"])),
+      /Model settings change must come from exactly one input source\./,
+    );
+    assert.throws(
+      () => validateCommand(args(["settings", "change-models", "--json", "[]"])),
+      /Model settings change must be a JSON object\./,
+    );
+  },
+);
+
+await runCase(
+  "JSON that does not parse is a usage error that never quotes it (it may hold an API key)",
+  async () => {
+    const broken = '{"type":"upsertModel","model":{"id":"m","apiKey":sk-live-SECRET123}}';
+    let parseMessage = "";
+    try {
+      JSON.parse(broken);
+    } catch (error) {
+      parseMessage = (error as Error).message;
+    }
+    assert.ok(parseMessage.includes("sk-live"), "positive control: the JSON error quotes the input");
+    const quoted = /sk-live|SECRET/;
+    for (const argv of [
+      ["settings", "change-models", "--json", broken],
+      ["settings", "set", "--json", broken],
+      ["rpc", "settings:changeModels", "--params", broken],
+    ]) {
+      assert.throws(
+        () => validateCommand(args(argv)),
+        (error: Error) => /must be valid JSON\./.test(error.message) && !quoted.test(error.message),
+        argv.join(" "),
+      );
+    }
+    const client = new FakeClient();
+    await assert.rejects(
+      executeCommand(args(["settings", "change-models", "--stdin"]), client, io(broken).io),
+      (error: Error) => /^Model settings change must be valid JSON\.$/.test(error.message),
+    );
+    await assert.rejects(
+      executeCommand(args(["settings", "change-models", "--stdin"]), client, io('{"type":1 "id":2}').io),
+      (error: Error) => error.message === "Model settings change must be valid JSON (the first error is at position 10).",
+    );
+    assert.deepEqual(client.calls, []);
+  },
+);
+
 await runCase("settings output redacts nested credentials by default", () => {
   assert.deepEqual(
     redactSecrets({

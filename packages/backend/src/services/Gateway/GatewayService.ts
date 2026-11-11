@@ -90,7 +90,15 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
   > = new Map();
   private runStateListeners: Set<GatewayRunStateListener> = new Set();
   private registeredRendererSessionOwners: Map<string, Set<string>> = new Map();
+  /** Tombstones: chats a delete here started (still in flight, or finished). A tombstoned chat admits no run. */
   private deletedSessionIds: Set<string> = new Set();
+  /** Deletes of each chat started here and not ended yet: the chat stays tombstoned while any is in flight. */
+  private deletesInFlightBySessionId: Map<string, number> = new Map();
+  /**
+   * Chats a delete here finished: a delete of one that fails afterwards does not take its tombstone back, and their
+   * events are dropped (recorded, they would store a UI history again).
+   */
+  private deleteFinishedSessionIds: Set<string> = new Set();
   private uiRevision = 0;
   private sessionUiRevisionById: Map<string, number> = new Map();
   private lastRunStateKey = "";
@@ -105,11 +113,7 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
   ) {
     super();
 
-    const getMaxUiRevision = (this.uiHistoryService as any).getMaxUiRevision;
-    this.uiRevision =
-      typeof getMaxUiRevision === "function"
-        ? getMaxUiRevision.call(this.uiHistoryService)
-        : 0;
+    this.uiRevision = this.uiHistoryService.getMaxUiRevision();
     this.uiHistoryService.getAllSessionSummaries().forEach((summary) => {
       this.sessionUiRevisionById.set(
         summary.id,
@@ -201,7 +205,12 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     // UIHistoryService subscribes to all agent events for persistence
     this.subscribe("agent:event", (event) => {
       const sessionId = readGatewaySessionId(event.sessionId);
-      if (sessionId === undefined || this.deletedSessionIds.has(sessionId)) {
+      // a chat whose delete is in flight is still recorded (its stopped run's end included): the delete may fail and
+      // keep it, and it removes what was recorded
+      if (
+        sessionId === undefined ||
+        this.deleteFinishedSessionIds.has(sessionId)
+      ) {
         return;
       }
       const actions = this.uiHistoryService.recordEvent(
@@ -246,10 +255,7 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     this.uiRevision += 1;
     const uiRevision = this.uiRevision;
     this.sessionUiRevisionById.set(sessionId, uiRevision);
-    const noteUiRevision = (this.uiHistoryService as any).noteUiRevision;
-    if (typeof noteUiRevision === "function") {
-      noteUiRevision.call(this.uiHistoryService, sessionId, uiRevision);
-    }
+    this.uiHistoryService.noteUiRevision(sessionId, uiRevision);
     this.transportHub.sendUIUpdate({
       ...action,
       sessionId,
@@ -337,16 +343,36 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
       context.metadata.agentRunRestartInProgress = inheritedAgentRunId;
     }
 
-    if (context.status !== "idle") {
-      await this.stopTask(sessionId, {
-        waitForCompletion: true,
-        preserveProfileLock: true,
-        preserveAgentRun,
-      });
-    } else {
-      // Handle race: status already idle but previous run finalization not finished yet.
-      await this.waitForRunCompletionIfAny(sessionId);
+    // Admission: start only when no run of this session is running or still finishing (its abort save included).
+    // Re-checked after every wait: another dispatch released by the same completion may have started first; it is
+    // then preempted like any running task, so two runs of one session never overlap.
+    let stoppedRun = false;
+    for (let firstPass = true; ; firstPass = false) {
+      if (this.deletedSessionIds.has(sessionId)) {
+        this.endRefusedAdmission(context, inheritedAgentRunId, stoppedRun);
+        throw new Error(`Session has been deleted: ${sessionId}`);
+      }
+      if (context.abortController) {
+        // this stop keeps the lock for this dispatch, so it tells nobody: the run that starts next, or the refusal
+        // (endRefusedAdmission), ends the stopped run
+        stoppedRun = true;
+        await this.stopTask(sessionId, {
+          waitForCompletion: true,
+          preserveProfileLock: true,
+          // only the run this dispatch was inserted into keeps its agent run
+          preserveAgentRun: firstPass && preserveAgentRun,
+        });
+      } else if (context.metadata.runCompletion) {
+        // status already idle but the previous run's finalization is not finished yet
+        await this.waitForRunCompletionIfAny(sessionId);
+      } else {
+        break;
+      }
     }
+    // locks again: the lock may have been given back while this dispatch waited (a run admitted meanwhile was
+    // stopped by a stop that does not keep it, or a dispatch of this chat was refused meanwhile), and a no-profile
+    // lock takes a profile set up meanwhile
+    this.ensureSessionProfileLock(context);
 
     const runId = uuidv4();
     const agentRunId = inheritedAgentRunId || uuidv4();
@@ -389,8 +415,7 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
         `[GatewayService] Task execution error (sessionId=${sessionId}):`,
         error,
       );
-      // Error broadcasting is now handled inside agentService.run for better detail capture,
-      // but we keep a fallback here just in case.
+      // AgentService.run reports every failure, start failures included, to the chat; it is only logged here.
     } finally {
       resolveRunCompletion();
       // clear completion tracker for this run id
@@ -420,6 +445,51 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
         this.sendUIUpdate({ type: "SESSION_READY", sessionId });
         this.uiHistoryService.flush(sessionId);
       }
+    }
+  }
+
+  /**
+   * A dispatch refused while it waited for admission (the chat was tombstoned meanwhile) ends as a dispatch ends, since
+   * the delete may still fail and keep the chat: it gives back the profile lock it took or kept (with the model binding
+   * of the run it stopped) and the agent run it inherited, and clients are told DONE and SESSION_READY (the window that
+   * sent it marked the chat busy and thinking). When its wait stopped a run (stoppedRun), that run is ended as a stop
+   * ends it, since that stop kept the lock for this dispatch and told nobody: a done is recorded, which settles the
+   * run's streaming rows. A run another caller stopped was ended by that caller, and once the chat's delete finished
+   * its events are dropped: DONE then goes as a UI update only. Then the chat is saved; a failed save is logged, as the
+   * dispatch fails with its refusal. No run holds the session then: it waited for the last run to end, and a
+   * tombstoned chat admits no run. Another dispatch of the chat that waited too and is admitted (the delete failed
+   * meanwhile) takes a lock again.
+   */
+  private endRefusedAdmission(
+    context: SessionContext,
+    inheritedAgentRunId: string | undefined,
+    stoppedRun: boolean,
+  ): void {
+    const sessionId = context.sessionId;
+    this.releaseSessionProfileLock(context);
+    if (inheritedAgentRunId) {
+      this.cleanupAgentRun(inheritedAgentRunId);
+      if (context.metadata.agentRunId === inheritedAgentRunId) {
+        delete context.metadata.agentRunId;
+      }
+      if (context.metadata.agentRunRestartInProgress === inheritedAgentRunId) {
+        delete context.metadata.agentRunRestartInProgress;
+      }
+    }
+    if (stoppedRun && !this.deleteFinishedSessionIds.has(sessionId)) {
+      this.broadcast({ type: "agent:event", sessionId, payload: { type: "done" } });
+    } else {
+      this.sendUIUpdate({ type: "DONE", sessionId });
+    }
+    this.sendUIUpdate({ type: "SESSION_READY", sessionId });
+    try {
+      this.uiHistoryService.flush(sessionId);
+    } catch (error) {
+      // the dispatch fails with its refusal
+      console.error(
+        `[GatewayService] Failed to persist the end of a refused dispatch for ${sessionId}:`,
+        error,
+      );
     }
   }
 
@@ -485,6 +555,24 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
   async waitForRunCompletion(sessionId: string): Promise<void> {
     sessionId = requireGatewaySessionId(sessionId);
     await this.waitForRunCompletionIfAny(sessionId);
+  }
+
+  /**
+   * Stops any run of the session, waits until it has fully finished (its abort save included), then calls action in
+   * the same synchronous step as the final check, so no other run can start in between. Loops because a dispatch
+   * waiting on the same completion may start a run before this caller resumes.
+   */
+  private async whenSessionSettled<T>(
+    sessionId: string,
+    action: () => T,
+  ): Promise<T> {
+    for (;;) {
+      const context = this.sessions.get(sessionId);
+      if (!context?.abortController && !context?.metadata.runCompletion) {
+        return action();
+      }
+      await this.stopTask(sessionId, { waitForCompletion: true });
+    }
   }
 
   listSessionSummaries(): GatewaySessionSummary[] {
@@ -620,9 +708,7 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
       lockedProfileId,
       uiRevision: Math.max(
         this.sessionUiRevisionById.get(sessionId) || 0,
-        typeof (this.uiHistoryService as any).getUiRevision === "function"
-          ? (this.uiHistoryService as any).getUiRevision(sessionId)
-          : 0,
+        this.uiHistoryService.getUiRevision(sessionId),
       ),
     };
   }
@@ -643,15 +729,16 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
 
   async deleteChatSession(sessionId: string): Promise<void> {
     sessionId = requireGatewaySessionId(sessionId);
-    const wasAlreadyDeleted = this.deletedSessionIds.has(sessionId);
-    this.deletedSessionIds.add(sessionId);
+    this.beginDelete(sessionId);
     try {
-      await this.stopTask(sessionId);
-      this.agentService.deleteChatSession(sessionId);
+      // the stopped run's abort save lands before the delete, never after it
+      await this.whenSessionSettled(sessionId, () => {
+        this.agentService.deleteChatSession(sessionId);
+        // in the same step as the delete: the chat's events from then on are dropped
+        this.finishDelete(sessionId);
+      });
     } catch (error) {
-      if (!wasAlreadyDeleted) {
-        this.deletedSessionIds.delete(sessionId);
-      }
+      this.takeDeleteBack(sessionId);
       throw error;
     }
     this.sessions.delete(sessionId);
@@ -665,23 +752,74 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     if (ids.length === 0) {
       return;
     }
-    const newlyTombstonedIds = ids.filter(
-      (id) => !this.deletedSessionIds.has(id),
-    );
-    ids.forEach((id) => this.deletedSessionIds.add(id));
+    ids.forEach((id) => this.beginDelete(id));
     try {
-      await Promise.all(ids.map((id) => this.stopTask(id)));
+      // tombstoned ids admit no new run while this delete is in flight, so settling them one by one is enough; a
+      // failure gives the ids back only once every one has settled, so no settling stops a run admitted after it
+      const settled = await Promise.allSettled(
+        ids.map((id) => this.whenSessionSettled(id, () => undefined)),
+      );
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+      }
       this.agentService.deleteChatSessions(ids);
     } catch (error) {
-      newlyTombstonedIds.forEach((id) => this.deletedSessionIds.delete(id));
+      ids.forEach((id) => this.takeDeleteBack(id));
       throw error;
     }
+    // in the same step as the delete: the chats' events from then on are dropped
+    ids.forEach((id) => this.finishDelete(id));
     ids.forEach((id) => {
       this.sessions.delete(id);
       this.registeredRendererSessionOwners.delete(id);
       this.sessionUiRevisionById.delete(id);
       this.cleanupSessionAgentRuns(id);
     });
+  }
+
+  /**
+   * A delete of the chat starts: the chat is tombstoned while the delete is in flight, and for good once it finished
+   * (finishDelete); a failed one may take the tombstone back (takeDeleteBack).
+   */
+  private beginDelete(sessionId: string): void {
+    this.deletesInFlightBySessionId.set(
+      sessionId,
+      (this.deletesInFlightBySessionId.get(sessionId) || 0) + 1,
+    );
+    this.deletedSessionIds.add(sessionId);
+  }
+
+  /** A delete of the chat ends; returns how many deletes of it are still in flight. */
+  private endDelete(sessionId: string): number {
+    const inFlight = (this.deletesInFlightBySessionId.get(sessionId) || 1) - 1;
+    if (inFlight > 0) {
+      this.deletesInFlightBySessionId.set(sessionId, inFlight);
+    } else {
+      this.deletesInFlightBySessionId.delete(sessionId);
+    }
+    return inFlight;
+  }
+
+  /**
+   * A delete failed: the chat's tombstone is taken back (the chat is kept) unless another delete of it is still in
+   * flight (which relies on it: no run starts while it waits) or finished meanwhile.
+   */
+  private takeDeleteBack(sessionId: string): void {
+    if (
+      this.endDelete(sessionId) === 0 &&
+      !this.deleteFinishedSessionIds.has(sessionId)
+    ) {
+      this.deletedSessionIds.delete(sessionId);
+    }
+  }
+
+  /**
+   * A delete finished: the chat stays tombstoned (it is while the delete is in flight), whatever another delete of it
+   * does, and its events are dropped.
+   */
+  private finishDelete(sessionId: string): void {
+    this.endDelete(sessionId);
+    this.deleteFinishedSessionIds.add(sessionId);
   }
 
   renameSession(sessionId: string, newTitle: string): void {
@@ -711,16 +849,23 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     messageId: string,
   ): Promise<{ ok: boolean; removedCount: number }> {
     sessionId = requireGatewaySessionId(sessionId);
-    await this.stopTask(sessionId);
-    this.broadcast({
-      type: "agent:event",
-      sessionId,
-      payload: {
-        type: "rollback",
-        messageId,
-      },
+    // the stopped run's abort save must land before the rewrite, or it would merge the cut messages back
+    return await this.whenSessionSettled(sessionId, () => {
+      const result = this.agentService.rollbackToMessage(sessionId, messageId);
+      // the UI history and every client cut the conversation only once the transcript was cut: a refused rewrite
+      // (unknown message, or another writer moved the session first) leaves both as they were
+      if (result.ok) {
+        this.broadcast({
+          type: "agent:event",
+          sessionId,
+          payload: {
+            type: "rollback",
+            messageId,
+          },
+        });
+      }
+      return result;
     });
-    return this.agentService.rollbackToMessage(sessionId, messageId);
   }
 
   async branchSessionFromMessage(
@@ -734,12 +879,17 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     reason?: string;
   }> {
     sessionId = requireGatewaySessionId(sessionId);
-    const sourceContext = this.sessions.get(sessionId);
-    if (sourceContext && sourceContext.status !== "idle") {
-      return {
-        ok: false,
-        reason: "Cannot branch a session while it is running.",
-      };
+    // A stopped run may still be saving: branch from the transcript it leaves behind (re-checked after every wait).
+    for (;;) {
+      const sourceContext = this.sessions.get(sessionId);
+      if (sourceContext && sourceContext.status !== "idle") {
+        return {
+          ok: false,
+          reason: "Cannot branch a session while it is running.",
+        };
+      }
+      if (!sourceContext?.metadata.runCompletion) break;
+      await this.waitForRunCompletionIfAny(sessionId);
     }
 
     const branchSessionId = uuidv4();
@@ -1180,10 +1330,13 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     return 0;
   }
 
+  /** Locks the chat to the active profile unless it holds one; "" (no profile) is kept while there is still none. */
   private ensureSessionProfileLock(context: SessionContext): void {
     if (context.lockedProfileId) return;
     const settings = this.settingsService.getSettings();
-    context.lockedProfileId = settings.models.activeProfileId || "";
+    const activeProfileId = settings.models.activeProfileId || "";
+    if (context.lockedProfileId === "" && !activeProfileId) return;
+    context.lockedProfileId = activeProfileId;
     context.lockedExperimentalFlags =
       getRunExperimentalFlagsFromSettings(settings);
     this.sendUIUpdate({

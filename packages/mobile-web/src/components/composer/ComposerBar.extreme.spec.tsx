@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MobileI18nProvider } from "../../i18n/provider";
-import type { GatewayProfileSummary } from "../../types";
+import type { ProfileSummary } from "@gyshell/shared";
 import { ComposerBar } from "./ComposerBar";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
@@ -42,7 +42,7 @@ if (typeof window === "undefined") {
   });
 }
 
-const PROFILES: GatewayProfileSummary[] = [
+const PROFILES: ProfileSummary[] = [
   {
     id: "p-global",
     name: "Global",
@@ -68,7 +68,7 @@ interface RenderOptions {
   activeProfileId?: string;
   lockedProfileId?: string | null;
   isRunning?: boolean;
-  profiles?: GatewayProfileSummary[];
+  profiles?: ProfileSummary[];
 }
 
 function render(options: RenderOptions = {}): string {
@@ -214,7 +214,7 @@ runCase("level names and tooltips follow the phone's language", () => {
 });
 
 runCase("a model's own level names replace the standard ones; the values stay the level ids", () => {
-  const named: GatewayProfileSummary = {
+  const named: ProfileSummary = {
     ...PROFILES[0],
     effortNames: { high: "Deep", medium: "Balanced", max: "Ultra" },
   };
@@ -237,7 +237,7 @@ runCase("a model's own level names replace the standard ones; the values stay th
     storedLocale = null;
   }
   // an unstorable name from the gateway shows the standard name
-  const junk = { ...named, effortNames: { high: " Deep", low: "x".repeat(25) } } as unknown as GatewayProfileSummary;
+  const junk = { ...named, effortNames: { high: " Deep", low: "x".repeat(25) } } as unknown as ProfileSummary;
   assertDeepEqual(
     effortSelect(render({ profiles: [junk] }))?.options.map(([, label]) => label),
     ["Off", "Low", "Medium", "High"],

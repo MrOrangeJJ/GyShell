@@ -31,7 +31,6 @@ import {
   sanitizeUiSession,
 } from "./history/uiHistoryHelpers";
 
-export type HistoryExportMode = "simple" | "detailed";
 export type UISessionSummary = UISessionSummaryRecord;
 
 interface UIHistoryServiceOptions {
@@ -1671,6 +1670,8 @@ export class UIHistoryService {
     if (ids.length === 0) {
       return;
     }
+    // a delete the store refuses leaves the cached copies as they were: the session is still listed
+    this.store.deleteUiSessions(ids);
     ids.forEach((id) => {
       delete this.sessionsCache[id];
       delete this.sessionSummaryCache[id];
@@ -1678,7 +1679,6 @@ export class UIHistoryService {
       this.dirtySessions.delete(id);
       this.revisionDirtySessions.delete(id);
     });
-    this.store.deleteUiSessions(ids);
   }
 
   renameSession(sessionId: string, newTitle: string): void {
@@ -1690,7 +1690,14 @@ export class UIHistoryService {
       session.updatedAt = updatedAt;
       this.syncSessionSummary(sessionId);
       this.dirtySessions.add(sessionId);
-      this.flush(sessionId);
+      // a rename ends no run: an approval request a run waits on stays in the cache (it is never stored), so the page
+      // reads and the decision that follow still find it
+      this.flush(
+        sessionId,
+        session.messages.some((message) => message.type === "ask")
+          ? { preserveLiveTransientState: true }
+          : undefined,
+      );
       return;
     }
 

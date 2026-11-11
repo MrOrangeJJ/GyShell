@@ -1,3 +1,12 @@
+import {
+  isReasoningEffort,
+  normalizeReasoningLevelNames,
+  profileEffortSummary,
+  type ProfileEffortModelEntry,
+  type ProfileSummary,
+  type ReasoningEffort,
+  type ReasoningLevelNames,
+} from "@gyshell/shared";
 import type { GatewayClient } from "../gateway-client";
 import {
   normalizeDisplayText,
@@ -13,7 +22,6 @@ import type {
   CommandPolicyMode,
   GatewayConnectionsSnapshot,
   GatewayMemorySnapshot,
-  GatewayProfileSummary,
   GatewaySshConnectionEntry,
   GatewaySshConnectionSummary,
   McpServerSummary,
@@ -196,7 +204,7 @@ export function normalizeCommandPolicyLists(
 }
 
 export function readProfilesFromSettings(raw: unknown): {
-  profiles: GatewayProfileSummary[];
+  profiles: ProfileSummary[];
   activeProfileId: string;
 } {
   if (!raw || typeof raw !== "object") {
@@ -220,6 +228,14 @@ export function readProfilesFromSettings(raw: unknown): {
         : [];
     }),
   );
+  // the models as the shared effort rule reads them (it reads every other field loosely)
+  const effortItems = modelItems.flatMap((item) =>
+    item &&
+    typeof item === "object" &&
+    typeof (item as Record<string, unknown>).id === "string"
+      ? [item as ProfileEffortModelEntry]
+      : [],
+  );
   const profiles = Array.isArray(modelRecord.profiles)
     ? modelRecord.profiles.flatMap((profile) => {
         if (!profile || typeof profile !== "object") return [];
@@ -234,6 +250,11 @@ export function readProfilesFromSettings(raw: unknown): {
             name: record.name,
             globalModelId,
             modelName: modelNameById.get(globalModelId) || undefined,
+            // what the backend's profile summary shows: the window's chat effort switch
+            ...profileEffortSummary(
+              { globalModelId, kind: record.kind, efforts: record.efforts },
+              effortItems,
+            ),
           },
         ];
       })
@@ -245,6 +266,45 @@ export function readProfilesFromSettings(raw: unknown): {
         ? modelRecord.activeProfileId
         : "",
   };
+}
+
+/** The phone's effort select of a profile: the level shown, the levels offered and the model's names of them. */
+export interface ProfileEffortSelect {
+  value: ReasoningEffort;
+  options: ReasoningEffort[];
+  /** the model's display names of offered levels (reasoningLevelLabel shows them); absent when it names none */
+  names?: ReasoningLevelNames;
+}
+
+/**
+ * The effort select of `profile` (the one the profile select shows); undefined (no select) when the profile has no
+ * effort: its main model has no reasoning section, or the backend sends no effort fields (it has no effort control).
+ * The fields come from the gateway as sent, so they are checked here (a name the model rule rejects, or of a level
+ * not offered, is dropped: that level shows its standard name).
+ */
+export function profileEffortSelect(
+  profile: ProfileSummary | undefined,
+): ProfileEffortSelect | undefined {
+  const value = profile?.effort;
+  const options = Array.isArray(profile?.effortOptions)
+    ? profile.effortOptions.filter(isReasoningEffort)
+    : [];
+  if (!isReasoningEffort(value) || !options.includes(value)) return undefined;
+  const names = normalizeReasoningLevelNames(profile?.effortNames, options);
+  return { value, options, ...(names ? { names } : {}) };
+}
+
+/**
+ * The level to store when the effort select reports `picked`, as the window's selectProfileEffort: none for the
+ * level shown (a select can report it again, and storing it would replace a choice the model clamps) or for a level
+ * the select does not offer.
+ */
+export function profileEffortToStore(
+  select: ProfileEffortSelect,
+  picked: string,
+): ReasoningEffort | undefined {
+  if (picked === select.value) return undefined;
+  return select.options.find((level) => level === picked);
 }
 
 export function normalizeMcpServer(raw: unknown): McpServerSummary | null {

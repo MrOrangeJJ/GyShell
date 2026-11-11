@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import type { ModelCapabilityStates, ModelRole } from '@gyshell/shared'
 import {
   AIMessage,
   AIMessageChunk,
@@ -13,13 +14,13 @@ import {
 import { tool } from '@langchain/core/tools'
 import { ChatOpenAI, convertMessagesToCompletionsMessageParams } from '@langchain/openai'
 import { z } from 'zod'
-import { completeUnmatchedToolCallsInHistory } from '../AgentHelper/utils/tool_call_history'
+import { completeUnmatchedToolCallsInHistory } from '../llmCore/tool_call_history'
 import { projectAnthropicMessages } from './adapters/anthropicMessages'
 import { OPENAI_CHAT_DESCRIPTOR } from './adapters/openaiChat'
 import { projectInput } from './adapters/openaiResponses'
 import { resolveCallPolicy } from './callPolicy'
 import { canonicalJson, deepFreeze, digestOf } from './canonical'
-import type { CallSite, CapabilityMap, ModelRole, NativeReplayEntry, ResolvedCallPolicy, TargetIdentity } from './contracts'
+import type { CallSite, NativeReplayEntry, ResolvedCallPolicy, TargetIdentity } from './contracts'
 import { computeReplayKey } from './nativeSidecar'
 import {
   TargetProjectionError,
@@ -45,7 +46,7 @@ const prng = (seed: number) => () => {
 const WIRE_RE = /^[a-zA-Z0-9_-]{1,64}$/
 
 const makeTarget = (
-  capabilities: Partial<CapabilityMap> = {},
+  capabilities: Partial<ModelCapabilityStates> = {},
   model = 'gpt-4o',
   adapterVersion = OPENAI_CHAT_DESCRIPTOR.adapterVersion
 ): TargetIdentity => {

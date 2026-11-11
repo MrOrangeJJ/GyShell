@@ -95,25 +95,70 @@ export const en = {
     baseModels: "Base Models",
     profiles: "Profiles",
     modelName: "Model Name",
-    providerModel: "Provider Model ID",
-    globalModel: "Global Model",
-    actionModel: "Action Model",
-    thinkingModel: "Thinking Model",
-    compactionModel: "Compaction Model",
     profileName: "Profile Name",
+    profileActive: "Active profile",
+    profileActiveFor: (name: string) => `Active profile: ${name}`,
+    deleteProfileFor: (name: string) => `Delete profile: ${name}`,
+    deleteModelFor: (name: string) => `Delete model: ${name}`,
+    newProfile: "New Profile",
+    profileKind: "Profile kind",
+    profileKinds: {
+      global: "Global",
+      composable: "Composable",
+    },
+    profileKindDescriptions: {
+      global:
+        "One model does everything. The chat effort switch sets every call.",
+      composable:
+        "Pick a model for each role. The chat effort switch sets the global model. Set each role's effort here.",
+    },
+    profileModel: "Model",
+    profileRoles: {
+      main: "Global",
+      action: "Action",
+      thinking: "Thinking",
+      compaction: "Compaction",
+    },
+    profileEffort: "Effort",
+    profileNoEffort: "—",
+    profileUseGlobalModel: "Use global model",
+    profileUseThinkingModel: "Use thinking model",
+    profileRoleNoKey: {
+      main: "This model has no API key, so the role uses the global model.",
+      thinking:
+        "This model has no API key, so the role uses the thinking model.",
+    },
+    profileChangeToGlobalTitle: "Change to global?",
+    profileChangeToGlobalMessage:
+      "The global model then serves every role at one effort. The action, thinking and compaction models and their efforts are removed.",
+    profileChangeToGlobalConfirm: "Change",
     addModel: "Add Model",
     editModel: "Edit Model",
-    baseUrl: "Base URL",
-    apiKey: "API Key",
+    modelFields: {
+      name: "Name",
+      model: "Model ID",
+      apiType: "API",
+      apiKey: "API Key",
+      baseUrl: "Base URL",
+      dialect: "Dialect",
+      contextWindow: "Context",
+      maxOutputTokens: "Max Output",
+    },
+    baseUrlPlaceholder: (url: string) => `Default: ${url}`,
+    apiKeyInvalid:
+      "This API key contains a line break, a control character or a non-ASCII character and cannot be sent. Paste the key again.",
     maxTokens: "Context Window",
-    maxTokensPlaceholder: "Context Window (Default 200k)",
+    maxTokensPlaceholder: "Default: 200k",
+    maxOutputTokensPlaceholder: "Default: provider decides",
+    maxOutputTokensInvalid:
+      "Max output must be a whole number greater than 0. Leave it blank for the provider's default.",
     requestParameters: "Request Parameters",
     requestParametersDescription:
-      "Overrides are applied to every OpenAI-compatible POST body after GyShell's role defaults. Runtime-owned fields remain protected.",
+      "Overrides are applied to every request body of this model's API. GyShell sends no temperature or top_p of its own: leave them empty to use the provider's default. Runtime-owned fields remain protected.",
     requestParameterCount: (count: number) => `${count} override${count === 1 ? "" : "s"}`,
-    requestParameterUseDefault: "Use runtime default",
+    requestParameterUseDefault: "Provider default",
     customRequestParameters: "Custom fields",
-    requestParameterJsonHint: "Exact OpenAI protocol keys",
+    requestParameterJsonHint: "Exact field names of the selected API",
     requestParameterKey: "Field name",
     requestParameterValue: "Value",
     requestParameterTypeText: "Text",
@@ -124,6 +169,7 @@ export const en = {
     requestParameterKeyRequired: "Enter a field name.",
     requestParameterDuplicate: "This field already exists.",
     requestParameterProtected: (key: string) => `${key} is managed by GyShell and cannot be overridden.`,
+    requestParameterReasoning: (key: string) => `${key} is set in the Reasoning section above.`,
     requestParameterUseCommonField: (key: string) => `Use the ${key} field above.`,
     requestParameterInvalidNumber: "Enter a finite number or leave this blank.",
     requestParameterInvalidValue: "Enter a valid value for the selected type.",
@@ -132,7 +178,75 @@ export const en = {
     requestParameterTooDeep: "JSON values can be nested up to 8 levels.",
     requestParameterTooLarge: "Request parameters must stay under 64 KB.",
     requestParameterLimit: "A model can define up to 64 request fields.",
-    supportStructuredOutput: "Support Structured Output",
+    modelApiTypes: {
+      "openai-chat": "OpenAI Chat Completions",
+      "openai-responses": "OpenAI Responses",
+      "anthropic-messages": "Anthropic Messages",
+    },
+    modelCapabilityImageInput: "Accepts Images",
+    modelCapabilityNativeReasoningReplay: "Replay Reasoning Between Turns",
+    modelCapabilityMidHistorySystem: "Mid-Chat System Messages",
+    modelReasoning: "Reasoning Model",
+    reasoningLevels: {
+      off: "Off",
+      minimal: "Minimal",
+      low: "Low",
+      medium: "Medium",
+      high: "High",
+      xhigh: "Extra High",
+      max: "Max",
+    },
+    reasoningColumnLevel: "Level",
+    reasoningColumnName: "Name",
+    reasoningColumnSentAs: "Sent as",
+    reasoningColumnDefault: "Default",
+    reasoningColumnTooltips: {
+      level:
+        "The level's place on GyShell's scale, from Off to Max. A profile keeps its effort by this place, so the effort carries over when a profile uses another model; a level a model does not have runs at the nearest one it has.",
+      name: "What GyShell shows for this level: in the chat effort switch, on the profile and model cards and on the phone. Use the provider's name, such as Ultra or Adaptive. Blank: the standard name.",
+      sentAs:
+        "What is sent to the provider for this level, as written. Blank: the level's standard value (for example high); a blank Off sends nothing.",
+      default: "The level used when a profile has not picked one.",
+    },
+    reasoningAddLevel: "Add level",
+    reasoningRemoveLevel: "Remove level",
+    reasoningOffFixed: "Turns thinking off",
+    reasoningOnFixed: "Turns thinking on",
+    reasoningOffNoValue: "No value sent",
+    reasoningHints: {
+      anthropicBudget:
+        "A whole number is a token budget (older Claude models).",
+      thinkingOnly:
+        "These models only switch thinking on or off; the value is not sent.",
+    },
+    reasoningNoLevels: "Add at least one level, or turn Reasoning Model off.",
+    reasoningInvalidBudget: (level: string) =>
+      `${level}: a token budget must be a whole number greater than 0.`,
+    reasoningInvalidName: (level: string, max: number) =>
+      `${level}: a name has at most ${max} characters, at least one visible letter or symbol, and no control or invisible characters.`,
+    reasoningDuplicateName: (name: string) =>
+      `More than one level would show as “${name}” (a blank name shows the standard one). Give each level its own name.`,
+    modelSaveNoTest: "Saving does not test the model.",
+    modelDialects: {
+      none: "None",
+      deepseek: "DeepSeek",
+      kimi: "Kimi",
+      glm: "GLM",
+      openrouter: "OpenRouter",
+    },
+    modelDialectAuto: (dialect: string) => `Auto (${dialect})`,
+    modelCardEndpoint: "Endpoint",
+    modelCardDefaultUrl: "default",
+    modelCardApi: "API",
+    modelCardReasoning: "Reasoning",
+    modelCardNoReasoning: "None",
+    modelCardImage: "Image",
+    modelReasoningKinds: {
+      effort: "Effort",
+      budget: "Token budget",
+      mixed: "Budget + effort",
+      toggle: "On / off",
+    },
     commandPolicyMode: "Command Policy Mode",
     editCommandPolicyFile: "Edit Command Policy JSON",
     commandPolicyAllowlist: "Allowlist",
@@ -301,11 +415,25 @@ export const en = {
       themeReload:
         "Manually reload the custom theme file to apply your latest JSON changes.",
       modelAdd:
-        "Configure AI model providers. Currently, only [OpenAI API Compatible] interfaces are supported (e.g., DeepSeek, Claude, Local LLMs).",
+        "Configure AI models. Choose the API per model: [OpenAI Chat Completions], offered by DeepSeek, Kimi, GLM, OpenRouter, local LLM servers and many other providers, [OpenAI Responses] (OpenAI and compatible services) or [Anthropic Messages] (Anthropic, OpenRouter and compatible services). Saving a model does not send it any request; a wrong base URL, key or model name shows as an error when the model is first used.",
+      modelApiType:
+        "The API GyShell uses to talk to this model: OpenAI Chat Completions, OpenAI Responses or Anthropic Messages. With Responses, GyShell keeps no conversation on the provider's servers: every request sends the full history, and a reasoning model's encrypted reasoning is sent back only to the same model. With Anthropic Messages, a model's signed thinking is likewise sent back only to the same model. Leave the base URL blank for the vendor's own endpoint; for another service enter its base URL (for Anthropic Messages with or without the trailing /v1).",
+      modelMaxOutputTokens:
+        "The most tokens one reply may produce. Sent as max_tokens (or max_completion_tokens for o-series and GPT-5 or later models) on Chat Completions, as max_output_tokens on Responses (at least 16) and as max_tokens on Anthropic Messages. Blank: the provider's default; Anthropic Messages requires a value, so GyShell then sends the model's usual default (16384 for Claude 4 and later, 8192 for Claude 3.5 and 3.7, otherwise 4096).",
+      modelCapabilityImageInput:
+        "Whether this model may receive images (read_file on image files). A new model starts with this off. If any model of a profile does not accept images, the whole profile works text-only.",
+      modelCapabilityNativeReasoningReplay:
+        "Whether the model's own reasoning is sent back to it with later requests, so it can continue its earlier thinking. Reasoning goes back only to the same model at the same endpoint; signed or encrypted reasoning also needs the earlier conversation unchanged. Off: reasoning is never sent back.",
+      modelCapabilityMidHistorySystem:
+        "How a system message in the middle of a conversation is sent. Off: as a marked text block inside the user turn at that point, which works on any Anthropic Messages service. On: as a native system message in place; turn it on only if the service accepts system messages after the conversation has started.",
+      modelReasoning:
+        "Turn this on for a model that thinks before it answers. Add the effort levels the model supports, with the name GyShell shows and the value sent for each; profiles and the chat effort switch pick among them, and a level the model does not have runs at the nearest one it has. Off: GyShell sends no reasoning field, and request parameters may set one by hand.",
+      modelDialect:
+        "The extensions of this OpenAI Chat Completions service that GyShell uses: fields that turn thinking on or off and (DeepSeek, OpenRouter) set its effort, sent only when Reasoning Model is on, and fields that send the model's reasoning back with later requests. DeepSeek, Kimi and GLM send it back as reasoning_content (GLM and Kimi K2.6 then also ask the service to keep it, which turns thinking on); OpenRouter sends it back as reasoning_details or reasoning. With DeepSeek, tool requests give earlier replies that kept no reasoning an empty reasoning_content, as DeepSeek requires. Auto: picked from the base URL (api.deepseek.com, api.moonshot.ai or .cn, open.bigmodel.cn, api.z.ai, openrouter.ai); any other address is None. Pick a dialect for a proxy or self-hosted service that speaks that vendor's API. None: standard Chat Completions; reasoning is sent back only when Replay Reasoning Between Turns is on.",
       modelProfile:
-        'Profiles are configured after adding Base Models. You can assign different models to specific tasks:\n\n1. [Global Model]: The core model for regular chat and task processing. If you want to use the same model for everything, just set this and leave others as None.\n2. [Thinking Model]: Used only in "Thinking Mode" for deep reasoning and complex planning.\n3. [Action Model]: Specifically used to decide how commands should be executed (e.g., judging if a command will hang and should run asynchronously).\n4. [Compaction Model]: Used only to summarize older conversation history during long-context compaction.\n\n[IMPORTANT]: It is currently NOT recommended to use models with native "Chain of Thought" (CoT) (like o1, r1) as Global or Action models. This will make responses very slow, and the app does not yet support displaying their internal reasoning chains.\n\n[IMAGE RULE]: If any configured model in the profile does not support image inputs, all model invocations in that profile will receive a text-only history.\n\n[COMPACTION NOTE]: Prefer a text-capable Compaction Model whose maxTokens is greater than or equal to the Global Model.',
+        "A profile picks the models GyShell calls and their reasoning effort. Add base models first.\n\n[Global]: one model does everything (chat, the thinking pass, command checks, compaction and command drafts) at one effort, set with the chat effort switch.\n\n[Composable]: one model per role. [Global Model]: chat and task processing. [Thinking Model]: the thinking pass of a turn. [Action Model]: decisions on how commands run. [Compaction Model]: summaries of older history. A role without a model of its own uses the global model (compaction: the thinking model). Each role has its own effort; the chat effort switch sets the global model's.\n\n[EFFORT]: only for models with Reasoning Model on. A level the model does not offer runs at the nearest offered one.\n\n[IMAGE RULE]: If any model of the profile does not accept images, every call of the profile gets a text-only history.\n\n[COMPACTION NOTE]: Prefer a Compaction Model whose context window is at least the Global Model's.",
       compactionModel:
-        "Used only for history compaction summaries. If any configured model in this profile does not support images, all model invocations in the profile will receive image-free history. Prefer a Compaction Model whose maxTokens is greater than or equal to the Global Model.",
+        "Used only for history compaction summaries. If any configured model in this profile does not support images, all model invocations in the profile will receive image-free history. Prefer a Compaction Model whose context window is at least the Global Model's.",
       mcpConfig:
         'Open the MCP (Model Context Protocol) config. Use this to connect external tools like Google Search or File Indexers.\n\nNOTE: The app may not automatically find your system PATH. When configuring mcpServers, please use [ABSOLUTE PATHS] for the command field (e.g., npm, node, uv, python)!\nExample: Use "/usr/local/bin/node" instead of just "node".',
       skills:
@@ -544,6 +672,21 @@ export const en = {
     searchPlaceholder: "Find in current chat...",
     send: "Send",
     stop: "Stop",
+    // short level names for the narrow chat effort switch
+    effortLevels: {
+      off: "Off",
+      minimal: "Min",
+      low: "Low",
+      medium: "Medium",
+      high: "High",
+      xhigh: "XHigh",
+      max: "Max",
+    },
+    effortTooltips: {
+      global: "Effort for every call",
+      composable:
+        "Effort of the global model. Set other roles on the profile card.",
+    },
     dragHint: "Long-press the header and drag to move this panel",
     history: {
       title: "Chat History",
@@ -574,6 +717,8 @@ export const en = {
         "This action cannot be undone. It will delete this message and all subsequent messages. Continue?",
       confirm: "Rollback",
       cancel: "Cancel",
+      failed:
+        "The rollback was not applied, so nothing was removed. The conversation may have changed; try again.",
     },
     queue: {
       modeQueue: "Queue",

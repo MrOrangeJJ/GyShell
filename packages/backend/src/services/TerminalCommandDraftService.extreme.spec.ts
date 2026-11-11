@@ -45,8 +45,11 @@ const terminalService = {
   getRecentOutput: (id: string) => (id === TERMINAL_ID ? RECENT_OUTPUT : '')
 }
 
-/** A draft service whose profile model is a fake Chat transport behind the real gate; records every model input. */
-const draftService = () => {
+/**
+ * A draft service whose profile model is a fake Chat transport behind the real gate; records every model input. With
+ * `failure`, every model call throws it.
+ */
+const draftService = (failure?: Error) => {
   const inputs: string[][] = []
   /** the arguments of every bindTools call */
   const bound: unknown[][] = []
@@ -68,6 +71,7 @@ const draftService = () => {
       return {
         stream: async function* (messages: BaseMessage[]) {
           record(messages)
+          if (failure) throw failure
           const name = tools[0]?.function?.name ?? tools[0]?.name
           yield new AIMessageChunk({ content: '', tool_calls: [{ id: 'call-1', name, args: { command: 'git log -1' } }] })
         }
@@ -118,7 +122,7 @@ await runCase('the draft is one plain tool call, sent without the terminal id th
   assert.equal(bound[0].length, 1, 'bindTools gets the tools only')
   const tools = bound[0][0] as any[]
   assert.deepEqual(tools.map((tool) => tool?.function?.name ?? tool?.name), ['exec_command'])
-  // 2.0.0's wire text: the tool description and the instruction that ends the request
+  // the wire text: the tool description and the instruction that ends the request
   assert.equal(
     tools[0].function.description,
     'Return the command draft to paste into the current terminal tab. The schema has only one field: command.'
@@ -127,6 +131,23 @@ await runCase('the draft is one plain tool call, sent without the terminal id th
     JSON.parse(inputs[0][inputs[0].length - 1]),
     'You must return the answer by calling tool "exec_command".\nDo not return plain text.\nDo not include waitMode or terminalId.\nReturn only one tool call.'
   )
+})
+
+await runCase('a failed draft call rejects with the provider error itself, not the gate error that wraps it', async () => {
+  // a 401 is not retried
+  const providerError = Object.assign(new Error('401 provider error'), { status: 401 })
+  const { service } = draftService(providerError)
+  const { warn, error } = console
+  console.warn = console.error = () => {}
+  try {
+    await assert.rejects(
+      service.generateCommandDraft({ terminalId: TERMINAL_ID, prompt: 'show the last commit', profileId: 'profile-1' }),
+      (thrown: unknown) => thrown === providerError
+    )
+  } finally {
+    console.warn = warn
+    console.error = error
+  }
 })
 
 await runCase('the draft model binding uses the key in its stored form: only whitespace is no key, a key that cannot be sent is refused', () => {
@@ -163,6 +184,30 @@ await runCase('the draft model binding uses the key in its stored form: only whi
       }
     )
   }
+})
+
+await runCase('the draft model binding refuses only model target errors: any other error reaches the caller unchanged', () => {
+  const failure = new RangeError('the model name cannot be read')
+  const settings = {
+    models: {
+      items: [
+        {
+          id: 'm',
+          name: 'M',
+          get model() {
+            throw failure
+          },
+          apiKey: 'sk-draft',
+          maxTokens: 100000,
+          apiType: 'openai-chat'
+        }
+      ],
+      profiles: [{ id: 'p', name: 'P', globalModelId: 'm' }],
+      activeProfileId: 'p'
+    }
+  }
+  const service = new TerminalCommandDraftService(terminalService as any, { getSettings: () => settings } as any)
+  assert.throws(() => (service as any).resolveCommandDraftModelBinding('p'), (error: unknown) => error === failure)
 })
 
 await runCase('the draft runs at the main effort of its profile, clamped to the model (without one at the model default), with no temperature of its own', () => {

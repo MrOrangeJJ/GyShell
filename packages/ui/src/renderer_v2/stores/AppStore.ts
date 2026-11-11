@@ -10,10 +10,19 @@ import { v4 as uuidv4 } from "uuid";
 import type { ITheme } from "@xterm/xterm";
 import {
   DEFAULT_PANEL_TAB_DISPLAY_MODE,
+  applyModelSettingsChange,
   isValidTerminalRuntimeId,
+  modelApiKeyState,
+  normalizeModelApiKey,
+  normalizeModelCapabilityOverrides,
+  normalizeModelReasoning,
   normalizeModelRequestParameters,
   readOpaqueNonBlankString,
+  resolveModelEndpoint,
+  type ModelRole,
+  type ModelSettingsChange,
   type PanelTabDisplayModePreference,
+  type ReasoningEffort,
 } from "@gyshell/shared";
 import type {
   AppSettings,
@@ -175,6 +184,44 @@ const shouldInitializeLocalTerminalSilently = (): boolean => {
 
 const toPlainTerminalConfig = (config: TerminalConfig): TerminalConfig =>
   JSON.parse(JSON.stringify(config)) as TerminalConfig;
+
+/**
+ * A model settings change as plain JSON data, the form every client sends. A change built from this window's copy
+ * (a profile card saving `{ ...profile, name }`) still holds the store's observable objects, e.g. the profile's
+ * `efforts`: MobX's toJS converts only an observable root, and Electron's IPC cannot clone an observable, so such a
+ * change would never reach the backend while this window showed it applied.
+ */
+const toPlainModelSettingsChange = <Change>(change: Change): Change =>
+  JSON.parse(JSON.stringify(change)) as Change;
+
+type ModelSettings = AppSettings["models"];
+type WindowModelSettingsChange = ModelSettingsChange<
+  ModelDefinition,
+  ModelSettings["profiles"][number]
+>;
+
+/** A model settings change of this window, sent to the backend and not answered yet. */
+interface PendingModelSettingsChange {
+  readonly change: WindowModelSettingsChange;
+  /** How many settings:updated broadcasts this window had received when the change was sent. */
+  readonly broadcastsBefore: number;
+}
+
+/**
+ * `models` with the pending changes applied in the order made. A change that no longer applies to them (an effort
+ * for a profile deleted meanwhile by another client) is left out: the backend refuses it too.
+ */
+const withModelSettingsChanges = (
+  models: ModelSettings,
+  pending: readonly PendingModelSettingsChange[],
+): ModelSettings =>
+  pending.reduce((current, { change }) => {
+    try {
+      return applyModelSettingsChange(current, change);
+    } catch {
+      return current;
+    }
+  }, models);
 
 type SshConnectionEntry = AppSettings["connections"]["ssh"][number];
 type SshTerminalConfig = Extract<TerminalConfig, { type: "ssh" }>;
@@ -474,6 +521,26 @@ export class AppStore {
   private monitorRetainedTabIds = new Set<string>();
   private monitorSubscribedTabIds = new Set<string>();
   private monitorSnapshotUnsubscribe: (() => void) | null = null;
+  /**
+   * This window's model settings changes that wait for the backend's answer, in the order made, and the backend's
+   * copy of the model settings they are shown on top of (null while none waits). The backend sends a copy of its
+   * settings (a settings:updated broadcast, an operation's result, a read) also while such a change still waits in
+   * its settings queue: a copy taken before the change ran, shown as it is, would undo it in this window until the
+   * change's own copy arrived, or for good when the change failed. A copy received while changes wait becomes their
+   * base; an answered change leaves the list, and a refused one is no longer shown. A read or an operation's result
+   * answered after a broadcast or a change of this window may be older than both: its models are not shown
+   * (showBackendSettingsRead).
+   */
+  private pendingModelSettingsChanges: PendingModelSettingsChange[] = [];
+  private modelSettingsBase: ModelSettings | null = null;
+  /**
+   * settings:updated broadcasts received so far. The backend sends one after each change it stores, before that
+   * change's answer (AgentSettingProfileService.changeModelSettings), so a change answered after a broadcast that
+   * arrived since it was sent is shown by that broadcast or a newer one.
+   */
+  private modelSettingsBroadcasts = 0;
+  /** Model settings changes this window has sent so far. */
+  private modelSettingsChangesSent = 0;
 
   constructor() {
     makeObservable(this, {
@@ -555,6 +622,7 @@ export class AppStore {
       saveProfile: action,
       deleteProfile: action,
       setActiveProfile: action,
+      setProfileEffort: action,
       saveProxy: action,
       deleteProxy: action,
       saveTunnel: action,
@@ -1753,11 +1821,20 @@ export class AppStore {
     };
   }
 
+  /**
+   * An Agent Setting operation's result (the operation was sent when markModelSettingsRead returned `readMark`). Its
+   * settings are a copy taken when the operation ended in the backend's settings queue: a model settings change queued
+   * right behind it can be stored and broadcast before this result arrives, so its models are shown as a read's
+   * (showBackendSettingsRead). The operation's own broadcast of the same copy always arrives before the result.
+   */
   private applyAgentSettingOperationResult(
     result: AgentSettingOperationResult,
+    readMark: number,
   ): void {
     runInAction(() => {
-      this.applyBackendSettingsUpdate(result.settings);
+      this.mergeBackendSettings(
+        this.showBackendSettingsRead(result.settings, readMark),
+      );
       this.commandPolicyLists = result.commandPolicyLists;
       this.mcpTools = result.mcpTools;
       this.memoryFilePath = result.memory.filePath;
@@ -1770,11 +1847,123 @@ export class AppStore {
     });
   }
 
-  private applyBackendSettingsUpdate(settings: Partial<AppSettings>): void {
+  /** The backend's settings:updated broadcast, as the window's listener (bootstrap) receives it. */
+  private applyBackendSettingsBroadcast(settings: Partial<AppSettings>): void {
+    this.modelSettingsBroadcasts += 1;
+    this.mergeBackendSettings(this.withPendingModelSettingsChanges(settings));
+  }
+
+  /** Backend settings (a broadcast, an operation's result), as this window shows them, over the window's settings. */
+  private mergeBackendSettings(settings: Partial<AppSettings>): void {
     this.settings = {
       ...(this.settings || ({} as AppSettings)),
       ...settings,
     };
+  }
+
+  /**
+   * `settings`, a copy the backend sent (a broadcast, an operation's result, a read), as this window shows it: its
+   * models with this window's model settings changes that still wait applied on top; they become the changes' base.
+   * See `pendingModelSettingsChanges`.
+   */
+  private withPendingModelSettingsChanges<
+    Settings extends Partial<AppSettings>,
+  >(settings: Settings): Settings {
+    if (!settings.models) return settings;
+    if (this.pendingModelSettingsChanges.length === 0) return settings;
+    this.modelSettingsBase = settings.models;
+    return {
+      ...settings,
+      models: withModelSettingsChanges(
+        settings.models,
+        this.pendingModelSettingsChanges,
+      ),
+    };
+  }
+
+  /** Taken before a read of the backend's settings is sent; given to showBackendSettingsRead with its answer. */
+  private markModelSettingsRead(): number {
+    return this.modelSettingsBroadcasts + this.modelSettingsChangesSent;
+  }
+
+  /**
+   * `settings`, read from the backend or an Agent Setting operation's result (sent when markModelSettingsRead returned
+   * `mark`), as this window shows it. A broadcast received or a model settings change sent since may be newer than
+   * what the read found (a change stored, broadcast and answered while a slow read waits): its models are then not
+   * taken, the window keeps the ones it shows. Otherwise as withPendingModelSettingsChanges.
+   */
+  private showBackendSettingsRead<Settings extends Partial<AppSettings>>(
+    settings: Settings,
+    mark: number,
+  ): Settings {
+    if (
+      settings.models &&
+      this.settings &&
+      mark !== this.markModelSettingsRead()
+    ) {
+      return { ...settings, models: this.settings.models };
+    }
+    return this.withPendingModelSettingsChanges(settings);
+  }
+
+  /**
+   * After a refused change the stored model settings are read again: a backend may store a change and then report it
+   * failed (a step after the write threw) without broadcasting it. Only `models` is taken from the read, and not when
+   * a broadcast arrived or a change was sent meanwhile (showBackendSettingsRead): such a broadcast was sent after the
+   * failure and shows the change too. A window without the listener then shows it from its next read.
+   */
+  private rereadModelSettings(): void {
+    const mark = this.markModelSettingsRead();
+    void Promise.resolve()
+      .then(() => window.gyshell.settings.get())
+      .then((settings) => {
+        runInAction(() => {
+          if (!this.settings || !settings?.models) return;
+          this.settings.models = this.showBackendSettingsRead(
+            { models: settings.models },
+            mark,
+          ).models;
+        });
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * The backend answered `entry`: it leaves the waiting changes, and the window shows the base with the changes still
+   * waiting. A stored change becomes part of the base only when no broadcast arrived since it was sent (a backend that
+   * sends none, a window without the listener): otherwise that broadcast already shows it, or a newer edit made elsewhere
+   * (the backend broadcasts after each stored change, before the change's answer). A refused change is shown no more;
+   * the changes after it still are.
+   */
+  private settleModelSettingsChange(
+    entry: PendingModelSettingsChange,
+    stored: boolean,
+  ): void {
+    runInAction(() => {
+      const index = this.pendingModelSettingsChanges.indexOf(entry);
+      if (index === -1 || this.modelSettingsBase === null) return;
+      this.pendingModelSettingsChanges.splice(index, 1);
+      if (stored && this.modelSettingsBroadcasts === entry.broadcastsBefore) {
+        this.modelSettingsBase = withModelSettingsChanges(
+          this.modelSettingsBase,
+          [entry],
+        );
+      }
+      const shown = withModelSettingsChanges(
+        this.modelSettingsBase,
+        this.pendingModelSettingsChanges,
+      );
+      if (this.pendingModelSettingsChanges.length === 0) {
+        this.modelSettingsBase = null;
+      }
+      // unchanged (the usual case: the copy already shows the change): the shown copy is kept as it is
+      if (
+        this.settings &&
+        JSON.stringify(shown) !== JSON.stringify(toJS(this.settings.models))
+      ) {
+        this.settings.models = shown;
+      }
+    });
   }
 
   private applyCommandPolicyListsUpdate(lists: CommandPolicyLists): void {
@@ -1791,8 +1980,9 @@ export class AppStore {
   }
 
   async saveCurrentAgentSetting(): Promise<AgentSettingOperationResult> {
+    const readMark = this.markModelSettingsRead();
     const result = await window.gyshell.agentSettings.saveCurrent();
-    this.applyAgentSettingOperationResult(result);
+    this.applyAgentSettingOperationResult(result, readMark);
     return result;
   }
 
@@ -1800,12 +1990,13 @@ export class AppStore {
     profileId: string,
     acknowledgedExperimentalToolNames: string[] = [],
   ): Promise<AgentSettingApplyResult> {
+    const readMark = this.markModelSettingsRead();
     const result = await window.gyshell.agentSettings.apply(
       profileId,
       acknowledgedExperimentalToolNames,
     );
     if (!("kind" in result)) {
-      this.applyAgentSettingOperationResult(result);
+      this.applyAgentSettingOperationResult(result, readMark);
     }
     return result;
   }
@@ -1813,8 +2004,9 @@ export class AppStore {
   async deleteAgentSetting(
     profileId: string,
   ): Promise<AgentSettingOperationResult> {
+    const readMark = this.markModelSettingsRead();
     const result = await window.gyshell.agentSettings.delete(profileId);
-    this.applyAgentSettingOperationResult(result);
+    this.applyAgentSettingOperationResult(result, readMark);
     return result;
   }
 
@@ -1996,6 +2188,7 @@ export class AppStore {
       console.error("Failed to persist themeId", err);
       // best-effort rollback by reloading
       try {
+        const readMark = this.markModelSettingsRead();
         const [backendSettings, uiSettings] = await Promise.all([
           window.gyshell.settings.get(),
           window.gyshell.uiSettings.get(),
@@ -2007,7 +2200,7 @@ export class AppStore {
         const t = resolveTheme(settings.themeId, this.customThemes);
         applyAppThemeFromTerminalScheme(t.terminal);
         runInAction(() => {
-          this.settings = settings;
+          this.settings = this.showBackendSettingsRead(settings, readMark);
           this.xtermTheme = toXtermTheme(t.terminal, {
             transparentBackground: true,
           });
@@ -2087,6 +2280,7 @@ export class AppStore {
 
   async loadSkills(): Promise<void> {
     try {
+      const readMark = this.markModelSettingsRead();
       const [skills, enabledSkills, settings] = await Promise.all([
         window.gyshell.skills.getAll(),
         window.gyshell.skills.getEnabled(),
@@ -2094,7 +2288,7 @@ export class AppStore {
       ]);
       const enabledByName = new Set(enabledSkills.map((skill) => skill.name));
       runInAction(() => {
-        this.settings = settings;
+        this.settings = this.showBackendSettingsRead(settings, readMark);
         this.skills = skills.map((skill) => ({
           ...skill,
           enabled: enabledByName.has(skill.name),
@@ -2110,6 +2304,7 @@ export class AppStore {
   }
 
   async reloadSkills(): Promise<void> {
+    const readMark = this.markModelSettingsRead();
     const [skills, enabledSkills, settings] = await Promise.all([
       window.gyshell.skills.reload(),
       window.gyshell.skills.getEnabled(),
@@ -2117,7 +2312,7 @@ export class AppStore {
     ]);
     const enabledByName = new Set(enabledSkills.map((skill) => skill.name));
     runInAction(() => {
-      this.settings = settings;
+      this.settings = this.showBackendSettingsRead(settings, readMark);
       this.skills = skills.map((skill) => ({
         ...skill,
         enabled: enabledByName.has(skill.name),
@@ -2248,9 +2443,10 @@ export class AppStore {
 
   async setSkillEnabled(name: string, enabled: boolean): Promise<void> {
     const skills = await window.gyshell.skills.setEnabled(name, enabled);
+    const readMark = this.markModelSettingsRead();
     const settings = await this.fetchCombinedSettings();
     runInAction(() => {
-      this.settings = settings;
+      this.settings = this.showBackendSettingsRead(settings, readMark);
       this.applySkillStatusUpdate(skills);
     });
   }
@@ -2586,6 +2782,7 @@ export class AppStore {
         return;
       }
 
+      const readMark = this.markModelSettingsRead();
       const [backendSettings, uiSettings, customThemes] = await Promise.all([
         window.gyshell.settings.get(),
         window.gyshell.uiSettings.get(),
@@ -2678,7 +2875,10 @@ export class AppStore {
         : [];
 
       runInAction(() => {
-        this.settings = normalizedSettings;
+        this.settings = this.showBackendSettingsRead(
+          normalizedSettings,
+          readMark,
+        );
         this.xtermTheme = xtermTheme;
         this.isBootstrapped = true;
         this.detachedVisibleTabIdsByKind = detachedVisibleTabIdsByKind;
@@ -2695,6 +2895,15 @@ export class AppStore {
             detachedWindowState.fileEditorSnapshot,
           );
         }
+      });
+
+      // Listen to the backend's settings from the moment they are shown, before any edit can be made: a broadcast
+      // while the chats load below is not dropped, and the broadcast of each model settings change of this window is
+      // received before the change's answer (settleModelSettingsChange).
+      window.gyshell.settings.onUpdated?.((settings) => {
+        runInAction(() => {
+          this.applyBackendSettingsBroadcast(settings);
+        });
       });
 
       // macOS TCC has no public status API. The main process performs a
@@ -2743,12 +2952,6 @@ export class AppStore {
         });
       });
       this.ensureMonitorListener();
-
-      window.gyshell.settings.onUpdated?.((settings) => {
-        runInAction(() => {
-          this.applyBackendSettingsUpdate(settings);
-        });
-      });
 
       window.gyshell.settings.onCommandPolicyListsUpdated?.((lists) => {
         runInAction(() => {
@@ -3064,142 +3267,135 @@ export class AppStore {
     await window.gyshell.settings.set({ connections: nextConnections });
   }
 
+  /**
+   * Applies one change to the model settings (a model or profile saved or deleted, the active profile chosen): at
+   * once to the copy this window shows, and in the backend to the settings as they are stored when the change runs
+   * there, in its settings queue (same function on both sides). A change names only what it changes, so it never
+   * undoes another edit from this window, another window or another client (a whole-models write built from an older
+   * copy would restore older models and drop other edits). Changes from this window
+   * reach the backend in the order they are made, as plain data (both sides apply the same copy). Until the backend
+   * answers, the change stays shown over every copy of the settings the backend sends meanwhile; a refused change is
+   * then shown no more (`pendingModelSettingsChanges`). A failed write rejects; a change that cannot apply to the
+   * models shown (a profile that does not exist, an effort for a role a global profile does not have or whose model
+   * has no levels) throws before anything is sent.
+   */
+  private changeModelSettings(
+    change: ModelSettingsChange<
+      ModelDefinition,
+      AppSettings["models"]["profiles"][number]
+    >,
+  ): Promise<void> {
+    const plainChange = toPlainModelSettingsChange(change);
+    const entry = runInAction((): PendingModelSettingsChange | null => {
+      if (!this.settings) return null;
+      const shown = toJS(this.settings.models);
+      const next = applyModelSettingsChange(shown, plainChange);
+      if (this.pendingModelSettingsChanges.length === 0) {
+        this.modelSettingsBase = shown;
+      }
+      const waiting: PendingModelSettingsChange = {
+        change: plainChange,
+        broadcastsBefore: this.modelSettingsBroadcasts,
+      };
+      this.pendingModelSettingsChanges.push(waiting);
+      this.settings.models = next;
+      return waiting;
+    });
+    let sent: Promise<void>;
+    try {
+      sent = window.gyshell.settings.changeModels(plainChange);
+    } catch (error) {
+      // not sent (the call threw before sending, as the context bridge's copy of an argument it cannot copy may; a
+      // failure inside Electron's invoke rejects instead, handled below as a refusal): shown no more, and the caller
+      // gets the error
+      if (entry) this.settleModelSettingsChange(entry, false);
+      throw error;
+    }
+    // counted once sent, before any answer can arrive: a read in flight may then be answered with or without it
+    this.modelSettingsChangesSent += 1;
+    if (!entry) return sent;
+    return sent.then(
+      () => this.settleModelSettingsChange(entry, true),
+      (error: unknown) => {
+        this.settleModelSettingsChange(entry, false);
+        this.rereadModelSettings();
+        throw error;
+      },
+    );
+  }
+
+  /**
+   * Saves a model as edited: one upsert, nothing is sent to the model. The key is saved in its stored form
+   * (whitespace around it removed); a key that cannot be sent is refused before the write (the editor does not offer
+   * Save for one).
+   */
   async saveModel(model: ModelDefinition): Promise<void> {
-    const current = this.settings ?? (await this.fetchCombinedSettings());
-    const items = current.models.items.slice().map((x) => toJS(x));
-    const modelSnapshot = toJS(model);
-    const structuredOutputMode: "auto" | "on" | "off" =
-      modelSnapshot.structuredOutputMode === "on" ||
-      modelSnapshot.structuredOutputMode === "off"
-        ? modelSnapshot.structuredOutputMode
-        : "auto";
-    const plainModel: ModelDefinition = {
+    const {
+      capabilities: editedCapabilities,
+      reasoning: editedReasoning,
+      ...modelSnapshot
+    } = toJS(model);
+    if (modelApiKeyState(modelSnapshot.apiKey) === "invalid") {
+      throw new Error(
+        "The API key contains a line break, a control character or a non-ASCII character and cannot be sent. Enter it again.",
+      );
+    }
+    // capability switches set in the editor; none left -> the field is omitted (settings normalization sets images)
+    const capabilities = normalizeModelCapabilityOverrides(editedCapabilities);
+    // the reasoning section in the form settings normalization stores (this window then shows what is stored); none
+    // -> the field is omitted (not a reasoning model)
+    const reasoning = normalizeModelReasoning(
+      editedReasoning,
+      resolveModelEndpoint(modelSnapshot).apiType,
+    );
+    const nextModel: ModelDefinition = {
       ...modelSnapshot,
+      ...(typeof modelSnapshot.apiKey === "string"
+        ? { apiKey: normalizeModelApiKey(modelSnapshot.apiKey) }
+        : {}),
+      ...(capabilities ? { capabilities } : {}),
+      ...(reasoning ? { reasoning } : {}),
       requestParameters: (() => {
         const normalized = normalizeModelRequestParameters(
           modelSnapshot.requestParameters,
         );
         return Object.keys(normalized).length > 0 ? normalized : undefined;
       })(),
-      structuredOutputMode,
-      supportsStructuredOutput: structuredOutputMode === "on",
-      supportsObjectToolChoice: false,
-      // Ensure profile is a plain object for IPC cloning
-      profile: modelSnapshot.profile ? toJS(modelSnapshot.profile) : undefined,
     };
-    let nextProfile: ModelDefinition["profile"] = {
-      imageInputs: false,
-      textOutputs: false,
-      supportsStructuredOutput: false,
-      supportsObjectToolChoice: false,
-      testedAt: Date.now(),
-      ok: false,
-      error: "Probe failed",
-    };
-    try {
-      const probeResult = await window.gyshell.models.probe(plainModel);
-      nextProfile = {
-        imageInputs: probeResult.imageInputs,
-        textOutputs: probeResult.textOutputs,
-        supportsStructuredOutput: probeResult.supportsStructuredOutput,
-        supportsObjectToolChoice: probeResult.supportsObjectToolChoice,
-        testedAt: probeResult.testedAt,
-        ok: probeResult.ok,
-        error: probeResult.error,
-      };
-    } catch (err) {
-      nextProfile = {
-        imageInputs: false,
-        textOutputs: false,
-        supportsStructuredOutput: false,
-        supportsObjectToolChoice: false,
-        testedAt: Date.now(),
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-    const nextModel: ModelDefinition = {
-      ...plainModel,
-      supportsStructuredOutput:
-        structuredOutputMode === "auto"
-          ? nextProfile.supportsStructuredOutput === true
-          : structuredOutputMode === "on",
-      supportsObjectToolChoice: nextProfile.supportsObjectToolChoice === true,
-      profile: nextProfile,
-    };
-    const nextItems = upsertById(items, nextModel);
-
-    const nextModels = { ...toJS(current.models), items: nextItems };
-
-    runInAction(() => {
-      if (this.settings) {
-        this.settings.models = nextModels as any;
-      }
-    });
-    await window.gyshell.settings.set({ models: nextModels });
+    await this.changeModelSettings({ type: "upsertModel", model: nextModel });
   }
 
   async deleteModel(id: string): Promise<void> {
-    const current = this.settings ?? (await this.fetchCombinedSettings());
-    const items = removeById(current.models.items, id).map((x) => toJS(x));
-    const nextModels = { ...toJS(current.models), items };
-
-    runInAction(() => {
-      if (this.settings) {
-        this.settings.models = nextModels as any;
-      }
-    });
-    await window.gyshell.settings.set({ models: nextModels });
+    await this.changeModelSettings({ type: "removeModel", id });
   }
 
   async saveProfile(
     profile: AppSettings["models"]["profiles"][number],
   ): Promise<void> {
-    const current = this.settings ?? (await this.fetchCombinedSettings());
-    const profiles = current.models.profiles.slice().map((x) => toJS(x));
-    const plainProfile = toJS(profile);
-    const nextProfiles = upsertById(profiles, plainProfile);
-
-    const nextModels = { ...toJS(current.models), profiles: nextProfiles };
-
-    runInAction(() => {
-      if (this.settings) {
-        this.settings.models = nextModels as any;
-      }
-    });
-    await window.gyshell.settings.set({ models: nextModels });
+    await this.changeModelSettings({ type: "upsertProfile", profile });
   }
 
   async deleteProfile(id: string): Promise<void> {
     const current = this.settings ?? (await this.fetchCombinedSettings());
-    const profiles = removeById(current.models.profiles, id).map((x) =>
-      toJS(x),
-    );
+    const remaining = removeById(current.models.profiles, id);
     const currentCommandDraftProfileId = String(
       current.commandDraft?.profileId || "",
     ).trim();
-    // If active profile is deleted, reset to first available or default
-    let activeProfileId = current.models.activeProfileId;
-    if (activeProfileId === id) {
-      activeProfileId = profiles[0]?.id || "";
-    }
-
-    const nextModels = { ...toJS(current.models), profiles, activeProfileId };
     const nextCommandDraftProfileId =
       currentCommandDraftProfileId === id
-        ? profiles[0]?.id || ""
+        ? remaining[0]?.id || ""
         : currentCommandDraftProfileId;
 
     runInAction(() => {
       if (this.settings) {
-        this.settings.models = nextModels as any;
         this.settings.commandDraft = {
           profileId: nextCommandDraftProfileId,
         };
       }
     });
     await Promise.all([
-      window.gyshell.settings.set({ models: nextModels }),
+      // the active profile is deleted: the first one left becomes active
+      this.changeModelSettings({ type: "removeProfile", id }),
       window.gyshell.uiSettings.set({
         commandDraft: {
           profileId: nextCommandDraftProfileId,
@@ -3209,15 +3405,26 @@ export class AppStore {
   }
 
   async setActiveProfile(id: string): Promise<void> {
-    const current = this.settings ?? (await this.fetchCombinedSettings());
-    const nextModels = { ...toJS(current.models), activeProfileId: id };
+    await this.changeModelSettings({ type: "setActiveProfile", id });
+  }
 
-    runInAction(() => {
-      if (this.settings) {
-        this.settings.models.activeProfileId = id;
-      }
+  /**
+   * Sets the effort of one role of a profile, as chosen (calls clamp it to the model): the chat effort switch and the
+   * profile cards both call this. One named change, so a profile edited meanwhile elsewhere is kept; it applies from
+   * the next run. A role other than main of a global profile, and a role whose model has no effort levels, are refused
+   * before anything is written.
+   */
+  async setProfileEffort(
+    profileId: string,
+    role: ModelRole,
+    effort: ReasoningEffort,
+  ): Promise<void> {
+    await this.changeModelSettings({
+      type: "setProfileEffort",
+      profileId,
+      role,
+      effort,
     });
-    await window.gyshell.settings.set({ models: nextModels });
   }
 
   async saveProxy(entry: ProxyEntry): Promise<void> {

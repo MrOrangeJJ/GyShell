@@ -4,11 +4,11 @@ import type { AddressInfo } from 'node:net'
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages'
 import { ChatOpenAIResponses } from '@langchain/openai'
 import { z } from 'zod'
-import type { ModelReasoning, ReasoningEffort } from '@gyshell/shared'
+import type { ModelCapabilityStates, ModelReasoning, ModelRole, ReasoningEffort } from '@gyshell/shared'
 import type { ModelDefinition } from '../../../types'
 import { resolveCallPolicy } from '../callPolicy'
 import { digestOf } from '../canonical'
-import type { CallSite, CapabilityMap, ModelRole, PreparedRequest, StreamDecoder, TargetIdentity, TurnResult } from '../contracts'
+import type { CallSite, PreparedRequest, StreamDecoder, TargetIdentity, TurnResult } from '../contracts'
 import { ModelGateError, classifyModelError } from '../errors'
 import { messageContentHash, validateSidecarDraft, type NativeSidecarRecord } from '../nativeSidecar'
 import { TargetProjectionError, computePrefixDigests, prepareForTarget, withNativeReplay } from '../prepareForTarget'
@@ -31,14 +31,14 @@ const runCase = async (name: string, fn: () => Promise<void> | void): Promise<vo
   console.log(`PASS ${name}`)
 }
 
-const REASONING: Partial<CapabilityMap> = { nativeReasoningReplay: 'allowed' }
+const REASONING: Partial<ModelCapabilityStates> = { nativeReasoningReplay: 'allowed' }
 
 /** Reasoning section of a test reasoning model: off is sent as none; medium is the default. */
 const SECTION: ModelReasoning = { efforts: { off: 'none', low: 'low', medium: 'medium', high: 'high' }, defaultEffort: 'medium' }
 
 /** A Responses target; `reasoning: null` is a model without a reasoning section (no reasoning field is sent). */
 const target = (
-  capabilities: Partial<CapabilityMap> = REASONING,
+  capabilities: Partial<ModelCapabilityStates> = REASONING,
   overrides: Partial<TargetIdentity> = {},
   reasoning: ModelReasoning | null = SECTION
 ): TargetIdentity => {
@@ -403,7 +403,7 @@ const main = async () => {
     assert.deepEqual(noReplay.reasoning, { effort: 'medium', summary: 'auto' }, 'a summary whatever the replay switch')
     assert.equal('include' in noReplay, false, 'no encrypted reasoning without replay capability')
     // a summary state left in stored capabilities (normalization drops it) changes nothing
-    const legacyOff = buildResponsesBody(prepare(history(), { t: target({ ...REASONING, reasoningSummary: 'forbidden' } as unknown as Partial<CapabilityMap>) }))
+    const legacyOff = buildResponsesBody(prepare(history(), { t: target({ ...REASONING, reasoningSummary: 'forbidden' } as unknown as Partial<ModelCapabilityStates>) }))
     assert.deepEqual(legacyOff.reasoning, { effort: 'medium', summary: 'auto' })
     assert.deepEqual(legacyOff.include, ['reasoning.encrypted_content'])
     const thinkingPass = buildResponsesBody(calls.thinkingPass)
@@ -883,7 +883,7 @@ const main = async () => {
       assert.deepEqual(projection.skipped.map((item) => item.reason), expected)
       assert.equal(JSON.stringify(buildResponsesBody(withNativeReplay(p, projection.prepared.nativeReplay))).includes(ENCRYPTED), false)
     }
-    const withTarget = (overrides: Partial<TargetIdentity>, capabilities: Partial<CapabilityMap> = REASONING) =>
+    const withTarget = (overrides: Partial<TargetIdentity>, capabilities: Partial<ModelCapabilityStates> = REASONING) =>
       prepare(followUp(r1), { t: target(capabilities, overrides) })
     check(withTarget({ model: 'gpt-4.1-nano' }), [record], ['replay_key'])
     check(withTarget({ credentialRef: 'other-account' }), [record], ['replay_key'])
@@ -1006,7 +1006,7 @@ const main = async () => {
     // a decision is one plain tool call: no capability state of the target refuses the target's own policy
     assert.deepEqual(names(bare, { ...policy, targetFingerprint: bare.targetFingerprint }), [])
     // temperature is not a capability: a sampling state left in stored capabilities (normalization drops it) refuses nothing
-    const legacy = target({ sampling: 'forbidden' } as unknown as Partial<CapabilityMap>)
+    const legacy = target({ sampling: 'forbidden' } as unknown as Partial<ModelCapabilityStates>)
     assert.deepEqual(names(legacy, { ...policy, targetFingerprint: legacy.targetFingerprint }), [])
   })
 
