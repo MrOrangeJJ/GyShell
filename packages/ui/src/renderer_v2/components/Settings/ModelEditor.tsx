@@ -26,6 +26,7 @@ import {
   EDITOR_API_TYPES,
   apiKeyCanBeSaved,
   capabilitySwitchContext,
+  cardName,
   capabilitySwitchOn,
   defaultBaseUrl,
   editorApiType,
@@ -105,23 +106,28 @@ function EditorField(props: {
  * Reasoning (switch, level table beside the replay switch);
  * request parameters. The switches and the reasoning
  * section read and write through modelEditorModel, so an untouched switch or
- * section is saved as it was.
+ * section is saved as it was. With `duplicateOf` it adds a new model that
+ * starts as a copy of that one (a new id, its name marked as a copy); nothing
+ * is stored until Save.
  */
 export const ModelEditor = observer(
   ({
     store,
     modelId,
+    duplicateOf,
     onClose,
   }: {
     store: AppStore;
     modelId?: string;
+    duplicateOf?: string;
     onClose: () => void;
   }) => {
     const t = store.i18n.t;
-    // the model as the editor opened it (a new model: its initial switches); every "as it was" rule compares to this
+    // the model as the editor opened it (a new model: its initial switches; a copy: the model it copies); every
+    // "as it was" rule compares to this
     const [opened] = useState(() => {
       const existing = store.settings?.models.items.find(
-        (m) => m.id === modelId,
+        (m) => m.id === (modelId ?? duplicateOf),
       );
       const endpoint = existing ? resolveModelEndpoint(existing) : undefined;
       return {
@@ -146,6 +152,12 @@ export const ModelEditor = observer(
       if (existing) {
         return {
           ...existing,
+          ...(duplicateOf
+            ? {
+                id: `model-${Date.now()}`,
+                name: t.common.copyName(cardName(existing.name)),
+              }
+            : {}),
           maxTokens:
             typeof existing.maxTokens === "number"
               ? existing.maxTokens
@@ -307,7 +319,11 @@ export const ModelEditor = observer(
         >
           <div className="editor-header">
             <h3 id="model-editor-title">
-              {modelId ? t.settings.editModel : t.settings.addModel}
+              {duplicateOf
+                ? t.settings.duplicateModel
+                : modelId
+                  ? t.settings.editModel
+                  : t.settings.addModel}
             </h3>
             <button
               className="icon-btn-sm"

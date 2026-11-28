@@ -9,6 +9,9 @@ export const en = {
     save: "Save",
     delete: "Delete",
     edit: "Edit",
+    duplicate: "Duplicate",
+    /** the name a duplicate starts with */
+    copyName: (name: string) => (name ? `${name} copy` : "Copy"),
     create: "Create",
     close: "Close",
     add: "Add",
@@ -100,6 +103,7 @@ export const en = {
     profileActiveFor: (name: string) => `Active profile: ${name}`,
     deleteProfileFor: (name: string) => `Delete profile: ${name}`,
     deleteModelFor: (name: string) => `Delete model: ${name}`,
+    duplicateModelFor: (name: string) => `Duplicate model: ${name}`,
     newProfile: "New Profile",
     profileKind: "Profile kind",
     profileKinds: {
@@ -134,6 +138,7 @@ export const en = {
     profileChangeToGlobalConfirm: "Change",
     addModel: "Add Model",
     editModel: "Edit Model",
+    duplicateModel: "Duplicate Model",
     modelFields: {
       name: "Name",
       model: "Model ID",
@@ -241,6 +246,8 @@ export const en = {
     modelCardReasoning: "Reasoning",
     modelCardNoReasoning: "None",
     modelCardImage: "Image",
+    /** the level ladder's accessible name: the offered levels, low to high */
+    modelCardLevels: (levels: string) => `Levels: ${levels}`,
     modelReasoningKinds: {
       effort: "Effort",
       budget: "Token budget",
@@ -461,6 +468,7 @@ export const en = {
     targetPort: "Target Port",
     localPort: "Local Port",
     jumpHost: "Jump Host",
+    duplicateConnectionFor: (name: string) => `Duplicate connection: ${name}`,
   },
   terminal: {
     local: "Local",

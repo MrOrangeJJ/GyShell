@@ -1,6 +1,10 @@
 import React from "react";
-import { Box, Trash2 } from "lucide-react";
-import { reasoningLevelLabel } from "@gyshell/shared";
+import { Box, Copy, Trash2 } from "lucide-react";
+import {
+  REASONING_EFFORTS,
+  reasoningLevelLabel,
+  type ReasoningEffort,
+} from "@gyshell/shared";
 import type { ModelDefinition } from "../../lib/ipcTypes";
 import {
   cardName,
@@ -51,73 +55,129 @@ function ReasoningFact(props: {
       return `${label} → ${sentAs(t, modelCardLevelSend(endpoint, reasoning, row))}`;
     })
     .join("\n");
+  const shown = (level: ReasoningEffort) =>
+    reasoningLevelLabel(reasoning.names, level, t.chat.effortLevels);
+  const offered = new Set(reasoning.levels.map(({ level }) => level));
   return (
     <dd className="model-card-reasoning" title={title}>
       <span className="model-card-kind">
         {t.settings.modelReasoningKinds[reasoning.kind]}
       </span>
-      <span className="model-card-levels">
-        {reasoning.levels.map(({ level }) => (
-          <span
+      {/* every standard level, low to high, as a rising bar: offered ones
+          filled, the default in the accent color */}
+      <span
+        className="model-card-ladder"
+        role="img"
+        aria-label={t.settings.modelCardLevels(
+          reasoning.levels.map(({ level }) => shown(level)).join(", "),
+        )}
+      >
+        {REASONING_EFFORTS.map((level, step) => (
+          <i
             key={level}
+            style={{ "--step": step } as React.CSSProperties}
             className={
-              level === reasoning.defaultEffort ? "is-default" : undefined
+              level === reasoning.defaultEffort
+                ? "is-default"
+                : offered.has(level)
+                  ? "is-offered"
+                  : undefined
             }
-          >
-            {reasoningLevelLabel(reasoning.names, level, t.chat.effortLevels)}
-          </span>
+          />
         ))}
+      </span>
+      <span className="model-card-default">
+        {shown(reasoning.defaultEffort)}
       </span>
     </dd>
   );
 }
 
 /**
- * One base model of Settings > Model, as a card of the models grid: name and
- * model ID, the Image tag when read_file may send it images, then where
- * requests go (host; "default" when the base URL is blank), the API and
- * dialect, and how reasoning is sent (kind, offered levels with the default
- * marked; the tooltip lists what each level sends). A click anywhere opens
- * the editor; the name is a button so the keyboard reaches it too. Delete
- * shows on hover and focus.
+ * One base model of Settings > Model, as a row of the models list: name and
+ * model ID, then where requests go (host; "default" when the base URL is
+ * blank), the API and dialect, and how reasoning is sent (kind, a ladder of
+ * the offered levels, the default level; the tooltip lists what each level
+ * sends), each under its label, then the Image tag when read_file may send it
+ * images. The rows share their columns, so the facts line up down the list. A
+ * click anywhere opens the editor; the name is a button so the keyboard
+ * reaches it too. Duplicate and Delete show on hover and focus.
  */
 export function ModelCard(props: {
   t: any;
   item: ModelDefinition;
   onOpen: () => void;
+  onDuplicate: () => void;
   onDelete: () => void;
 }): React.ReactElement {
   const { t, item } = props;
   const endpoint = modelCardEndpoint(item);
   const reasoning = modelCardReasoning(item);
   const image = modelListStatus(item).image;
-  // every card has one: its name says which model it deletes
+  // every card has them: their names say which model they act on
   const name = cardName(item.name);
   const deleteLabel = name ? t.settings.deleteModelFor(name) : t.common.delete;
+  const duplicateLabel = name
+    ? t.settings.duplicateModelFor(name)
+    : t.common.duplicate;
   // the name button opens the editor; without a name it is named by the model ID
   const openLabel = name
     ? undefined
     : cardName(item.model) || t.settings.editModel;
 
   return (
-    <div className="model-card" onClick={props.onOpen}>
-      <div className="model-card-header">
-        <div className="model-icon">
-          <Box size={14} />
+    <div className="model-row" onClick={props.onOpen}>
+      <div className="model-icon">
+        <Box size={14} />
+      </div>
+      <div className="model-card-title">
+        <button
+          type="button"
+          className="model-name"
+          title={openLabel ?? item.name}
+          aria-label={openLabel}
+        >
+          {item.name}
+        </button>
+        <div className="model-id" title={item.model}>
+          {item.model}
         </div>
-        <div className="model-card-title">
-          <button
-            type="button"
-            className="model-name"
-            title={openLabel ?? item.name}
-            aria-label={openLabel}
-          >
-            {item.name}
-          </button>
-          <div className="model-id" title={item.model}>
-            {item.model}
-          </div>
+      </div>
+      <dl className="model-card-facts">
+        <div className="model-card-fact">
+          <dt>{t.settings.modelCardEndpoint}</dt>
+          <dd title={endpoint.url}>
+            <span className="model-card-text">{endpoint.address}</span>
+            {endpoint.isDefault ? (
+              <span className="model-card-muted">
+                {t.settings.modelCardDefaultUrl}
+              </span>
+            ) : null}
+          </dd>
         </div>
+        <div className="model-card-fact">
+          <dt>{t.settings.modelCardApi}</dt>
+          <dd>
+            <span className="model-card-text">
+              {t.settings.modelApiTypes[endpoint.apiType]}
+            </span>
+            {endpoint.dialect === "none" ? null : (
+              <span
+                className="model-card-muted"
+                title={t.settings.modelFields.dialect}
+              >
+                {t.settings.modelDialects[endpoint.dialect]}
+              </span>
+            )}
+          </dd>
+        </div>
+        <div className="model-card-fact">
+          <dt>{t.settings.modelCardReasoning}</dt>
+          <ReasoningFact t={t} endpoint={endpoint} reasoning={reasoning} />
+        </div>
+      </dl>
+      {/* always rendered, so a row without the tag keeps its columns */}
+      <div className="model-row-tags">
         {image ? (
           <span
             className="tag image"
@@ -126,6 +186,20 @@ export function ModelCard(props: {
             {t.settings.modelCardImage}
           </span>
         ) : null}
+      </div>
+      <div className="model-row-actions">
+        <button
+          type="button"
+          className="icon-btn-sm model-duplicate-btn"
+          title={duplicateLabel}
+          aria-label={duplicateLabel}
+          onClick={(event) => {
+            event.stopPropagation();
+            props.onDuplicate();
+          }}
+        >
+          <Copy size={14} />
+        </button>
         <button
           type="button"
           className="icon-btn-sm danger model-delete-btn"
@@ -139,33 +213,6 @@ export function ModelCard(props: {
           <Trash2 size={14} />
         </button>
       </div>
-      <dl className="model-card-facts">
-        <dt>{t.settings.modelCardEndpoint}</dt>
-        <dd title={endpoint.url}>
-          <span className="model-card-text">{endpoint.address}</span>
-          {endpoint.isDefault ? (
-            <span className="model-card-muted">
-              {t.settings.modelCardDefaultUrl}
-            </span>
-          ) : null}
-        </dd>
-        <dt>{t.settings.modelCardApi}</dt>
-        <dd>
-          <span className="model-card-text">
-            {t.settings.modelApiTypes[endpoint.apiType]}
-          </span>
-          {endpoint.dialect === "none" ? null : (
-            <span
-              className="model-card-muted"
-              title={t.settings.modelFields.dialect}
-            >
-              {t.settings.modelDialects[endpoint.dialect]}
-            </span>
-          )}
-        </dd>
-        <dt>{t.settings.modelCardReasoning}</dt>
-        <ReasoningFact t={t} endpoint={endpoint} reasoning={reasoning} />
-      </dl>
     </div>
   );
 }

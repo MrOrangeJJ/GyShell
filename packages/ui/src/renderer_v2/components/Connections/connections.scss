@@ -146,6 +146,11 @@
   background: transparent;
 }
 
+/* a section with Duplicate: one more icon column, before Edit */
+.connections-row.has-duplicate {
+  grid-template-columns: 1fr 34px 34px;
+}
+
 .connections-row:last-child {
   border-bottom: none;
 }

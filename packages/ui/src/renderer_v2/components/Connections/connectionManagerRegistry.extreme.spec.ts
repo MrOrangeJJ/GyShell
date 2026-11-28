@@ -79,5 +79,41 @@ runCase('section registry routes to matching settings entries', () => {
   )
 })
 
+runCase('an ssh connection duplicates into a new entry with everything but its id and name', () => {
+  const ssh = getConnectionManagerSectionDefinition('ssh')
+  const jumpHost = { id: 'ssh-jump', host: 'jump.example.com', port: 22, username: 'ops' }
+  const original = {
+    id: 'ssh-a',
+    name: 'Prod A',
+    host: 'a.example.com',
+    port: 2222,
+    username: 'deploy',
+    authMethod: 'privateKey',
+    password: '',
+    privateKey: '',
+    privateKeyPath: '~/.ssh/id_ed25519',
+    passphrase: 'secret',
+    jumpHost,
+    proxyId: 'proxy-a',
+    tunnelIds: ['tunnel-a'],
+  }
+  const before = JSON.stringify(original)
+  const copy = ssh.duplicateDraft?.(original, 'Prod A copy')
+  assertCondition(copy, 'the ssh section offers Duplicate')
+  assertCondition(String(copy.id).startsWith('ssh-') && copy.id !== original.id, 'the copy has a new ssh id')
+  assertEqual(copy.name, 'Prod A copy', 'the copy takes the given name')
+  const { id: _copyId, name: _copyName, ...copied } = copy
+  const { id: _id, name: _name, ...source } = original
+  assertEqual(JSON.stringify(copied), JSON.stringify(source), 'host, port, user, credentials, jump host, proxy and tunnels carry over')
+  assertEqual(JSON.stringify(original), before, 'the original is not changed')
+  assertCondition(
+    ssh.duplicateDraft?.(original, 'x').id !== copy.id,
+    'each copy gets its own id',
+  )
+  // the other sections offer no Duplicate
+  assertEqual(getConnectionManagerSectionDefinition('proxies').duplicateDraft, undefined, 'proxies: no Duplicate')
+  assertEqual(getConnectionManagerSectionDefinition('tunnels').duplicateDraft, undefined, 'tunnels: no Duplicate')
+})
+
 console.log('All connection manager registry extreme tests passed.')
 

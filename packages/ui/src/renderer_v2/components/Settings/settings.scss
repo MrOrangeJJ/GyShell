@@ -741,18 +741,39 @@
   grid-template-columns: 1fr auto;
 }
 
-/* Base models: one card per model, in the profile grid's columns */
-.model-cards {
+/*
+ * Base models: one row per model. The rows share the list's columns (subgrid),
+ * so names, endpoints, APIs and reasoning line up down the list; each fact
+ * sits under its label. The reasoning column takes the width its longest line
+ * needs (up to a cap; a long name of the default level is cut short) before
+ * the others share the rest. A list too narrow for every column folds each
+ * row into two lines: the name line, then the facts as label | value lines.
+ */
+.model-rows {
+  container: model-rows / inline-size;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 10px;
+  /* auto, not 24px: a subgrid row's padding and border are added to its first
+     item's track, which must grow to hold them */
+  grid-template-columns:
+    [icon] auto
+    [title] minmax(140px, 1fr)
+    [endpoint] minmax(0, 1fr)
+    [api] minmax(0, 1fr)
+    [reasoning] fit-content(220px)
+    [tags] auto
+    [actions] auto;
+  column-gap: 14px;
+  row-gap: 4px;
 }
 
-.model-card {
+.model-row {
   position: relative;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  min-height: 40px;
+  padding: 5px 6px 5px 10px;
   background: color-mix(in srgb, var(--fg) 2%, var(--panel-bg));
   border: 1px solid var(--border);
   border-radius: 2px;
@@ -778,19 +799,60 @@
       background: var(--accent);
     }
 
-    .model-delete-btn {
+    .model-row-actions {
       opacity: 1;
     }
   }
+
+  /* the facts are the row's endpoint, API and reasoning columns */
+  .model-card-facts {
+    display: contents;
+  }
 }
 
-.model-card-header {
+/* one fact: its label over its value */
+.model-card-fact {
+  min-width: 0;
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 6px 7px 10px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-row-tags {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Duplicate and Delete: shown on the row's hover and focus */
+.model-row-actions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+}
+
+/* below this width the one-line row would cut the endpoint and API to a few
+   characters */
+@container model-rows (max-width: 780px) {
+  .model-row {
+    grid-template-columns: 24px minmax(0, 1fr) auto auto;
+    column-gap: 10px;
+    row-gap: 6px;
+    padding-block: 7px;
+
+    .model-card-facts {
+      grid-row: 2;
+      grid-column: 2 / -1;
+      display: grid;
+      grid-template-columns: max-content minmax(0, 1fr);
+      column-gap: 10px;
+      row-gap: 4px;
+      align-items: baseline;
+    }
+
+    .model-card-fact {
+      display: contents;
+    }
+  }
 }
 
 .model-icon {
@@ -829,7 +891,7 @@
   text-overflow: ellipsis;
   outline: none;
 
-  /* the card's keyboard stop: its focus must not look like the pointer's hover */
+  /* the row's keyboard stop: its focus must not look like the pointer's hover */
   &:focus-visible {
     text-decoration: underline;
     text-decoration-color: var(--accent);
@@ -865,19 +927,9 @@
   border: 1px solid color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
-.model-delete-btn {
-  opacity: 0;
-}
-
-/* label | value lines under the header */
+/* a row's endpoint, API and reasoning (laid out by .model-row) */
 .model-card-facts {
   margin: 0;
-  padding: 8px 10px 9px;
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  column-gap: 10px;
-  row-gap: 5px;
-  align-items: baseline;
 
   dt {
     font-family: var(--font-mono);
@@ -914,46 +966,51 @@
   color: color-mix(in srgb, var(--fg) 50%, transparent);
 }
 
+/* the reasoning line never wraps: the kind and the ladder stay whole, a long
+   name of the default level is cut short (the tooltip lists every level) */
 .model-card-facts dd.model-card-reasoning {
-  flex-wrap: wrap;
-  row-gap: 2px;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .model-card-kind {
+  flex-shrink: 0;
   white-space: nowrap;
 }
 
-/* offered levels; the default is marked. A model's own name of a level may
-   have spaces, so each level stays on one line and a dot (not read out)
-   separates it from the next; one wider than the card is cut short (the
-   card's tooltip has every name in full) */
-.model-card-levels {
+/* the seven standard levels, Off to Max, as rising bars: offered ones filled,
+   the default in the accent color, the others faint */
+.model-card-ladder {
+  flex-shrink: 0;
+  align-self: center;
   display: inline-flex;
-  flex-wrap: wrap;
-  gap: 2px 7px;
-  min-width: 0;
-  max-width: 100%;
-  color: color-mix(in srgb, var(--fg) 50%, transparent);
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
 
-  > span {
-    min-width: 0;
-    max-width: 100%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  > i {
+    width: 3px;
+    height: calc(3px + var(--step) * 4px / 3);
+    border-radius: 1px;
+    background: color-mix(in srgb, var(--fg) 14%, transparent);
   }
 
-  > span:not(:last-child)::after {
-    content: "\00b7" / "";
-    margin-left: 7px;
-    font-weight: 400;
-    color: color-mix(in srgb, var(--fg) 35%, transparent);
+  > .is-offered {
+    background: color-mix(in srgb, var(--fg) 55%, transparent);
   }
 
   > .is-default {
-    color: var(--accent);
-    font-weight: 700;
+    background: var(--accent);
   }
+}
+
+.model-card-default {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .spin {
@@ -970,10 +1027,10 @@
 }
 
 /*
- * Profiles grid. A global card (one line) takes one grid row and a composable
- * card (four lines) two, so cards of both kinds line up without stretching:
- * one row is half a composable card (header, four lines, padding and borders)
- * less one grid gap. Rows still grow when a card needs more (a no-key note).
+ * Profiles grid. Every card has one size, a composable card's: the header,
+ * four lines, padding and borders. A global card's one line sits at the top,
+ * where a composable card's first line is. A row grows only when a card needs
+ * more (a no-key note), and then all its cards grow alike.
  */
 .profiles-grid {
   --profile-header-h: 34px;
@@ -982,16 +1039,13 @@
   --profile-pad: 8px;
   --profile-gap: 10px;
   --profile-effort-w: 76px;
-  --profile-unit: calc(
-    (
-        var(--profile-header-h) + 2 * var(--profile-pad) + 4 *
-          var(--profile-line-h) + 3 * var(--profile-line-gap) + 2px -
-          var(--profile-gap)
-      ) / 2
+  --profile-card-h: calc(
+    var(--profile-header-h) + 2 * var(--profile-pad) + 4 *
+      var(--profile-line-h) + 3 * var(--profile-line-gap) + 2px
   );
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  grid-auto-rows: minmax(var(--profile-unit), auto);
+  grid-auto-rows: minmax(var(--profile-card-h), auto);
   gap: var(--profile-gap);
 }
 
@@ -1005,10 +1059,6 @@
   flex-direction: column;
   position: relative;
   min-width: 0;
-
-  &.is-composable {
-    grid-row: span 2;
-  }
 
   &::before {
     content: "";
@@ -1155,7 +1205,8 @@
   grid-template-columns: max-content minmax(0, 1fr) var(--profile-effort-w);
   column-gap: 6px;
   row-gap: var(--profile-line-gap);
-  align-content: center;
+  /* lines from the top: first lines line up across cards of both kinds */
+  align-content: start;
 }
 
 .profile-role-row {
@@ -1276,7 +1327,7 @@
   color: var(--fg-muted);
 }
 
-/* one grid row, like a global card */
+/* a card's size, like every profile card */
 .add-profile-btn {
   background: transparent;
   border: 1px dashed var(--border);

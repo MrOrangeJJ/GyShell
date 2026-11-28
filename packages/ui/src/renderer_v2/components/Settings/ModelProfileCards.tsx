@@ -143,8 +143,7 @@ function ProfileKindSwitch(props: {
  * a composable card has a line per role (Global, Action, Thinking,
  * Compaction), each with a model select (roles other than Global first offer
  * the model they use without one) and an effort select. Changing to global
- * asks first (`onChangeToGlobal`). A composable card takes two rows of the
- * grid, a global card one.
+ * asks first (`onChangeToGlobal`). Cards of both kinds have one size.
  */
 export const ModelProfileCard = observer(
   (props: {
@@ -167,13 +166,7 @@ export const ModelProfileCard = observer(
     const mainLabel = isGlobal
       ? t.settings.profileModel
       : t.settings.profileRoles.main;
-    const className = [
-      "profile-card",
-      isGlobal ? "is-global" : "is-composable",
-      props.isActive ? "active" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
+    const className = props.isActive ? "profile-card active" : "profile-card";
     // every card has these two: their names say which profile they make active or delete
     const name = cardName(profile.name);
     const activeLabel = name

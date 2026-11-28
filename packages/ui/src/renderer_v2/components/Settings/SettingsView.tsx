@@ -186,6 +186,10 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
   ({ store }) => {
     const t = store.i18n.t;
     const [editingModelId, setEditingModelId] = useState<string | null>(null);
+    // the model a new one starts as a copy of
+    const [duplicatingModelId, setDuplicatingModelId] = useState<string | null>(
+      null,
+    );
     const [showModelEditor, setShowModelEditor] = useState(false);
 
     const [cpDraft, setCpDraft] = useState<{
@@ -258,6 +262,13 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
 
   const openModelEditor = (id?: string) => {
       setEditingModelId(id || null);
+      setDuplicatingModelId(null);
+      setShowModelEditor(true);
+    };
+
+    const openModelDuplicate = (id: string) => {
+      setEditingModelId(null);
+      setDuplicatingModelId(id);
       setShowModelEditor(true);
     };
 
@@ -512,6 +523,7 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
           <ModelEditor 
             store={store} 
             modelId={editingModelId || undefined} 
+            duplicateOf={duplicatingModelId || undefined}
             onClose={() => setShowModelEditor(false)} 
           />
       )}
@@ -981,13 +993,14 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
                   </button>
               </div>
               
-              <div className="model-cards">
+              <div className="model-rows">
                 {store.settings?.models.items.map((item) => (
                   <ModelCard
                     key={item.id}
                     t={t}
                     item={item}
                     onOpen={() => openModelEditor(item.id)}
+                    onDuplicate={() => openModelDuplicate(item.id)}
                     onDelete={() => setDeleteConfirm({ kind: "model", id: item.id })}
                   />
                 ))}

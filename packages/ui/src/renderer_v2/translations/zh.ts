@@ -9,6 +9,9 @@ export const zh = {
     save: "保存",
     delete: "删除",
     edit: "编辑",
+    duplicate: "创建副本",
+    /** the name a duplicate starts with */
+    copyName: (name: string) => (name ? `${name} 副本` : "副本"),
     create: "创建",
     close: "关闭",
     add: "添加",
@@ -100,6 +103,7 @@ export const zh = {
     profileActiveFor: (name: string) => `当前配置：${name}`,
     deleteProfileFor: (name: string) => `删除配置：${name}`,
     deleteModelFor: (name: string) => `删除模型：${name}`,
+    duplicateModelFor: (name: string) => `创建模型副本：${name}`,
     newProfile: "新配置",
     profileKind: "配置类型",
     profileKinds: {
@@ -132,6 +136,7 @@ export const zh = {
     profileChangeToGlobalConfirm: "更改",
     addModel: "添加模型",
     editModel: "编辑模型",
+    duplicateModel: "创建模型副本",
     modelFields: {
       name: "名称",
       model: "模型 ID",
@@ -236,6 +241,8 @@ export const zh = {
     modelCardReasoning: "推理",
     modelCardNoReasoning: "无",
     modelCardImage: "图片",
+    /** the level ladder's accessible name: the offered levels, low to high */
+    modelCardLevels: (levels: string) => `档位：${levels}`,
     modelReasoningKinds: {
       effort: "强度",
       budget: "Token 预算",
@@ -450,6 +457,7 @@ export const zh = {
     targetPort: "目标端口",
     localPort: "本地端口",
     jumpHost: "跳板机",
+    duplicateConnectionFor: (name: string) => `创建连接副本：${name}`,
   },
   terminal: {
     local: "本地终端",

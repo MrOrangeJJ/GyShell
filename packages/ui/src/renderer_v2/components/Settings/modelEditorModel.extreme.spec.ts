@@ -1419,10 +1419,11 @@ runCase("model cards: each delete button names its model; the None and reasoning
   const scss = flat("settings.scss");
   for (const expected of [
     ".model-card-muted, .model-card-facts dd.model-card-none { flex-shrink: 0; color: color-mix(in srgb, var(--fg) 50%, transparent); }",
-    ".model-card-facts dd.model-card-reasoning { flex-wrap: wrap; row-gap: 2px; }",
-    // a name with spaces ("Deep Think") stays one level: each on one line, a dot (not read out) before the next;
-    // a level wider than the card (24 wide characters) is cut short instead of running past the card's edge
-    '.model-card-levels { display: inline-flex; flex-wrap: wrap; gap: 2px 7px; min-width: 0; max-width: 100%; color: color-mix(in srgb, var(--fg) 50%, transparent); > span { min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } > span:not(:last-child)::after { content: "\\00b7" / ""; margin-left: 7px; font-weight: 400;',
+    // the reasoning line never wraps; its kind ("Effort") and ladder stay whole
+    ".model-card-facts dd.model-card-reasoning { flex-wrap: nowrap; overflow: hidden; }",
+    ".model-card-kind { flex-shrink: 0; white-space: nowrap; }",
+    // the default level's name (a model's own name may be long) is cut short instead of running past the row
+    ".model-card-default { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
     // a switch's checkbox is hidden, so its row shows keyboard focus (.editor-row:focus-within keeps rows quiet)
     ".editor-row-toggle:has(.switch input:focus-visible) { border-color: var(--accent); }",
   ]) {
@@ -1430,6 +1431,32 @@ runCase("model cards: each delete button names its model; the None and reasoning
   }
   // and no selector starts with them bare (after a rule, a comma or a comment)
   assert.equal(/(^|[},/]) ?\.model-card-(none|reasoning)\b/.test(scss), false, "settings.scss: no bare .model-card-none or .model-card-reasoning selector");
+});
+
+runCase("model rows: Duplicate is named by its model; a copy's name says it is a copy", () => {
+  const duplicateOf = (name: unknown, t = en): string | undefined => {
+    const item = { id: "m", name, model: "gpt-x", apiType: "openai-chat" } as unknown as ModelDefinition;
+    let duplicated = 0;
+    const html = renderToStaticMarkup(
+      React.createElement(ModelCard, { t, item, onOpen() {}, onDuplicate() { duplicated += 1; }, onDelete() {} }),
+    );
+    assert.equal(duplicated, 0, "rendering duplicates nothing");
+    const tag = /<button[^>]*class="icon-btn-sm model-duplicate-btn"[^>]*>/.exec(html)?.[0];
+    assert.ok(tag, html);
+    const title = /\stitle="([^"]*)"/.exec(tag)?.[1];
+    const label = /\saria-label="([^"]*)"/.exec(tag)?.[1];
+    assert.equal(title, label, "title and name agree");
+    return label;
+  };
+  assert.equal(duplicateOf("GPT-5 nano"), "Duplicate model: GPT-5 nano");
+  assert.equal(duplicateOf("GPT-5 nano", zh), "创建模型副本：GPT-5 nano");
+  assert.equal(duplicateOf("   "), en.common.duplicate, "no name: plain Duplicate");
+  assert.equal(duplicateOf(undefined, zh), zh.common.duplicate);
+  // the name a copy starts with
+  assert.equal(en.common.copyName("Codex High"), "Codex High copy");
+  assert.equal(zh.common.copyName("Codex High"), "Codex High 副本");
+  assert.equal(en.common.copyName(""), "Copy");
+  assert.equal(zh.common.copyName(""), "副本");
 });
 
 runCase("a model or profile stored without a string name: the cards still render, and their buttons use the plain names", () => {
@@ -1451,7 +1478,7 @@ runCase("a model or profile stored without a string name: the cards still render
   // the real model card renders each, named with its name or plain "Delete"
   const deleteLabelOf = (name: unknown, t = en): string => {
     const item = { id: "m", name, model: "gpt-x", apiType: "openai-chat" } as unknown as ModelDefinition;
-    const html = renderToStaticMarkup(React.createElement(ModelCard, { t, item, onOpen() {}, onDelete() {} }));
+    const html = renderToStaticMarkup(React.createElement(ModelCard, { t, item, onOpen() {}, onDuplicate() {}, onDelete() {} }));
     const label = /class="icon-btn-sm danger model-delete-btn" title="([^"]*)" aria-label="([^"]*)"/.exec(html);
     assert.ok(label, `delete button rendered for ${JSON.stringify(name)}`);
     assert.equal(label[1], label[2], "title and name agree");
@@ -1464,7 +1491,7 @@ runCase("a model or profile stored without a string name: the cards still render
   // model ID, or plain "Edit Model" when that is blank too
   const openButtonOf = (name: unknown, model: unknown, t = en): { text: string; title?: string; label?: string } => {
     const item = { id: "m", name, model, apiType: "openai-chat" } as unknown as ModelDefinition;
-    const html = renderToStaticMarkup(React.createElement(ModelCard, { t, item, onOpen() {}, onDelete() {} }));
+    const html = renderToStaticMarkup(React.createElement(ModelCard, { t, item, onOpen() {}, onDuplicate() {}, onDelete() {} }));
     const button = /<button type="button" class="model-name"([^>]*)>([^<]*)<\/button>/.exec(html);
     assert.ok(button, `name button rendered for ${JSON.stringify(name)}`);
     const attr = (key: string) => new RegExp(`\\b${key}="([^"]*)"`).exec(button[1])?.[1];
@@ -1739,18 +1766,24 @@ runCase("a model card shows the model's display names of its levels, in the leve
     apiType: "openai-chat",
     reasoning: { efforts: { off: "none", high: "high", max: "ultra" }, defaultEffort: "max", names: { max: "Ultra", high: " bad" } },
   } as unknown as ModelDefinition;
-  const html = renderToStaticMarkup(React.createElement(ModelCard, { t: en, item, onOpen() {}, onDelete() {} }));
-  const levels = /<span class="model-card-levels">(.*?)<\/span><\/dd>/.exec(html);
-  assert.ok(levels, html);
-  assert.deepEqual([...levels[1].matchAll(/<span[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]), ["Off", "High", "Ultra"], "an invalid name shows the standard name");
-  assert.ok(levels[1].includes('<span class="is-default">Ultra</span>'), "the default is marked by its shown name");
+  const html = renderToStaticMarkup(React.createElement(ModelCard, { t: en, item, onOpen() {}, onDuplicate() {}, onDelete() {} }));
+  // the ladder: all seven standard levels, low to high; the offered ones filled, the default marked
+  const ladder = /<span class="model-card-ladder" role="img" aria-label="([^"]*)">(.*?)<\/span>/.exec(html);
+  assert.ok(ladder, html);
+  assert.equal(ladder[1], "Levels: Off, High, Ultra", "the ladder is named by the shown names of the offered levels (an invalid name shows the standard one)");
+  assert.deepEqual(
+    [...ladder[2].matchAll(/<i style="--step:(\d)"(?: class="([^"]*)")?><\/i>/g)].map((m) => [Number(m[1]), m[2] ?? ""]),
+    [[0, "is-offered"], [1, ""], [2, ""], [3, ""], [4, "is-offered"], [5, ""], [6, "is-default"]],
+  );
+  // then the default level, by its shown name
+  assert.ok(html.includes('<span class="model-card-default">Ultra</span>'), "the default, by the model's name of it");
   const title = /<dd class="model-card-reasoning" title="([^"]*)"/.exec(html);
   assert.ok(title, html);
   assert.deepEqual(title[1].split("\n"), ["Off → none", "High → high", "Max (Ultra) → ultra"], "a named level says which standard level it is");
   // a name that is its level's standard name is not repeated
   const same = { ...item, reasoning: { ...(item.reasoning as ModelReasoning), names: { max: "Max" } } } as ModelDefinition;
-  const sameHtml = renderToStaticMarkup(React.createElement(ModelCard, { t: en, item: same, onOpen() {}, onDelete() {} }));
+  const sameHtml = renderToStaticMarkup(React.createElement(ModelCard, { t: en, item: same, onOpen() {}, onDuplicate() {}, onDelete() {} }));
   assert.deepEqual(/<dd class="model-card-reasoning" title="([^"]*)"/.exec(sameHtml)?.[1].split("\n"), ["Off → none", "High → high", "Max → ultra"]);
-  const zhHtml = renderToStaticMarkup(React.createElement(ModelCard, { t: zh, item, onOpen() {}, onDelete() {} }));
+  const zhHtml = renderToStaticMarkup(React.createElement(ModelCard, { t: zh, item, onOpen() {}, onDuplicate() {}, onDelete() {} }));
   assert.deepEqual(/<dd class="model-card-reasoning" title="([^"]*)"/.exec(zhHtml)?.[1].split("\n").at(-1), "最高 (Ultra) → ultra");
 });

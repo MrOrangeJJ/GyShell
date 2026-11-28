@@ -10,6 +10,11 @@ export interface ConnectionManagerSectionDefinition {
   icon: LucideIcon
   getEntries: (store: AppStore) => any[]
   createDraft: () => any
+  /**
+   * A new entry that starts as a copy of `entry` (a new id, the given name);
+   * stored only when saved. Absent: the section offers no Duplicate.
+   */
+  duplicateDraft?: (entry: any, name: string) => any
   saveDraft: (store: AppStore, draft: any) => Promise<void>
   deleteEntry: (store: AppStore, id: string) => Promise<void>
 }
@@ -17,6 +22,9 @@ export interface ConnectionManagerSectionDefinition {
 const createSectionDefinition = (
   definition: ConnectionManagerSectionDefinition,
 ): ConnectionManagerSectionDefinition => definition
+
+const newSshConnectionId = (): string =>
+  `ssh-${crypto.randomUUID?.() ?? Math.random().toString(16).slice(2)}`
 
 export const CONNECTION_MANAGER_SECTIONS: readonly ConnectionManagerSectionDefinition[] =
   Object.freeze([
@@ -26,7 +34,7 @@ export const CONNECTION_MANAGER_SECTIONS: readonly ConnectionManagerSectionDefin
       icon: Server,
       getEntries: (store) => store.settings?.connections?.ssh ?? [],
       createDraft: () => ({
-        id: `ssh-${crypto.randomUUID?.() ?? Math.random().toString(16).slice(2)}`,
+        id: newSshConnectionId(),
         name: '',
         host: '',
         port: 22,
@@ -36,6 +44,13 @@ export const CONNECTION_MANAGER_SECTIONS: readonly ConnectionManagerSectionDefin
         privateKey: '',
         privateKeyPath: '',
         passphrase: '',
+      }),
+      // host, port, user, credentials and jump host carry over; edits replace
+      // nested values, so the copy shares nothing it could change in the original
+      duplicateDraft: (entry, name) => ({
+        ...entry,
+        id: newSshConnectionId(),
+        name,
       }),
       saveDraft: async (store, draft) => {
         const next = {

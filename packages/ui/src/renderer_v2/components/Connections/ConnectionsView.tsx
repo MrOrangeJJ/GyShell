@@ -1,6 +1,6 @@
 import React from 'react'
 import { observer } from 'mobx-react-lite'
-import { ArrowLeft, KeyRound, LockKeyhole, Pencil, Plus, Save, Server, Shield, Trash2, Waypoints } from 'lucide-react'
+import { ArrowLeft, Copy, KeyRound, LockKeyhole, Pencil, Plus, Save, Server, Shield, Trash2, Waypoints } from 'lucide-react'
 import type { AppStore } from '../../stores/AppStore'
 import { PortForwardType, type TunnelEntry } from '../../lib/ipcTypes'
 import './connections.scss'
@@ -45,6 +45,15 @@ export const ConnectionsView: React.FC<{ store: AppStore }> = observer(({ store 
   function startEdit(entry: any) {
     setEditingId(entry.id)
     setDraft({ ...entry })
+  }
+
+  /** Opens a new entry that starts as a copy of `entry`; it is stored on Save. */
+  function startDuplicate(entry: any) {
+    if (!sectionDefinition.duplicateDraft) return
+    const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+    const nextDraft = sectionDefinition.duplicateDraft(entry, t.common.copyName(name))
+    setEditingId(nextDraft.id)
+    setDraft(nextDraft)
   }
 
   async function saveDraft() {
@@ -123,7 +132,7 @@ export const ConnectionsView: React.FC<{ store: AppStore }> = observer(({ store 
 
             <div className="connections-split">
               <div className="connections-table">
-                <div className="connections-row header">
+                <div className="connections-row header has-duplicate">
                   <div className="connections-row-main header-main">
                     <div>{t.common.name}</div>
                     <div>{t.common.host}</div>
@@ -131,24 +140,46 @@ export const ConnectionsView: React.FC<{ store: AppStore }> = observer(({ store 
                     <div>{t.common.user}</div>
                   </div>
                   <div className="row-icon header-icon" aria-hidden="true" />
+                  <div className="row-icon header-icon" aria-hidden="true" />
                 </div>
-                {ssh.map((c) => (
-                  <div key={c.id} className={editingId === c.id ? 'connections-row is-active' : 'connections-row'}>
-                    <button
-                      className="connections-row-main"
-                      onClick={() => startEdit(c)}
-                      title={t.common.edit}
+                {ssh.map((c) => {
+                  const name = typeof c.name === 'string' ? c.name.trim() : ''
+                  const duplicateLabel = name
+                    ? t.connections.duplicateConnectionFor(name)
+                    : t.common.duplicate
+                  return (
+                    <div
+                      key={c.id}
+                      className={
+                        editingId === c.id
+                          ? 'connections-row has-duplicate is-active'
+                          : 'connections-row has-duplicate'
+                      }
                     >
-                      <div>{c.name}</div>
-                      <div>{c.host}</div>
-                      <div>{c.port}</div>
-                      <div>{c.username}</div>
-                    </button>
-                    <button className="row-icon" title={t.common.edit} onClick={() => startEdit(c)}>
-                      <Pencil size={14} strokeWidth={2} />
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        className="connections-row-main"
+                        onClick={() => startEdit(c)}
+                        title={t.common.edit}
+                      >
+                        <div>{c.name}</div>
+                        <div>{c.host}</div>
+                        <div>{c.port}</div>
+                        <div>{c.username}</div>
+                      </button>
+                      <button
+                        className="row-icon"
+                        title={duplicateLabel}
+                        aria-label={duplicateLabel}
+                        onClick={() => startDuplicate(c)}
+                      >
+                        <Copy size={14} strokeWidth={2} />
+                      </button>
+                      <button className="row-icon" title={t.common.edit} onClick={() => startEdit(c)}>
+                        <Pencil size={14} strokeWidth={2} />
+                      </button>
+                    </div>
+                  )
+                })}
                 {!ssh.length ? <div className="connections-empty">No SSH connections yet.</div> : null}
               </div>
 
