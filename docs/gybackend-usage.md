@@ -73,14 +73,20 @@ Common variables:
 - `GYBACKEND_DATA_DIR`: data dir (default `<cwd>/.gybackend-data`)
 - `GYBACKEND_BOOTSTRAP_LOCAL_TERMINAL`: auto-create local terminal (`true` by default)
 - `GYBACKEND_TERMINAL_ID`, `GYBACKEND_TERMINAL_TITLE`, `GYBACKEND_TERMINAL_CWD`, `GYBACKEND_TERMINAL_SHELL`
-- `GYBACKEND_MODEL`, `GYBACKEND_API_KEY`, `GYBACKEND_BASE_URL`: optional bootstrap model profile
+- `GYBACKEND_MODEL`, `GYBACKEND_API_KEY`, `GYBACKEND_BASE_URL`: optional bootstrap model profile (an OpenAI Chat Completions model in a Global profile)
 
 Start logs print websocket endpoint state and settings path.
+
+Only one GyShell process (another `gybackend`, or a desktop app using the same folder) can use a data directory at a time. A second one exits at startup with `Another GyShell process is using the data folder …`.
+
+When upgrading to v3.0.0, the first start upgrades `settings.json` (keeping `settings.backup-YYYYMMDD-HHMMSS.json`) and the conversation history (keeping `gyshell-history.sqlite.backup-v1-….sqlite3`) in the data directory before the gateway starts. The upgrade is one-way; see the [upgrade notes](../changelogs/v3.0.0.md#upgrade-notes). A `settings.json` that cannot be read is moved aside (also as `settings.backup-YYYYMMDD-HHMMSS.json`) and the defaults are used.
 
 ### 5. Config Mutation Boundary
 
 `settings:set` over websocket RPC does **not** allow changing `settings.gateway.ws`.
 Gateway exposure policy changes should be done through desktop settings (or runtime env before startup).
+
+`settings:set` also refuses `models`. Model settings change one named change at a time through `settings:changeModels` (`gyll settings change-models`); see [`cli-usage.md`](./cli-usage.md).
 
 ### 6. Security Checklist
 
@@ -165,14 +171,20 @@ npm --workspace @gyshell/gybackend run start
 - `GYBACKEND_DATA_DIR`：数据目录（默认 `<cwd>/.gybackend-data`）
 - `GYBACKEND_BOOTSTRAP_LOCAL_TERMINAL`：是否自动创建本地 terminal（默认 `true`）
 - `GYBACKEND_TERMINAL_ID`、`GYBACKEND_TERMINAL_TITLE`、`GYBACKEND_TERMINAL_CWD`、`GYBACKEND_TERMINAL_SHELL`
-- `GYBACKEND_MODEL`、`GYBACKEND_API_KEY`、`GYBACKEND_BASE_URL`：可选的模型引导配置
+- `GYBACKEND_MODEL`、`GYBACKEND_API_KEY`、`GYBACKEND_BASE_URL`：可选的模型引导配置（一个使用 OpenAI Chat Completions 的模型，放在全局配置中）
 
 启动日志会输出 websocket 端点状态和 settings 路径。
+
+同一个数据目录同一时间只能由一个 GyShell 进程使用（另一个 `gybackend`，或使用同一目录的桌面端）。第二个进程会在启动时退出，并提示 `Another GyShell process is using the data folder …`。
+
+升级到 v3.0.0 后的首次启动，会在网关启动前升级数据目录中的 `settings.json`（保留 `settings.backup-YYYYMMDD-HHMMSS.json`）和聊天历史（保留 `gyshell-history.sqlite.backup-v1-….sqlite3`）。升级不可逆，详见 [升级须知](../changelogs/v3.0.0.md#upgrade-notes-zh)。无法读取的 `settings.json` 会被移到一旁（同样命名为 `settings.backup-YYYYMMDD-HHMMSS.json`），并改用默认设置。
 
 ### 5. 配置修改边界
 
 通过 websocket RPC 调用 `settings:set` 时，**不允许**修改 `settings.gateway.ws`。
 网关暴露策略应通过桌面设置（或启动前环境变量）控制。
+
+`settings:set` 同样不能修改 `models`。模型设置需通过 `settings:changeModels`（`gyll settings change-models`）每次提交一个变更，详见 [`cli-usage.md`](./cli-usage.md)。
 
 ### 6. 安全建议清单
 

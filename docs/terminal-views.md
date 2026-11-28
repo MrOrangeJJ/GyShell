@@ -1,6 +1,6 @@
 # Terminal Views and History
 
-GyShell offers two desktop terminal views. **Classic is the default**; **Block** is an opt-in view selected in Settings → Terminal or the terminal footer. The `terminal.viewMode` setting applies across a window's terminal panels and persists across restarts.
+GyShell offers two desktop terminal views. **Classic is the default**; **Block** is an opt-in view selected in Settings → General → Terminal View or the terminal footer. The `terminal.viewMode` setting is shared by every terminal panel and persists across restarts.
 
 ## One terminal, two views
 

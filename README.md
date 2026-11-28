@@ -1,7 +1,7 @@
 # <img src="./demo_imgs/icon.png" width="40" height="40" align="center" style="margin-right: 10px;"> GyShell
 
 > [!WARNING]
-> **Recommendation for newer, more capable models:** For current smarter models (for example, `gpt-5.6-sol`, `claude opus 5`, and `kimi-k3`), we recommend going to **Settings → Workflow** and disabling every switch except **First-Turn Thinking Model** and **Repetition Loop Guard**. Testing shows that newer models no longer need the other mechanisms as auxiliary constraints; leaving them enabled may slow task completion and can even reduce result quality.
+> **Recommendation for newer, more capable models:** For current smarter models (for example, `gpt-6.1-sol`, `claude opus 5-5`, and `glm-5.3`), we recommend going to **Settings → Workflow** and disabling every switch except **First-Turn Thinking Model** and **Repetition Loop Guard**. Testing shows that newer models no longer need the other mechanisms as auxiliary constraints; leaving them enabled may slow task completion and can even reduce result quality.
 
 > **The AI-Native Terminal that thinks, executes, and collaborates with you.**
 
@@ -10,13 +10,13 @@
 [![Shell](https://img.shields.io/badge/Shell-Zsh%20%7C%20Bash%20%7C%20PowerShell-orange)](#key-capabilities)
 
 English README | [中文 README](./README.zh-CN.md)  
-Latest release notes: [`changelogs/v2.0.0.md`](./changelogs/v2.0.0.md)
+Latest release notes: [`changelogs/v3.0.0.md`](./changelogs/v3.0.0.md)
 
 > [!IMPORTANT]
-> 🚀 **v2.0.0 headline feature: Terminal Block view.** Every command and its output become a clear block, with the live prompt docked below. Agent commands are titled by their **intent**, such as "Reproduce the failing test" or "Verify the fix", so you can see what the Agent did and why at a glance.
+> 🚀 **v3.0.0 headline feature: a new model layer.** Choose **OpenAI Chat Completions**, **OpenAI Responses**, or **Anthropic Messages** for each model, with built-in **DeepSeek, Kimi, GLM, and OpenRouter** reasoning dialects. Every model offers its own reasoning levels, from **Off** to **Max**, and you switch the effort right from the chat.
 
 > [!TIP]
-> **Try it:** click the **Block** icon in any terminal footer, or go to **Settings → General → Terminal View**. Classic view also gains command marks and a searchable **Find command** navigator. **[Read the v2.0.0 release notes ->](./changelogs/v2.0.0.md)**
+> **Try it:** open **Settings → Model**, edit a model, and turn on **Reasoning Model**. Then use the **effort switch** next to the profile selector under the chat input. The first launch of v3.0.0 upgrades your history and settings once, with backups; see the upgrade note below. **[Read the v3.0.0 release notes ->](./changelogs/v3.0.0.md)**
 
 If you have any suggestions or questions, please feel free to submit them in [GitHub Discussions](https://github.com/MrOrangeJJ/GyShell/discussions).
 
@@ -28,14 +28,17 @@ Usage guides:
 > [!WARNING]
 > **Active Development**: GyShell evolves quickly. If a version introduces history compatibility breaks, it will be called out explicitly in release notes.
 
+> [!CAUTION]
+> **v3.0.0 upgrade note**: the first launch upgrades your conversation history and model settings once and shows the progress in the window (a 2.2 GB history takes about 46 seconds). GyShell keeps `gyshell-history.sqlite.backup-v1-….sqlite3` and `gyshell-backend-settings.backup-….json` next to the originals. The upgrade is one-way: keep these backups if you might go back to an older version. Profile efforts start at each model's default, and GyShell no longer sends a temperature of its own. See the [upgrade notes](./changelogs/v3.0.0.md#upgrade-notes).
+
 > [!NOTE]
-> **v1.4.0 upgrade note**: the first launch after upgrading from a pre-1.4.0 version may briefly block while GyShell migrates legacy JSON history into SQLite and writes timestamped backup files. v1.4.3 has no additional migration step.
+> **v1.4.0 upgrade note**: the first launch after upgrading from a pre-1.4.0 version may briefly block while GyShell migrates legacy JSON history into SQLite and writes timestamped backup files.
 
 <p align="center">
-  <img src="./demo_imgs/v2.0.0_block_view_dark.png" width="100%" alt="GyShell dark theme: the Agent fixes a failing test while each command appears as an intent-labeled block">
+  <img src="./demo_imgs/v3.0.0_workspace_dark.png" width="100%" alt="GyShell dark theme: the Agent fixes a failing test; the chat shows Copy and Branch on the finished answer and the effort switch under the input, while the read-only Block view lists every command">
 </p>
 <p align="center">
-  <img src="./demo_imgs/v2.0.0_block_view_light.png" width="100%" alt="GyShell light theme: the same Agent run in Block view">
+  <img src="./demo_imgs/v3.0.0_workspace_light.png" width="100%" alt="GyShell light theme: the same Agent run in the read-only Block view">
 </p>
 <p align="center">
   <video controls width="100%" src="https://github.com/user-attachments/assets/f9daf884-bda0-4a58-8a6d-934db0eddeb5"></video>
@@ -51,7 +54,8 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 
 - **Persistent execution loop**: observe output -> reason -> continue.
 - **Human-in-the-loop by design**: intervene anytime without breaking flow.
-- **Readable command history**: Block view shows every command as a labeled block, and Agent commands are titled by their intent.
+- **Native model APIs with your choice of effort**: each model speaks OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages, offers its own reasoning levels, and runs at the effort you pick from the chat.
+- **Readable command history**: the read-only Block view shows every command as a labeled block, and Agent commands are titled by their intent.
 - **Multi-tab orchestration**: compile, inspect logs, and run fixes in parallel tabs.
 - **Global tab inventory**: scan, reopen, drag, close, and create terminal/chat tabs from a dedicated list panel.
 - **Workspace persistence**: terminal tabs, panel layout, and saved layout slots can survive restarts and restore quickly.
@@ -76,21 +80,25 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **For multi-device and agent flow**: desktop + command CLI + mobile-web with shared gateway semantics.
 - **For multimodal workflows**: text and image inputs can be combined in one execution turn.
 
-## v2.0.0 Key Highlights
+## v3.0.0 Key Highlights
 
-- 🚀 **Terminal Block view**: every command becomes a readable block with exit status, duration, and folded output. Open a block for full details, including whether you or the Agent ran it.
-- **Intent-first Agent commands**: Agent commands are titled by what they are meant to do, with the real command and the name of the chat that ran it underneath.
-- **A live tail that stays put**: running output streams into the prompt dock without duplicate lines or scroll jitter. **Jump to latest** shows how many new lines arrived.
-- **Find command in Classic view**: gutter marks plus a searchable navigator with an **Issues only** filter and Agent/user/running markers.
-- **Terminal history across restarts**: output, activity, and Agent command records survive restarts, with a marker where the previous session ended. It is on by default and controlled by **Save Terminal History**.
-- **Repetition Loop Guard**: looping text, reasoning, or tool calls are stopped, removed from the chat, and silently retried. It is on by default.
-- **Bounded long runs**: token-budget compaction keeps long autonomous runs under the context limit. In replay tests, 1,000 rounds stayed under the limit; previously they grew past one million tokens.
-- **Fast, huge chat histories**: paged loading and a virtualized list keep very long sessions quick to open and smooth to scroll.
-- **Self-healing window**: a crashed or frozen window reloads automatically while sessions keep running. Repeated failures fall back to safe mode.
-- **Reliability fixes**: smoother macOS Full Disk Access setup, Skills from symlinked folders, multi-file mentions on drop, exact terminal IDs in `gyll`, and more reliable Windows PowerShell and ConPTY sessions.
+- 🚀 **A new model layer**: pick OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages per model. DeepSeek, Kimi, GLM, and OpenRouter reasoning dialects are chosen from the base URL. Responses and Anthropic keep their own reasoning and send it back only to the same model.
+- **Reasoning levels per model**: offer any of Off, Minimal, Low, Medium, High, Extra High, and Max, with the value sent for each, a default, and optional provider names such as "Ultra". A level a model lacks runs at the next higher level it offers (or, if there is none, the next lower one).
+- **Global and Composable profiles**: one model for every call, or a model and an effort for each of the Global, Action, Thinking, and Compaction roles.
+- **Effort switch in the chat**: next to the profile selector on the desktop, beside the profile select on the phone, and `gyll profile effort` on the command line.
+- **No hidden requests or defaults**: saving a model sends no test request, and GyShell sends no temperature of its own; set one in **Request Parameters** if you want it.
+- **Clearer Settings → Model**: one row per model with a reasoning ladder, profile cards of one size, and **Duplicate** for models. SSH connections can be duplicated too.
+- **Read-only Block view**: type in Classic; a running block streams its latest output in place, and output that waits for you offers **Switch to Classic to answer**.
+- **Copy and Branch on every finished answer**, a code-block copy button that works while streaming, and a chat list that moves only when you send a message or roll back.
+- **Redesigned Monitor detail view**: a full-panel view with sort, filter, and a resource switcher that fits any panel size; Linux process lists and full macOS process names.
+- **Safer data**: a visible, backed-up, verified, and resumable history upgrade, guarded rollback, branch, and delete, redacted exports, and one GyShell per data folder.
+- **Polish**: one themed scrollbar style everywhere, files open reliably from the file browser, and detached windows reload cleanly.
 
 <p align="center">
-  <img src="./demo_imgs/v2.0.0_live_block.png" width="100%" alt="A running Agent build streams live into the prompt dock under its Block">
+  <img src="./demo_imgs/v3.0.0_live_block.png" width="100%" alt="A running Agent build streams its latest output inside its own block in the read-only Block view">
+</p>
+<p align="center">
+  <img src="./demo_imgs/v3.0.0_model_settings.png" width="100%" alt="Settings → Model: one row per base model with endpoint, API, dialect and a reasoning ladder; Global and Composable profile cards with a per-role effort">
 </p>
 
 ---
@@ -102,20 +110,23 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Thinking-oriented execution for complex tasks.
 - Context-aware responses from terminal state and selected resources.
 - Supported, compatible tool calls—including read-only tools and commands targeting different machines—can execute safely in parallel to significantly accelerate Agent tasks.
-- Per-profile model routing for `Global`, `Thinking`, `Action`, and `Compaction` roles.
+- **Global** profiles (one model for every call) or **Composable** profiles (a model and an effort for each of the `Global`, `Action`, `Thinking`, and `Compaction` roles); a role without a model of its own uses the global model (Compaction first uses the Thinking model).
+- Per-model reasoning levels (Off, Minimal, Low, Medium, High, Extra High, Max) with the value sent for each, a default, and optional display names; Anthropic levels may be thinking token budgets. The chat effort switch, the phone's effort select, and `gyll profile effort` set the effort.
 - Reusable Agent Setting profiles for model profile, security policy, tools, skills, memory, and experimental workflow flags, with automatic write-back while a profile is active.
 - Silent Repetition Loop Guard stops and retries model responses whose text, reasoning, or tool calls start looping.
 - Token-budget history compaction keeps long autonomous runs within the context limit even when no new user message arrives.
 - Long-session context quality with dedicated compaction models, dynamic summaries, visible `[CTX COMPACTED]` boundary markers, efficient exit-only checkpoint serialization, and durable-frontier recovery for histories that still exceed the emergency context budget.
-- SQLite-backed conversation history with automatic one-time migration from legacy JSON storage.
+- SQLite-backed conversation history with automatic one-time migration from legacy JSON storage, and a backed-up, verified, resumable schema upgrade that shows its progress in the window.
+- Guarded history writes: a rollback or delete that races another change is refused instead of cutting the chat, and branching waits for a stopped run to finish saving; exports leave out encrypted reasoning and raw provider errors and are written owner-only on macOS and Linux.
 - AI-assisted terminal command drafting from recent tab context, with paste-before-run control.
 - Background (nowait) commands automatically notify the agent on completion, so the agent can close the loop without polling.
 - Terminal-targeting agent tools report runtime status and refuse stale operations on disconnected tabs until reconnect succeeds.
 - Reference previous conversations with `Pass Chat` mentions; GyShell exports the selected chat as private local Markdown and tells the agent how to read it only when needed.
 - Classic or Seamless chat activity display, with compact multi-level tool disclosure and accurate warning/failure severity in Seamless mode.
 - Persistent memory injection via `memory.md`, scoped to the active Agent Setting profile when one is applied.
-- Multimodal user input pipeline (text + images) for compatible models.
-- OpenAI-compatible model endpoint support, including validated per-model text, number, boolean, and JSON request-body overrides while runtime-owned fields remain protected.
+- Multimodal user input pipeline (text + images) for models with **Accepts Images** on; if any model of the profile is text-only, the profile sends text only.
+- Per-model API choice: OpenAI Chat Completions (with DeepSeek, Kimi, GLM, and OpenRouter reasoning dialects, picked from the base URL or set by hand), OpenAI Responses (encrypted reasoning sent back only to the same model), and Anthropic Messages (signed thinking sent back, mid-chat system messages optional). With Anthropic Messages, chats on Anthropic and OpenRouter use prompt caching automatically.
+- Validated per-model text, number, boolean, and JSON request-body overrides while runtime-owned fields remain protected; GyShell sends no temperature or top_p of its own, and saving a model sends no request.
 - Streamed multi-tool calls are reconciled from raw response identities before planning so call IDs, indices, arguments, and results remain intact across execution and recovery, including automatic fallback for malformed empty tool-call finishes.
 - Command tools expose explicit execution, capture, and presentation states, allowing the Agent to distinguish complete output from incomplete capture or a bounded display excerpt and continue reading retained results.
 - Optional experimental agent tools, including asynchronous cross-machine file transfer between terminal tabs with progress polling.
@@ -124,12 +135,13 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 ### Terminal + SSH + File Management
 
 - Shell support: Zsh, Bash, PowerShell.
-- **Two terminal views**: Classic keeps the native terminal, and the opt-in Block view shows each command as a read-only block with its exit status, duration, intent, and origin; typing happens in Classic.
+- **Two terminal views**: Classic keeps the native terminal, and the opt-in Block view shows each command as a read-only block with its exit status, duration, intent, and origin; typing happens in Classic. A running block streams its latest output in place, output that waits for input (such as an SSH password prompt) offers **Switch to Classic to answer**, and Command Draft works from either view.
+- Terminal scrollbars share the app's themed scrollbar style on macOS, Windows, and Linux.
 - Classic view command marks and a **Find command** navigator with search, an issues filter, and running/Agent/user markers.
 - **Save Terminal History** (on by default) keeps terminal output, activity, and Agent command records across app restarts, with a **Session Resumed** divider.
 - Older Windows PowerShell environments now use more reliable sidecar-based command completion tracking for local and SSH sessions.
 - Windows PTY output, cursor geometry, and panel refits stay synchronized during continuous output and resizing.
-- SSH support: password/key auth, proxy chaining, bastion workflows.
+- SSH support: password/key auth, proxy chaining, bastion workflows; duplicate a saved connection to add a similar one quickly.
 - SSH sessions use protocol keepalive to reduce silent idle disconnects.
 - Port forwarding: local, remote, and dynamic SOCKS.
 - Agent can coordinate **multiple SSH/local terminal tabs** in parallel during one task.
@@ -148,8 +160,11 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 
 ### Workspace + Monitoring
 
-- Detach panels into dedicated sub-windows and move tabs or whole panels across windows.
+- Detach panels into dedicated sub-windows and move tabs or whole panels across windows; a detached window that reloads keeps its tabs, and one that closes returns them to the window they came from.
 - Crashed or unresponsive windows reload automatically while sessions keep running; repeated failures fall back to safe mode.
+- One GyShell per data folder: launching again brings the running window forward, and a data folder in use or an unreadable settings file stops startup with a dialog that explains what to do.
+- Every finished assistant answer shows the copy button and **Branch from here**; Branch explains when a running chat or command makes it unavailable, and code-block copy buttons work while an answer streams.
+- The chat list's recency order changes only when you send a message or roll back, so chats running side by side keep their places.
 - Very long chat sessions load in bounded pages and render through a virtualized list.
 - Use the global Tab List panel to scan terminal/chat inventory, rename chat sessions, restore unhosted tabs, drag tabs across layout targets, close tabs, and create new chat/local/SSH tabs without forcing a terminal panel to appear.
 - Save up to three workspace layout slots and restore them from the rail.
@@ -159,6 +174,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - `Ctrl/Cmd+F` opens a panel-local find bar in terminal, current chat, file browser, and file editor.
 - Open a resource monitor panel for local and SSH terminals from the workspace rail.
 - Monitor panel surfaces CPU, memory, disk, network, process, socket, and GPU telemetry when available.
+- **Details** opens a full-panel view of processes, CPU cores, interfaces, sockets, storage, or GPUs with sort, filter, and a resource switcher that fits any panel size; capped lists say what they cover, such as "Busiest 16 by CPU". Process lists work on Linux hosts and show full process names on macOS.
 - Monitor collection is shared across tabs that point at the same local or SSH target, with failover if the original source tab exits.
 - Background SSH tabs remain available to existing or future monitor panels even when no terminal panel is hosting them.
 - Monitor polling can be paused or resumed per local/SSH source, with the preference kept across restarts.
@@ -174,6 +190,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 ### Mobile-Web Companion
 
 - Mobile-first remote client for active session tracking and steering.
+- Pick the model profile and its effort next to the phone composer.
 - Desktop can serve the mobile-web companion directly and expose copyable access links from settings.
 - OpenClawd-style conversational control from anywhere while your core runtime stays on your own machine.
 - Session list with search and status hints.
@@ -210,7 +227,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 
 ### Development Prerequisites
 
-- Node.js 18+
+- Node.js 22.12+
 - npm
 
 ### Development
@@ -236,7 +253,7 @@ npm run dev:mobile-web
 
 ## Command CLI (`gyll`)
 
-Introduced in v1.7.0, `gyll` is a lightweight, command-only gateway client designed for other agents. It covers common chat/session, approval, terminal, profile, skill, tool, memory, and policy operations with stable JSON output.
+Introduced in v1.7.0, `gyll` is a lightweight, command-only gateway client designed for other agents. It covers common chat/session, approval, terminal, profile and effort, model settings, skill, tool, memory, and policy operations with stable JSON output.
 
 With the desktop app or `gybackend` running and its WebSocket gateway enabled:
 
@@ -246,7 +263,7 @@ gyll session list
 gyll chat send --message "Run tests and summarize" --wait
 ```
 
-For source-tree development, run `npm run build:cli` and prefix each command with `npm --silent run cli --`.
+For source-tree development, prefix each command with `npm --silent run cli --` (it runs the CLI source directly); `npm run build:cli` builds the distributable CLI.
 
 The old interactive TUI remains deprecated. Desktop builds carry a self-contained `gyll` executable with no system Node.js dependency: Windows and Linux system installers expose it automatically, while macOS and AppImage builds offer an explicit first-run/menu setup. GyShell never appends new shell-profile blocks.
 
@@ -283,7 +300,7 @@ See:
 
 ## Read More
 
-- Release notes: [`changelogs/v2.0.0.md`](./changelogs/v2.0.0.md)
+- Release notes: [`changelogs/v3.0.0.md`](./changelogs/v3.0.0.md)
 - Terminal Classic and Block views: [`docs/terminal-views.md`](./docs/terminal-views.md)
 - `gyll` installation and usage: [`docs/cli-usage.md`](./docs/cli-usage.md)
 - Build matrix and packaging: `docs/build-commands.md`

@@ -35,7 +35,8 @@ GyShell/
 │   └── shared/             # shared cross-surface models/utilities
 ├── docs/
 │   ├── monorepo-architecture.md
-│   └── build-commands.md
+│   ├── build-commands.md
+│   └── ...                 # CLI, gybackend, mobile-web, terminal-view, and design notes
 └── package.json
 ```
 
@@ -46,6 +47,11 @@ GyShell/
 - Owns transport-agnostic runtime core.
 - `GatewayService` is the session orchestrator and event source of truth.
 - `AgentService_v2`, `TerminalService`, `UIHistoryService`, MCP/skills/policy services, and `ResourceMonitorService` live here.
+- Model layer (`services/model`): the registry turns model settings into call targets, the call policy picks each call's reasoning effort, and every model call goes through a `ModelCallGate` (built per profile by `profileGate.ts`). Adapters in `model/adapters` speak OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages (`@anthropic-ai/sdk`); `model/dialects/chatDialects.ts` holds the DeepSeek, Kimi, GLM, and OpenRouter Chat dialects; `model/requestParameters.ts` applies per-model request parameters. Decisions and command drafts are one plain tool call; there is no capability probing or structured output.
+- Model-independent stream and tool-call helpers live in `services/llmCore`.
+- History storage (`services/history`): `HistorySqliteStore`, the schema v2 upgrade (`historySchemaV2.ts`, journaled by `migrationJournal.ts`, run in a worker by the desktop app), legacy JSON import (`HistoryStorageMigration`), and export redaction.
+- Settings (`services/settings`): backend settings schema 8, its migrations, and the settings-file backup and move-aside rules (`settingsFileSafety.ts`).
+- `dataFolderLock.ts`: one GyShell process per data folder (`gyshell.lock`), taken by the desktop app and gybackend before they read or write any data.
 - Websocket transport implementation is in backend:
   - `WebSocketGatewayAdapter`
   - `WebSocketGatewayControlService`
@@ -63,6 +69,9 @@ GyShell/
 - Desktop-only companion services:
   - `MobileWebServerService` for serving bundled mobile-web assets
   - `MonitorWindowRegistry` for monitor snapshot fan-out across desktop windows
+  - `HistoryMigrationCoordinator` for the startup history upgrade and its progress overlay
+  - `DetachedWindowRegistry` for detached windows: the initial state each one boots (and reloads) from, and the tabs it owns until it closes
+  - `SleepBlockerService` and `quitShutdown.ts` (bounded quit steps)
   - platform window chrome adapters (`platform/*/windowChrome.ts`)
 - Electron settings/theme migration and stores:
   - `settings/*`
@@ -74,6 +83,8 @@ GyShell/
 - Owns the workspace layout system, detachable sub-window behavior, cross-window drag/drop, file editor, and monitor panel.
 - UI stores consume gateway updates, terminal inventory, and monitor snapshot streams.
 - Handles gateway/mobile-web settings state and profile-lock/readiness sync in chat state.
+- Owns the Settings → Model editors (`components/Settings`: `ModelCard`, `ModelEditor`, `ModelReasoningEditor`, `ModelRequestParametersEditor`, `ModelProfileCards`) and the chat effort switch; model settings are sent to the backend as single `settings:changeModels` changes.
+- Owns the Monitor overview and full-panel detail view (`components/Monitor/MonitorDetailView.tsx`).
 - Owns Classic and Block terminal presentation over one retained xterm runtime; see [Terminal Views and History](./terminal-views.md) for renderer and persistence contracts.
 
 ### `packages/tui`
@@ -89,20 +100,21 @@ GyShell/
 - Command-only, non-interactive client for agents.
 - Owns deterministic argument validation, JSON envelopes, exit codes, and Node websocket transport.
 - Maps common mobile-web workflows to one-shot commands and keeps a raw RPC escape hatch.
-- Must not depend on Electron, React, Solid, OpenTUI, or backend implementation modules.
+- Must not depend on Electron, React, Solid, OpenTUI, or backend implementation modules; shared vocabulary such as model roles and effort levels comes from `@gyshell/shared`.
 
 ### `packages/mobile-web`
 
 - Mobile-first web client implementation.
 - Main controller:
   - `useMobileController`
-- Includes chat/session/tools/skills/terminal/settings panels.
-- Supports access-token-aware gateway connection and gateway RPC access for tools, skills, terminals, and settings.
+- Includes the Sessions, Terminals, and Settings tabs; Skills, Tools, and Agent Setting Profiles are Settings sub-pages, and the composer carries the model profile and effort selects.
+- Supports access-token-aware gateway connection and gateway RPC access for tools, skills, terminals, model profiles and efforts, and settings.
 
 ### `packages/shared`
 
 - Shared cross-surface models and utilities.
 - Includes shared theme definitions, terminal connection capability models, Activity snapshots, session boundaries, and transient connection status used across backend, desktop UI, and packaging flows.
+- Includes the model vocabulary every surface reads (`modelEndpoints`, `modelReasoning`, `modelProfiles`, `modelRoles`, `modelRequestParameters`, `modelApiKey`, and `modelSettingsChange`, the one shape of a model settings change) and `chatSessionActivity`, the chat recency rule shared by backend, desktop, mobile-web, and TUI.
 
 ### `apps/*`
 
@@ -113,14 +125,17 @@ GyShell/
 
 The desktop runtime chain is intentionally layered:
 
-1. `apps/electron/src/main/index.ts`
+1. `apps/electron/src/main/index.ts` (a startup failure shows a "GyShell cannot start" dialog and exits)
 2. `packages/electron/src/main/startElectronMain.ts`
-3. Create core services (`GatewayService`, terminal/filesystem/history/theme/settings, access-token service)
-4. Register `ElectronWindowTransport` for desktop renderer bridge
-5. Create `WebSocketGatewayControlService` and apply websocket policy
-6. Create `MobileWebServerService` for bundled mobile-web hosting
-7. Create `ResourceMonitorService` + `MonitorWindowRegistry`
-8. Desktop renderer windows, mobile-web, and the command CLI connect through the shared gateway semantics
+3. Take Electron's single-instance lock (a second launch shows the running window and quits), then the data-folder locks on the store folder (`GYSHELL_STORE_DIR`, by default userData) and userData
+4. Run `ElectronAppSettingsMigration` (backend settings schema 8, with a one-time backup), then open the main window
+5. `HistoryMigrationCoordinator` runs `HistoryStorageMigration`: legacy JSON import and the history schema v2 upgrade in a worker thread, with progress shown in the window
+6. Create core services (terminal/filesystem/`ResourceMonitorService`/history/access-token services, `AgentService_v2`, `GatewayService`)
+7. Register `ElectronWindowTransport` for desktop renderer bridge
+8. Create `WebSocketGatewayControlService` and apply websocket policy
+9. Create `MobileWebServerService` for bundled mobile-web hosting
+10. Create `MonitorWindowRegistry`
+11. Desktop renderer windows, mobile-web, and the command CLI connect through the shared gateway semantics
 
 ## Gateway and Session Invariants
 
@@ -129,6 +144,8 @@ The desktop runtime chain is intentionally layered:
 - UI synchronization events:
   - `SESSION_PROFILE_LOCKED`
   - `SESSION_READY`
+- Model settings change only through `settings:changeModels`, one named change (`upsertModel`, `removeModel`, `upsertProfile`, `removeProfile`, `setActiveProfile`, `setProfileEffort`) applied to the settings as stored; `models:setProfileEffort` is the same effort change. `settings:set` refuses `models`, and over websocket also `gateway.ws`.
+- Chat recency (`updatedAt`) moves only on a user message or a rollback (`chatSessionActivity` in `packages/shared`); the backend and every client apply the same rule.
 - Terminal tab operations are exposed through transport bridges (`terminal:list`, `terminal:createTab`, `terminal:kill`, etc.).
 - Terminal Activity and session-boundary metadata are runtime-independent domain projections. Electron exposes both to the desktop renderer; websocket/mobile clients continue to use the read-only `terminal:getBufferDelta` stream and transient terminal connection status.
 - Monitor snapshots are produced in backend and published to interested desktop windows; the renderer only subscribes, stores, and presents them.
@@ -154,6 +171,7 @@ Policy is controlled by:
 
 - merges required PATH entries with existing PATH
 - injects absolute command directory when command path is explicit
+- does not pass GyShell's own `GYSHELL_STORE_DIR` on (local terminals do not get it either)
 - uses deterministic CWD fallback:
   1. explicit config `cwd`
   2. `$HOME`

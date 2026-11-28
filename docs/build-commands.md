@@ -46,6 +46,8 @@ This page maps root scripts, packaging targets, and release helpers to their run
 
 - `npm run typecheck`
   - Combined node/web typecheck (`tsconfig.node.json` + `tsconfig.web.json`).
+- `npm run typecheck:node` / `npm run typecheck:web`
+  - Either half of `npm run typecheck`.
 - `npm run typecheck:all`
   - Root typecheck + backend + mobile-web + CLI.
 - `npm run typecheck:backend`
@@ -55,13 +57,23 @@ This page maps root scripts, packaging targets, and release helpers to their run
 - `npm run test:backend-regression`
 - `npm run test:backend-extreme`
 - `npm run test:layout-ui-extreme`
+  - Renderer, mobile-web, and Electron main-process specs, including the model editor and profile models, the Monitor detail view, detached windows, quit shutdown, and the mobile-web server.
 - `npm run test:terminal-block`
   - Verify Block buffer projection, responsive layout, stream following, the latest output outside any block (`blockPendingTail.extreme.spec.ts`), and the keyboard handoff between the Classic and Block views (`blockKeyboard.extreme.spec.ts`).
 - `npm run test:terminal-render-extreme`
   - Verify Activity recovery, marker ownership, session dividers, output replay, and Windows renderer behavior.
 - `npm run test:backend-unit-extreme`
+  - Backend and shared specs, including the model layer (`services/model`: registry, call policy, call gate, OpenAI Chat/Responses and Anthropic Messages adapters, chat dialects), model settings schema v7/v8, history schema v2 with its migration journal and upgrade, the data-folder lock, session write fencing, and chat recency.
+- `npm run test:model-request-parameters`
+  - Verify per-model request parameters (`services/model/requestParameters.ts`) and their settings normalization.
+- `npm run test:command-output-real`
+  - Run command-output capture against a real local PTY (`--run-real-pty`).
+- `npm run test:command-output-windows-real`
+  - Run the Windows command-output matrix against the desktop app's saved SSH tab titled `WIN` (`GYSHELL_REAL_WINDOWS_CONNECTION` overrides the title, `GYSHELL_REAL_TERMINAL_STATE_PATH` the `terminal-tabs-state.json` it reads).
 - `npm run test:desktop-cli-distribution`
   - Verify SEA packaging ownership, installer/PATH rules, setup collision handling, and bounded legacy cleanup.
+- `npm run lint` / `npm run format`
+  - ESLint over the repository / Prettier write.
 
 ### Packaging
 
@@ -139,13 +151,15 @@ Common environment variables:
 - `GYBACKEND_WS_PORT`
   - Websocket port (default `17888`).
 - `GYBACKEND_DATA_DIR`
-  - Data directory override.
+  - Data directory override (default `<cwd>/.gybackend-data`). Only one GyShell process can use a data directory; a second one stops at startup (`gyshell.lock`, `packages/backend/src/services/dataFolderLock.ts`).
 - `GYBACKEND_BOOTSTRAP_LOCAL_TERMINAL`
   - Auto-create local terminal at startup (`true` by default).
 - `GYBACKEND_TERMINAL_ID`
 - `GYBACKEND_TERMINAL_TITLE`
 - `GYBACKEND_TERMINAL_CWD`
 - `GYBACKEND_TERMINAL_SHELL`
+- `GYBACKEND_MODEL`, `GYBACKEND_API_KEY`, `GYBACKEND_BASE_URL`
+  - Optional bootstrap model: an OpenAI Chat Completions model in a Global profile (`packages/backend/src/adapters/node/NodeSettingsService.ts`).
 
 Desktop access policy modes:
 

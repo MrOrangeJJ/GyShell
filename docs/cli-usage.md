@@ -131,17 +131,42 @@ the latest session with `status: "running"`; it does not stop the task. The old
 headless spellings remain as convenience aliases: `gyll run <message>` means
 `chat send --wait`, and `gyll hook <message>` means `chat send`.
 
+Images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) reach the model only when every
+model of the active profile has **Accepts Images** turned on; otherwise the
+profile works text-only.
+
+`profile effort` sets what the chat effort switch sets: by default the `main`
+role of the active profile. Levels are `off`, `minimal`, `low`, `medium`,
+`high`, `xhigh`, and `max`; a level the model does not offer runs at the
+next higher level it offers (or, if there is none, the next lower one). A Global profile has one effort (`--role main` only), and a
+role whose model is not a reasoning model has no effort; both are refused.
+
 ### Settings and raw RPC
 
 `settings get` recursively redacts credential-shaped fields. Use
 `--include-secrets` only when the caller truly needs them.
 
+`settings set` refuses `models`. Model settings change one named change at a
+time with `settings change-models`, which answers with the stored settings,
+redacted like `settings get`.
+
 ```bash
 gyll settings get
 gyll settings set --json '{"memory":{"enabled":true}}'
+gyll settings change-models --json '{"type":"setActiveProfile","id":"<profile-id>"}'
+gyll settings change-models --json '{"type":"removeModel","id":"<model-id>"}'
+gyll settings change-models --file change.json
 gyll rpc gateway:ping
 gyll rpc session:get --params '{"sessionId":"<id>"}'
 ```
+
+A change is one of `upsertModel` (with `"model"`), `removeModel`,
+`upsertProfile` (with `"profile"`), `removeProfile`, `setActiveProfile` (each
+with `"id"`), or `setProfileEffort` (with `"profileId"`, `"role"`, and
+`"effort"`). `upsertModel` and `upsertProfile` replace the whole entry with that
+`id`, so start from `settings get --include-secrets`: a model copied from the
+redacted output would store `[REDACTED]` as its API key. A saved profile keeps
+its stored efforts; change them with `setProfileEffort` or `profile effort`.
 
 `rpc` is an explicit escape hatch and can return sensitive data when invoking a
 low-level method such as `settings:get`; callers own that risk.
@@ -197,7 +222,16 @@ shell 会保留父进程中已前置的 PATH，并写入诊断日志。
 - 成功只向 stdout 写一条 JSON；失败只向 stderr 写一条 JSON。
 - 所有审批必须由 `approval reply` 显式完成，不会自动批准。
 - `chat send` 默认异步返回；加 `--wait` 后等待完成、待审批或超时。
+- 只有当前配置（Profile）中所有模型都开启 **接受图片** 时，`--image` 附带的图片才会发送给模型；否则该配置只发送文本。
+- `profile effort --level <off|minimal|low|medium|high|xhigh|max>` 设置聊天强度开关对应的强度，默认是当前配置的 `main` 角色；全局配置只有 `main` 一个强度，非推理模型的角色没有强度，这两种情况都会被拒绝。
 - `settings get` 默认递归脱敏；只有显式 `--include-secrets` 才返回凭据。
+- `settings set` 不能修改 `models`。模型设置请用 `settings change-models`，每次提交一个变更：`upsertModel`、`removeModel`、`upsertProfile`、`removeProfile`、`setActiveProfile` 或 `setProfileEffort`，例如：
+
+  ```bash
+  gyll settings change-models --json '{"type":"setActiveProfile","id":"<profile-id>"}'
+  ```
+
+  `upsertModel` 与 `upsertProfile` 会整体替换同 `id` 的条目，请基于 `settings get --include-secrets` 的输出修改，否则 API Key 会被保存为 `[REDACTED]`。
 - `rpc` 是高级逃生口，调用者需要自行承担低层接口和敏感数据风险。
 
 完整命令列表以 `gyll --help` 为准，上方英文部分包含常见 agent 工作流示例。
