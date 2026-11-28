@@ -1,7 +1,7 @@
 # <img src="./demo_imgs/icon.png" width="40" height="40" align="center" style="margin-right: 10px;"> GyShell
 
 > [!WARNING]
-> **Recommendation for newer, more capable models:** For current smarter models (for example, `gpt-6.1-sol`, `claude opus 5-5`, and `glm-5.3`), we recommend going to **Settings → Workflow** and disabling every switch except **First-Turn Thinking Model** and **Repetition Loop Guard**. Testing shows that newer models no longer need the other mechanisms as auxiliary constraints; leaving them enabled may slow task completion and can even reduce result quality.
+> **Recommendation for newer, more capable models:** For current smarter models (for example, `gpt-6.2-xxx`, `claude opus 5-5`, and `gemini-4-xxx`), we recommend going to **Settings → Workflow** and disabling every switch except **First-Turn Thinking Model** and **Repetition Loop Guard**. Testing shows that newer models no longer need the other mechanisms as auxiliary constraints; leaving them enabled may slow task completion and can even reduce result quality.
 
 > **The AI-Native Terminal that thinks, executes, and collaborates with you.**
 
