@@ -276,6 +276,7 @@ export class ChatHistoryService implements IChatHistoryRuntime {
     this.store.clearChatSessions();
   }
 
+  /** Keeps the session's time; a session first created by the rename starts now. */
   renameSession(sessionId: string, newTitle: string): void {
     this.store.renameChatSession(sessionId, newTitle, Date.now());
   }

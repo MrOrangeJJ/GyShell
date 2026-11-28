@@ -6,11 +6,14 @@ import type React from "react";
  * properties on `.xterm-shell`, so the two never drift apart.
  */
 
-/** Footer toolbar height; in Block view the docked prompt sits right above it. */
+/**
+ * Footer toolbar height, the same in both views: the xterm above it keeps
+ * one size (and the PTY its dimensions) whichever view is shown.
+ */
 export const TERMINAL_FOOTER_HEIGHT_PX = 32;
 /** One-off accent flash on a jump target (terminal rows or a block). */
 export const TERMINAL_REVEAL_FLASH_MS = 1800;
-/** Layout transitions: Block details pane and the docked prompt aperture. */
+/** Layout transitions: the Block details pane. */
 export const TERMINAL_VIEW_TRANSITION_MS = 150;
 
 export const TERMINAL_VIEW_CHROME_STYLE = {

@@ -23,6 +23,16 @@
   --control-bg-hover: rgba(255, 255, 255, 0.09);
   --control-bg-active: rgba(255, 255, 255, 0.12);
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+
+  /* Scrollbars (components/scrollbar.scss): a transparent slot with a
+     rounded thumb inset on every side. Derived from --fg, so they follow the
+     theme (set inline on this element by appTheme.ts). */
+  --scrollbar-size: 10px;
+  --scrollbar-thumb-inset: 2px;
+  --scrollbar-thumb: color-mix(in srgb, var(--fg) 20%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--fg) 30%, transparent);
+  --scrollbar-thumb-active: color-mix(in srgb, var(--fg) 40%, transparent);
+
   --panel-tab-header-height: 28px;
   --panel-tab-font-size: 10px;
   --panel-tab-font-weight: 600;
@@ -214,6 +224,8 @@ textarea {
   }
 }
 
+@import './components/scrollbar.scss';
 @import './components/select.scss';
 @import './platforms/windows.scss';
 @import './platforms/linux.scss';
+@import './platforms/darwin.scss';

@@ -532,7 +532,6 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     );
     const pendingNativeDragIntentTimeRef = React.useRef(0);
     const nativeDragStartHandledRef = React.useRef(false);
-    const skipDetachedClosingRef = React.useRef(false);
     const detachedStateSyncTimerRef = React.useRef<ReturnType<
       typeof setTimeout
     > | null>(null);
@@ -808,11 +807,13 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
           return false;
         }
         // A detached single-panel workspace is allowed to disappear after another
-        // window confirms it adopted the transferred content. Skip the generic
-        // detached-closing rollback broadcast so the moved tabs do not bounce back.
-        skipDetachedClosingRef.current = true;
+        // window confirms it adopted the transferred content. The main process
+        // returns the tabs this window still owns when it closes, so it learns
+        // first that the moved ones are gone and they do not bounce back.
         store.onPanelRemoved(kind);
-        window.close();
+        void store.publishDetachedTabOwnership().finally(() => {
+          window.close();
+        });
         return true;
       },
       [store],
@@ -897,22 +898,6 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
           return;
         }
 
-        if (payload.type === "detached-closing") {
-          if (store.windowRole !== "main") return;
-          if (payload.sourceClientId !== store.windowClientId) return;
-          const tabsByKind = payload.tabsByKind || {};
-          const chatTabIds = store.materializeTransferredTabs(
-            "chat",
-            tabsByKind.chat || [],
-          );
-          store.unsuppressTabs("chat", chatTabIds);
-          store.hydrateTransferredTabs("chat", chatTabIds);
-          store.unsuppressTabs("terminal", tabsByKind.terminal || []);
-          store.unsuppressTabs("filesystem", tabsByKind.filesystem || []);
-          store.unsuppressTabs("monitor", tabsByKind.monitor || []);
-          return;
-        }
-
         if (payload.type === "drag-start") {
           if (payload.sourceClientId === store.windowClientId) return;
           crossWindowDragRef.current = payload;
@@ -957,29 +942,24 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     ]);
 
     React.useEffect(() => {
-      const onDetachedWindowCascadeClosing =
-        window.gyshell.windowing.onDetachedWindowCascadeClosing;
-      if (typeof onDetachedWindowCascadeClosing !== "function") {
+      const onReclaimDetachedTabs =
+        window.gyshell.windowing.onReclaimDetachedTabs;
+      if (typeof onReclaimDetachedTabs !== "function") {
         return;
       }
-      const unsubscribe = onDetachedWindowCascadeClosing(() => {
-        // Main-controlled cascades reclaim ownership centrally, so detached
-        // renderers must skip their normal per-window rollback broadcast.
-        skipDetachedClosingRef.current = true;
+      // A detached window closed: the main process returns the tabs it owned
+      // (a reload is not a close, so they never show in two windows).
+      return onReclaimDetachedTabs(({ sourceClientId, tabsByKind }) => {
+        store.reclaimDetachedTabs(sourceClientId, tabsByKind);
       });
-      return () => {
-        unsubscribe();
-      };
-    }, []);
+    }, [store]);
+
+    // See AppStore.canPublishDetachedWindowState.
+    const detachedWindowBootstrapped = store.canPublishDetachedWindowState;
 
     React.useEffect(() => {
-      if (!store.isDetachedWindow) {
-        return;
-      }
-      void window.gyshell.windowing
-        .updateTabOwnership(store.collectAssignedTabsByKind())
-        .catch(() => {});
-    }, [store, store.isDetachedWindow, store.layout.tree]);
+      store.publishDetachedTabOwnership();
+    }, [detachedWindowBootstrapped, store, store.layout.tree]);
 
     React.useEffect(() => {
       const onActivateTab = window.gyshell.windowing.onActivateTab;
@@ -1008,7 +988,7 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     }, [store.layout]);
 
     const syncDetachedWindowSnapshot = React.useCallback(() => {
-      if (!store.isDetachedWindow) {
+      if (!store.canPublishDetachedWindowState) {
         return;
       }
       const detachedStateToken = String(
@@ -1035,7 +1015,7 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     }, [store]);
 
     React.useEffect(() => {
-      if (!store.isDetachedWindow) {
+      if (!detachedWindowBootstrapped) {
         return;
       }
       if (detachedStateSyncTimerRef.current) {
@@ -1061,40 +1041,35 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
       store.fileEditor.mode,
       store.fileEditor.statusMessage,
       store.fileEditor.terminalId,
-      store.isDetachedWindow,
+      detachedWindowBootstrapped,
       store.layout.tree,
       syncDetachedWindowSnapshot,
     ]);
 
     React.useEffect(() => {
       if (!store.isDetachedWindow) return;
-      const sourceClientId = String(store.detachedSourceClientId || "").trim();
-      if (!sourceClientId) return;
 
-      const notifyDetachedClosing = () => {
+      // An unload is a close or a reload: keep the latest snapshot for a
+      // reload, and report the tabs this window owns right now (the layout
+      // effect may not have run since the last change). The main process
+      // returns them to their source window only when the window really
+      // closes (windowing:reclaimDetachedTabs). Window shutdown stays
+      // lightweight on purpose: dirty file editors only prompt during explicit
+      // panel-level removal flows.
+      const saveSnapshotOnUnload = () => {
         if (detachedStateSyncTimerRef.current) {
           clearTimeout(detachedStateSyncTimerRef.current);
           detachedStateSyncTimerRef.current = null;
         }
         syncDetachedWindowSnapshot();
-        if (skipDetachedClosingRef.current) {
-          return;
-        }
-        // Window shutdown stays lightweight on purpose. Dirty file editors only
-        // prompt during explicit panel-level removal flows; closing a detached
-        // window does not intercept unload to preserve the normal app-exit model.
-        postWindowingMessage({
-          type: "detached-closing",
-          sourceClientId,
-          tabsByKind: store.collectAssignedTabsByKind(),
-        });
+        void store.publishDetachedTabOwnership();
       };
 
-      window.addEventListener("beforeunload", notifyDetachedClosing);
+      window.addEventListener("beforeunload", saveSnapshotOnUnload);
       return () => {
-        window.removeEventListener("beforeunload", notifyDetachedClosing);
+        window.removeEventListener("beforeunload", saveSnapshotOnUnload);
       };
-    }, [postWindowingMessage, store, syncDetachedWindowSnapshot]);
+    }, [store, syncDetachedWindowSnapshot]);
 
     const toPanelTabBinding = React.useCallback(
       (panelId: string, kind: PanelKind): LayoutPanelTabBinding | undefined => {

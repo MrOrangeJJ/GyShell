@@ -124,7 +124,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 ### Terminal + SSH + File Management
 
 - Shell support: Zsh, Bash, PowerShell.
-- **Two terminal views**: Classic keeps the native terminal, and the opt-in Block view shows each command as a block with its exit status, duration, intent, and origin, with the live prompt docked below.
+- **Two terminal views**: Classic keeps the native terminal, and the opt-in Block view shows each command as a read-only block with its exit status, duration, intent, and origin; typing happens in Classic.
 - Classic view command marks and a **Find command** navigator with search, an issues filter, and running/Agent/user markers.
 - **Save Terminal History** (on by default) keeps terminal output, activity, and Agent command records across app restarts, with a **Session Resumed** divider.
 - Older Windows PowerShell environments now use more reliable sidecar-based command completion tracking for local and SSH sessions.

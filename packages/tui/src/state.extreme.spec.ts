@@ -741,17 +741,12 @@ runCase("TUI rename preserves unloaded summary metadata", () => {
     loaded: false,
   };
 
-  const handled = applyRenameToUnloadedSession(
-    session,
-    meta,
-    "Renamed title",
-    20,
-  );
+  const handled = applyRenameToUnloadedSession(session, meta, "Renamed title");
 
   assertEqual(handled, true, "unloaded summary rename should be specialized");
   assertEqual(session.title, "Renamed title", "placeholder title should update");
   assertEqual(meta.title, "Renamed title", "summary title should update");
-  assertEqual(meta.updatedAt, 20, "summary timestamp should update");
+  assertEqual(meta.updatedAt, 10, "a rename keeps the chat's place in recency order");
   assertEqual(meta.loaded, false, "rename must preserve lazy loading state");
   assertEqual(meta.messagesCount, 7, "rename must preserve message count");
   assertEqual(
@@ -787,6 +782,26 @@ runCase("TUI live deltas preserve unloaded session placeholders", () => {
   assertEqual(meta.loaded, false, "lazy deltas must not bypass session:get");
   assertEqual(meta.uiRevision, 6, "lazy metadata should advance its revision");
   assertEqual(session.isBusy, true, "lazy activity should still surface busy state");
+  assertEqual(meta.updatedAt, 10, "streamed output must not reorder chats");
+
+  applyUiUpdateToUnloadedSession(
+    session,
+    meta,
+    {
+      type: "ADD_MESSAGE",
+      sessionId: session.id,
+      message: {
+        id: "user-next",
+        role: "user",
+        type: "text",
+        content: "next",
+        timestamp: 30,
+      },
+      uiRevision: 7,
+    },
+    30,
+  );
+  assertEqual(meta.updatedAt, 30, "a user message moves the chat");
 });
 
 runCase("TUI unknown rename creates an unloaded placeholder", () => {

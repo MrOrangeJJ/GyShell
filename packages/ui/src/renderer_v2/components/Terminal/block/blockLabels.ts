@@ -38,6 +38,12 @@ export interface TerminalBlockLabels {
   emptyConnecting: string;
   emptyDisconnected: string;
   blockHint: string;
+  /** Footer hint: the Block view takes no input; typing happens in Classic. */
+  readOnlyHint: string;
+  /** The terminal's latest rows outside any block (a waiting question). */
+  latestOutput: string;
+  /** Action next to those rows: show Classic with the prompt focused. */
+  answerInClassic: string;
 }
 
 type StatusLabels = Pick<

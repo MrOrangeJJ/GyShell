@@ -36,13 +36,8 @@ interface BlockItemProps {
   labels: TerminalBlockLabels;
   sessionTitle?: string;
   roving: boolean;
-  /** Newest block or still running: shown like the active Classic terminal. */
+  /** Newest block or still running: shows its live tail. */
   live: boolean;
-  /**
-   * End (exclusive) of the rows listed here; a running block stops where the
-   * dock shows the rest live. Copy and details still use the full range.
-   */
-  listedEnd: number;
   /** Buffer revision for live blocks; 0 for settled ones (memo key). */
   version: number;
   expanded: boolean;
@@ -79,7 +74,6 @@ export const BlockItem: React.FC<BlockItemProps> = ({
   sessionTitle,
   roving,
   live,
-  listedEnd,
   version,
   expanded,
   inspected,
@@ -98,11 +92,11 @@ export const BlockItem: React.FC<BlockItemProps> = ({
   const wasInspected = React.useRef(false);
   const output = resolveBlockOutputWindow({
     outputStart: range.outputStart,
-    end: listedEnd,
+    end: range.end,
     live,
     expanded,
   });
-  const hasOutput = listedEnd > range.outputStart;
+  const hasOutput = range.end > range.outputStart;
   const command = resolveBlockCommand(terminal, annotation);
   // Same one-line preview as elsewhere, also for commands read from the prompt.
   const commandPreview = getTerminalActivityCommandPreview({
@@ -268,7 +262,7 @@ export const BlockItem: React.FC<BlockItemProps> = ({
               <BlockOutputRows
                 terminal={terminal}
                 start={output.start}
-                end={listedEnd}
+                end={range.end}
                 cols={terminal.cols}
                 theme={theme}
                 version={version}

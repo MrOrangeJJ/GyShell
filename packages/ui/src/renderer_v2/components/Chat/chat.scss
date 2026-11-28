@@ -436,8 +436,13 @@ body.chat-drag-selection-suppressed * {
   padding: 0;
   line-height: 1;
 
-  &:hover {
+  &:hover:not([aria-disabled="true"]) {
     color: var(--fg);
+  }
+
+  &[aria-disabled="true"] {
+    cursor: not-allowed;
+    opacity: 0.45;
   }
 }
 
@@ -539,7 +544,6 @@ body.chat-drag-selection-suppressed * {
     flex-wrap: nowrap;
     gap: 6px;
     overflow-x: auto;
-    scrollbar-width: thin;
   }
 
   .message-user-image-item {
@@ -660,22 +664,38 @@ body.chat-drag-selection-suppressed * {
     border: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
     border-radius: 4px;
     background: var(--markdown-code-block-bg);
-    overflow: hidden;
+    /* clip (not hidden): rounds the corners without becoming a scroll
+       container, so the toolbar below stays sticky to the chat viewport. */
+    overflow: clip;
   }
 
-  .markdown-pre-wrap:hover .markdown-pre-copy-btn {
+  /* Zero-height sticky strip: the copy button rides the visible top edge of
+     the block. While a long block streams under auto-follow its top has
+     scrolled away, so the button stays put at the top of the viewport
+     instead of moving with every appended line. */
+  .markdown-pre-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    height: 0;
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .markdown-pre-wrap:hover .markdown-pre-copy-btn,
+  .markdown-pre-copy-btn:focus-visible {
     opacity: 1;
     pointer-events: auto;
   }
 
   .markdown-pre-copy-btn {
-    position: absolute;
-    right: 8px;
-    bottom: 8px;
+    flex: none;
+    margin: 6px 6px 0 0;
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.12s ease;
-    z-index: 1;
+    background: var(--panel-bg);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 10%, transparent);
   }
 
   code {

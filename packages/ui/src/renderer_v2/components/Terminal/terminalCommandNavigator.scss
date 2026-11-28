@@ -143,8 +143,8 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
+  // Scrollbar: the app's design, through the document root's platform class
+  // (see styles/global.scss).
   padding: 3px;
 
   > button.terminal-command-navigator-result {

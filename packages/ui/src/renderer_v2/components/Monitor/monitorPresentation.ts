@@ -17,12 +17,11 @@ export interface MonitorPresentationConfig {
   memoryTagCount: number
 }
 
+/** How much of a section an overview card shows; overflowing sections link to the detail view. */
 export interface MonitorVisibleCollection {
   visibleCount: number
   totalCount: number
-  hiddenCount: number
   hasOverflow: boolean
-  expanded: boolean
 }
 
 export interface MonitorVisibleRows<T> extends MonitorVisibleCollection {
@@ -113,25 +112,22 @@ export const getMonitorPresentationConfig = (
   }
 }
 
+/** The first `rowBudget` rows of a section (at least one) and whether more exist. */
 export const resolveMonitorVisibleRows = <T>(
   rows: readonly T[] | null | undefined,
-  collapsedCount: number,
-  expanded: boolean
+  rowBudget: number
 ): MonitorVisibleRows<T> => {
   const allRows = Array.isArray(rows) ? [...rows] : []
-  const normalizedCollapsedCount = Number.isFinite(collapsedCount)
-    ? Math.max(1, Math.floor(collapsedCount))
+  const normalizedBudget = Number.isFinite(rowBudget)
+    ? Math.max(1, Math.floor(rowBudget))
     : allRows.length || 1
-  const hasOverflow = allRows.length > normalizedCollapsedCount
-  const visibleRows =
-    expanded || !hasOverflow ? allRows : allRows.slice(0, normalizedCollapsedCount)
+  const hasOverflow = allRows.length > normalizedBudget
+  const visibleRows = hasOverflow ? allRows.slice(0, normalizedBudget) : allRows
 
   return {
     rows: visibleRows,
     visibleCount: visibleRows.length,
     totalCount: allRows.length,
-    hiddenCount: Math.max(0, allRows.length - visibleRows.length),
     hasOverflow,
-    expanded,
   }
 }

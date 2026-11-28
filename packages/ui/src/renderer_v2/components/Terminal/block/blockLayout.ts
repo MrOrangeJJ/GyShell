@@ -114,7 +114,7 @@ export type BlockFocusEvent =
   | { type: "expand-output"; id: string }
   /** Fold an expanded block back without leaving it. */
   | { type: "collapse-output"; id: string }
-  /** Focus went to stream background or the dock, or Escape was pressed. */
+  /** Focus went to the stream background, or Escape was pressed. */
   | { type: "release" }
   /** Drop ids whose blocks no longer exist. */
   | { type: "prune"; ids: readonly string[] };

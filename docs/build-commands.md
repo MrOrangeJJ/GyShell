@@ -56,7 +56,7 @@ This page maps root scripts, packaging targets, and release helpers to their run
 - `npm run test:backend-extreme`
 - `npm run test:layout-ui-extreme`
 - `npm run test:terminal-block`
-  - Verify Block buffer projection, responsive layout, stream following, and the prompt dock.
+  - Verify Block buffer projection, responsive layout, stream following, the latest output outside any block (`blockPendingTail.extreme.spec.ts`), and the keyboard handoff between the Classic and Block views (`blockKeyboard.extreme.spec.ts`).
 - `npm run test:terminal-render-extreme`
   - Verify Activity recovery, marker ownership, session dividers, output replay, and Windows renderer behavior.
 - `npm run test:backend-unit-extreme`

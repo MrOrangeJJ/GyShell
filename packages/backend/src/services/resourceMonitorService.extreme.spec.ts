@@ -103,9 +103,18 @@ const run = async (): Promise<void> => {
       ].join('\n'),
       load: '0.42 0.37 0.31 1/256 1234',
       uptime: '3600.00 0.00',
+      // pid user state %cpu rss args, then the same processes' comm
       processes: [
-        '9187 root Ss 12.4 11366 sshd /usr/sbin/sshd -D',
-        '9131 root S 4.3 13107 frps ./frps -c /etc/frp/frps.toml',
+        '9187 root Ss 12.4 11366 /usr/sbin/sshd -D',
+        '9131 root S 4.3 13107 ./frps -c /etc/frp/frps.toml',
+        '4242 dev Sl 9.1 524288 /usr/lib/firefox/firefox -contentproc -childID 3',
+        '  17 root I 0.0 0 [kworker/0:1-events]',
+      ].join('\n'),
+      processNames: [
+        ' 9187 sshd',
+        ' 9131 frps',
+        ' 4242 Web Content',
+        '   17 kworker/0:1-events',
       ].join('\n'),
       sockets: [
         'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=9187,fd=3))',
@@ -124,7 +133,18 @@ const run = async (): Promise<void> => {
     assertEqual(snapshot.gpus?.[0]?.memoryUtilizationPercent, 38, 'linux gpu memory utilization should parse from nvidia-smi')
     assertEqual(snapshot.gpus?.[0]?.memoryUsagePercent, 16.7, 'linux vram usage percentage should be derived from nvidia-smi memory fields')
     assert(snapshot.memory?.cachedBytes !== undefined, 'linux cached memory should be populated')
-    assertEqual(snapshot.processes?.length, 2, 'process list should parse')
+    assertEqual(snapshot.processes?.length, 4, 'process list should parse')
+    const linuxByPid = new Map((snapshot.processes || []).map((entry) => [entry.pid, entry]))
+    assertEqual(linuxByPid.get(9187)?.name, 'sshd', 'linux names come from comm')
+    assertEqual(linuxByPid.get(9187)?.path, '/usr/sbin/sshd', 'linux paths come from the command line')
+    assertEqual(linuxByPid.get(4242)?.name, 'Web Content', 'a linux name with a space stays whole')
+    assertEqual(linuxByPid.get(4242)?.cpuPercent, 9.1, 'and never shifts the columns')
+    assertEqual(
+      linuxByPid.get(4242)?.command,
+      '/usr/lib/firefox/firefox -contentproc -childID 3',
+      'nor the command line'
+    )
+    assertEqual(linuxByPid.get(17)?.name, 'kworker/0:1-events', 'a linux name with a slash is not a path')
     assertEqual(snapshot.networkConnections?.[0]?.localPort, 22, 'listener port should parse')
     assertEqual(snapshot.networkConnections?.[0]?.connectionCount, 1, 'listener should aggregate active connections')
   })
@@ -342,9 +362,26 @@ const run = async (): Promise<void> => {
       ].join('\n'),
       load: '{ 2.50 2.10 1.95 }',
       uptime: '{ sec = 1772088570, usec = 326253 } Thu Feb 26 01:49:30 2026',
+      // pid user state %cpu rss args
       processes: [
-        '668 tonyhuang S 18.1 224624 微信 /Applications/微信.app/Contents/MacOS/微信',
-        '10910 tonyhuang R 11.4 376928 Codex /Applications/Codex.app/Contents/MacOS/Codex',
+        '668 tonyhuang S 18.1 224624 /Applications/微信.app/Contents/MacOS/微信',
+        '10910 tonyhuang R 11.4 376928 /Applications/Codex.app/Contents/MacOS/Codex',
+        '15065 tonyhuang R 37.6 927024 /Applications/DeepSeek Harness.app/Contents/Frameworks/DeepSeek Harness Helper (Renderer).app/Contents/MacOS/DeepSeek Harness Helper (Renderer) --type=renderer',
+        '2001 tonyhuang S 3.0 50000 /usr/local/bin/node server.js --port 3000',
+        '2002 tonyhuang S 2.0 40000 /Applications/Visual Studio Code.app/Contents/MacOS/Electron serve --x',
+        '2003 tonyhuang S 1.0 30000 /usr/libexec/gone-before-paths --flag',
+        '2004 tony S 1.0 30000 /Volumes/My Disk/tools/app --flag',
+        '2005 root R 98.8 7264 top -l 2 -n 0',
+      ].join('\n'),
+      // the same processes' executables (2003 exited between the two listings)
+      processNames: [
+        '  668 /Applications/微信.app/Contents/MacOS/微信',
+        '10910 /Applications/Codex.app/Contents/MacOS/Codex',
+        '15065 /Applications/DeepSeek Harness.app/Contents/Frameworks/DeepSeek Harness Helper (Renderer).app/Contents/MacOS/DeepSeek Harness Helper (Renderer)',
+        ' 2001 /usr/local/bin/node',
+        ' 2002 /Applications/Visual Studio Code.app/Contents/MacOS/Electron',
+        ' 2004 /Volumes/My Disk/tools/app',
+        ' 2005 top',
       ].join('\n'),
       sockets: [
         'p668',
@@ -390,7 +427,87 @@ const run = async (): Promise<void> => {
       ),
       'utf-8 process paths should be preserved'
     )
+    const processByPid = new Map((snapshot.processes || []).map((entry) => [entry.pid, entry]))
+    assertEqual(processByPid.get(668)?.name, '微信', 'utf-8 executable names come from the full path')
+    assertEqual(
+      processByPid.get(15065)?.name,
+      'DeepSeek Harness Helper (Renderer)',
+      'a path cut at 16 characters is replaced by the full executable path'
+    )
+    assertEqual(
+      processByPid.get(15065)?.path,
+      '/Applications/DeepSeek Harness.app/Contents/Frameworks/DeepSeek Harness Helper (Renderer).app/Contents/MacOS/DeepSeek Harness Helper (Renderer)',
+      'the full executable path keeps its spaces'
+    )
+    assertEqual(processByPid.get(2001)?.name, 'node', 'plain arguments never become part of the name')
+    assertEqual(processByPid.get(2002)?.name, 'Electron', 'bundle executables end where the path ends, not at an argument')
+    assertEqual(
+      processByPid.get(2003)?.name,
+      '/usr/libexec/gone-before-paths',
+      'a process missing from the path listing is named by its command (the UI shows its basename)'
+    )
+    assertEqual(
+      processByPid.get(2002)?.command,
+      '/Applications/Visual Studio Code.app/Contents/MacOS/Electron serve --x',
+      'the command line is unchanged'
+    )
+    assertEqual(processByPid.get(2004)?.name, 'app', 'an executable path with spaces is named by its basename')
+    assertEqual(
+      processByPid.get(2004)?.command,
+      '/Volumes/My Disk/tools/app --flag',
+      'a path with spaces never shifts the command line'
+    )
+    assertEqual(processByPid.get(2004)?.cpuPercent, 1, 'nor the columns before it')
+    assertEqual(processByPid.get(2005)?.name, 'top', 'executables without a path keep their name')
+    assertEqual(processByPid.get(2005)?.path, undefined, 'and have no path')
+    assertEqual(processByPid.get(2005)?.command, 'top -l 2 -n 0', 'with their full command line')
     assert(snapshot.networkConnections?.some((entry) => entry.localPort === 14013), 'mac listener should parse from lsof')
+  })
+
+  await runCase('each platform lists its busiest processes with the flags its ps supports', async () => {
+    const service = createService({ id: 'local', type: 'local', title: 'local' }, '')
+    const linux = (service as any).buildLinuxMonitorCommand() as string
+    const darwin = (service as any).buildDarwinMonitorCommand() as string
+    // procps-ng rejects BSD `-r` ("unsupported SysV option"): the whole listing would be empty.
+    assert(!/ps -\w*o [^|]* -r\b/.test(linux), 'the linux listing must not pass -r')
+    assert(linux.includes('--sort=-pcpu'), 'the linux listing sorts by cpu with --sort')
+    assert(/ps -Ao [^|]* -r \|/.test(darwin), 'the darwin listing sorts by cpu with -r')
+  })
+
+  await runCase('the process listings run in a POSIX shell for the sampled processes', async () => {
+    // Runs this platform's own listing with the real ps.
+    if (process.platform !== 'darwin' && process.platform !== 'linux') {
+      console.log('SKIP process listings (needs macOS or Linux ps)')
+      return
+    }
+    const service = createService({ id: 'local', type: 'local', title: 'local' }, '')
+    const command = (
+      process.platform === 'darwin'
+        ? (service as any).buildDarwinMonitorCommand()
+        : (service as any).buildLinuxMonitorCommand()
+    ) as string
+    const start = command.indexOf("printf '%s\\n' '")
+    assert(start >= 0, 'sectioned command should be found')
+    // Run only the two process sections, the way the sampler runs them.
+    const processSections = command
+      .split('; printf \'%s\\n\' \'')
+      .filter((part) => /processes'|processNames'/.test(part.slice(0, 80)))
+      .map((part) => `printf '%s\\n' '${part}`)
+      .join('; ')
+    const { execFileSync } = await import('node:child_process')
+    const stdout = execFileSync('/bin/sh', ['-c', processSections], { encoding: 'utf8' })
+    const sections = (service as any).parseSectionedOutput(stdout) as Map<string, string>
+    const listedPids = (sections.get('processes') || '')
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/)[0])
+      .filter(Boolean)
+    const pathLines = (sections.get('processNames') || '').split('\n').filter(Boolean)
+    assert(listedPids.length > 0, 'the process section should list processes')
+    assert(pathLines.length > 0, 'the path section should list the sampled processes')
+    assert(
+      pathLines.every((line) => listedPids.includes(line.trim().split(/\s+/)[0])),
+      'the path section should list only the sampled processes'
+    )
   })
 
   await runCase('unix sectioned commands force utf-8 locale for monitor collection', async () => {

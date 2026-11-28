@@ -1,4 +1,4 @@
-// Block view: one vertical stream of command blocks above the docked prompt.
+// Block view: a read-only stream of command blocks above the shared footer.
 // Focus drives layout (expanded output, details pane); see blockLayout.ts.
 
 // Set inline by TerminalBlockView (measured xterm row pitch) and on
@@ -19,8 +19,6 @@ $block-transition: var(--terminal-view-transition) ease-out;
   background: var(--app-bg);
   font-family: var(--font-mono);
   letter-spacing: 0;
-  // The dock area belongs to the real xterm stacked above this view.
-  pointer-events: none;
 }
 
 .terminal-block-view button {
@@ -33,7 +31,7 @@ $block-transition: var(--terminal-view-transition) ease-out;
 }
 
 /* ==========================================================================
-   Layout: stream column + optional side details pane, above the dock
+   Layout: stream column + optional side details pane, above the footer
    ========================================================================== */
 
 .terminal-block-main {
@@ -41,10 +39,6 @@ $block-transition: var(--terminal-view-transition) ease-out;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  box-sizing: border-box;
-  // Not animated: the dock moves by whole terminal rows, and the stream's
-  // last row must stay flush with the dock's first one (no seam lag).
-  padding-bottom: var(--terminal-block-dock-height);
 }
 
 .terminal-block-stream-column {
@@ -53,17 +47,11 @@ $block-transition: var(--terminal-view-transition) ease-out;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  pointer-events: auto;
-}
-
-.terminal-block-main.has-dock > .terminal-block-stream-column,
-.terminal-block-main.has-dock > .terminal-block-details-pane {
-  border-bottom: 1px solid var(--border);
 }
 
 .terminal-block-stream {
-  // Column so a short history sits on the dock (margin-top: auto below): the
-  // newest block always meets the prompt, like a terminal's last lines.
+  // Column so a short history sits on the footer (margin-top: auto below):
+  // the newest block is always at the bottom, like a terminal's last lines.
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -73,8 +61,6 @@ $block-transition: var(--terminal-view-transition) ease-out;
   overflow-y: auto;
   overscroll-behavior: contain;
   outline: none;
-  scrollbar-color: var(--border-strong) transparent;
-  scrollbar-width: thin;
 }
 
 .terminal-block-list {
@@ -540,6 +526,72 @@ $block-head-pad: 3px;
 }
 
 /* ==========================================================================
+   Latest output outside any block (BlockLatestOutput): before the first
+   command, or after the last one when it is more than the bare prompt
+   ========================================================================== */
+
+.terminal-block-latest {
+  flex: none;
+  box-sizing: border-box;
+  padding: 0 8px 6px $block-output-indent;
+  border-top: 1px solid var(--border);
+  text-align: left;
+}
+
+// In the empty state: a framed excerpt under the description.
+.terminal-block-empty > .terminal-block-latest {
+  align-self: stretch;
+  margin-top: 8px;
+  padding: 0 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 3%, var(--app-bg));
+}
+
+.terminal-block-latest-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+
+.terminal-block-latest-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-faint);
+  font: 10px/1 var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// Outranks `.terminal-block-view button { font: inherit }`.
+.terminal-block-view .terminal-block-answer {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: 2px;
+  background: transparent;
+  color: var(--accent);
+  font: 11px/1 var(--font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+}
+
+// Without rows (nothing printed yet), the action stands alone.
+.terminal-block-empty > .terminal-block-answer {
+  margin-top: 8px;
+}
+
+/* ==========================================================================
    Meta line and icon actions (details pane and narrow strip)
    ========================================================================== */
 
@@ -645,7 +697,6 @@ $block-head-pad: 3px;
   overflow: hidden;
   border-left: 1px solid transparent;
   background: var(--app-bg);
-  pointer-events: auto;
   transition:
     width $block-transition,
     border-color $block-transition;
@@ -693,8 +744,6 @@ $block-head-pad: 3px;
   overflow: auto;
   padding: 4px 6px 8px 10px;
   outline: none;
-  scrollbar-color: var(--border-strong) transparent;
-  scrollbar-width: thin;
 
   &:focus-visible {
     box-shadow: inset 0 0 0 1px var(--accent);
@@ -743,18 +792,23 @@ $block-head-pad: 3px;
 }
 
 /* ==========================================================================
-   Footer: the shared .terminal-view-toolbar; the docked prompt sits on it
+   Footer: the shared .terminal-view-toolbar (same height as Classic's)
    ========================================================================== */
 
 .terminal-block-footer {
   position: relative;
   z-index: 10;
   flex: none;
+
+  // The count (or connection status) keeps its text; the hint gives way.
+  > .terminal-block-footer-count,
+  > .terminal-connection-status {
+    flex: 1 1 auto;
+  }
 }
 
 .terminal-block-footer-count {
   display: flex;
-  flex: 1;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -771,25 +825,73 @@ $block-head-pad: 3px;
   background: var(--success);
 }
 
-/* The dock never scrolls (the stream above is the history): no scrollbar. */
-.xterm-shell.is-block-mode.is-block-input
-  .xterm-host
-  .xterm-scrollable-element
-  > .scrollbar {
-  display: none;
+// Read-only hint, right before the view switch it refers to. In narrow panels
+// it shrinks (ellipsis) long before the count or status does; the title keeps
+// it whole.
+.terminal-block-footer-hint {
+  display: inline-flex;
+  flex: 0 100 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-faint);
+  white-space: nowrap;
+
+  > svg {
+    flex: none;
+  }
+
+  > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  // Typing in the Block view: the hint lights up once, then settles.
+  &.is-nudged {
+    animation: terminal-block-hint-nudge 1.2s ease-out;
+  }
+}
+
+// Screen-reader copy of the hint (role="status"); not shown.
+.terminal-block-announcer {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@keyframes terminal-block-hint-nudge {
+  0%,
+  45% {
+    color: var(--accent);
+  }
 }
 
 /* ==========================================================================
-   Alternate screen: native xterm with a small badge
+   Alternate screen: the full-screen app shows through (read-only) with a
+   small badge; the footer stays
    ========================================================================== */
 
+.terminal-block-view.is-native {
+  background: transparent;
+  // Holds the keyboard (TerminalBlockView); nothing in it is a control.
+  outline: none;
+}
+
 .terminal-block-native {
-  z-index: 5;
   display: flex;
+  flex: 1;
   align-items: flex-start;
   justify-content: flex-end;
+  min-height: 0;
   padding: 8px;
-  background: transparent;
   pointer-events: none;
 
   > span {

@@ -10,10 +10,6 @@ import {
   type BlockFollowEvent,
 } from "./blockFollow";
 
-/** Focus reports (CSI I / CSI O) are not typing. */
-const isFocusReport = (data: string): boolean =>
-  data === "\x1b[I" || data === "\x1b[O";
-
 /**
  * Stick-to-bottom following for the Block stream (rules in blockFollow.ts).
  * Owns the DOM side: counting line feeds, telling programmatic scrolls from
@@ -24,16 +20,13 @@ export const useBlockStreamFollow = ({
   streamRef,
   enabled,
   visible,
-  rowHeight,
 }: {
   terminal: Terminal;
   streamRef: React.RefObject<HTMLElement>;
-  /** Listen to terminal output/input (view shown in the active panel). */
+  /** Count terminal output (view shown in the active panel). */
   enabled: boolean;
-  /** Watch text selection in the stream (view shown). */
+  /** Stream shown: it opens at the latest output and watches text selection. */
   visible: boolean;
-  /** Line-mode wheel deltas are in rows. */
-  rowHeight: number;
 }) => {
   const [follow, setFollow] = React.useState(INITIAL_BLOCK_FOLLOW_STATE);
   // Whether anything is below the viewport; the "N new" pill needs both
@@ -52,17 +45,11 @@ export const useBlockStreamFollow = ({
 
   React.useEffect(() => {
     if (!enabled) return undefined;
-    const listeners = [
-      terminal.onLineFeed(() => {
-        lineFeeds.current += 1;
-      }),
-      // Typing into the docked prompt means the user is back at the bottom.
-      terminal.onData((data) => {
-        if (!isFocusReport(data)) dispatchFollow({ type: "typed" });
-      }),
-    ];
-    return () => listeners.forEach((listener) => listener.dispose());
-  }, [dispatchFollow, enabled, terminal]);
+    const listener = terminal.onLineFeed(() => {
+      lineFeeds.current += 1;
+    });
+    return () => listener.dispose();
+  }, [enabled, terminal]);
 
   /** Marks the stream's current position as set by us, not the user. */
   const recordProgrammaticScroll = React.useCallback(() => {
@@ -87,16 +74,31 @@ export const useBlockStreamFollow = ({
     if (Math.abs(stream.scrollTop - bottom) > 1) scrollStreamTo(bottom);
   }, [scrollStreamTo, streamRef]);
 
+  // Measured after every render, so it only sets state on a real change: an
+  // unconditional set of an equal value still schedules a sync re-render
+  // whenever a lower-priority update is pending on this component, and that
+  // re-render would measure and set again, forever (React's "Maximum update
+  // depth exceeded").
+  const contentBelowRef = React.useRef(contentBelow);
   const measureContentBelow = () => {
     const stream = streamRef.current;
-    setContentBelow(!!stream && !isBlockScrolledToBottom(stream));
+    const next = !!stream && !isBlockScrolledToBottom(stream);
+    if (next === contentBelowRef.current) return;
+    contentBelowRef.current = next;
+    setContentBelow(next);
   };
 
-  // Follow after every render; output, dock and layout changes all land here.
+  // Follow after every render; output and layout changes all land here.
   React.useLayoutEffect(() => {
     stickToBottom();
     measureContentBelow();
   });
+
+  // The stream is rebuilt whenever it is shown again (its scroll position is
+  // gone): open at the latest output, before the first paint.
+  React.useLayoutEffect(() => {
+    if (visible) dispatchFollow({ type: "show" });
+  }, [dispatchFollow, visible]);
 
   // Pause following while the user selects text in the stream.
   React.useEffect(() => {
@@ -129,21 +131,6 @@ export const useBlockStreamFollow = ({
     const stream = streamRef.current;
     if (stream && hasBlockOverflow(stream))
       dispatchFollow({ type: "scroll-up-intent" });
-  };
-
-  /** A wheel from outside the stream (the dock) scrolls it like its own. */
-  const scrollByWheel = (event: WheelEvent) => {
-    const stream = streamRef.current;
-    if (!stream || !event.deltaY) return;
-    noteUserIntent();
-    if (event.deltaY < 0) noteScrollUpIntent();
-    const unit =
-      event.deltaMode === WheelEvent.DOM_DELTA_LINE
-        ? rowHeight
-        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-          ? stream.clientHeight
-          : 1;
-    stream.scrollTop += event.deltaY * unit;
   };
 
   const setPointerHeld = (held: boolean) => {
@@ -185,6 +172,5 @@ export const useBlockStreamFollow = ({
     noteScrollUpIntent,
     setPointerHeld,
     handleStreamScroll,
-    scrollByWheel,
   };
 };

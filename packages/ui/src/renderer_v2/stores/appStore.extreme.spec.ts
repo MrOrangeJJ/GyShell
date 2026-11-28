@@ -10,8 +10,9 @@ import {
 import type { LayoutTree } from "../layout";
 import {
   WINDOW_CONTEXT,
-  readDetachedWindowState,
-  stashDetachedWindowState,
+  WINDOWING_BROADCAST_CHANNEL,
+  parseDetachedWindowState,
+  type DetachedWindowState,
 } from "../lib/windowing";
 import type { FileTransferTaskSnapshot } from "../lib/ipcTypes";
 
@@ -444,6 +445,31 @@ const installBootstrapWindowMock = (
       },
     },
   };
+};
+
+/**
+ * The main process side of the detached-window handoff, on the mocked window: it holds `state` (when given; a string
+ * is sent as is) and the tabs the window owns for the window opened under `token`, and records whether the renderer
+ * closed itself.
+ */
+const installDetachedWindowHandoff = (
+  token: string,
+  state: DetachedWindowState | string | null,
+): { closeCalls: () => number } => {
+  let closeCalls = 0;
+  const mockedWindow = (globalThis as any).window;
+  mockedWindow.gyshell.windowing = {
+    getInitialState: async (requestedToken: string) =>
+      state !== null && requestedToken === token
+        ? typeof state === "string"
+          ? state
+          : JSON.stringify(state)
+        : null,
+  };
+  mockedWindow.close = () => {
+    closeCalls += 1;
+  };
+  return { closeCalls: () => closeCalls };
 };
 
 const run = async (): Promise<void> => {
@@ -3786,7 +3812,7 @@ const run = async (): Promise<void> => {
           createStorage(localStorageState);
         (globalThis as any).window.sessionStorage =
           createStorage(sessionStorageState);
-        stashDetachedWindowState(token, {
+        installDetachedWindowHandoff(token, {
           sourceClientId: "win-main",
           layoutTree: detachedLayoutTree,
           createdAt: 123,
@@ -3860,7 +3886,7 @@ const run = async (): Promise<void> => {
           createStorage(localStorageState);
         (globalThis as any).window.sessionStorage =
           createStorage(sessionStorageState);
-        stashDetachedWindowState(token, {
+        installDetachedWindowHandoff(token, {
           sourceClientId: "win-main",
           layoutTree: detachedLayoutTree,
           createdAt: 123,
@@ -3924,6 +3950,318 @@ const run = async (): Promise<void> => {
         (WINDOW_CONTEXT as any).sourceClientId = originalContext.sourceClientId;
         (globalThis as any).window = originalWindow;
       }
+    },
+  );
+
+  await runCase(
+    "a detached window without its state closes instead of booting the main workspace",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const originalContext = {
+        role: WINDOW_CONTEXT.role,
+        detachedStateToken: WINDOW_CONTEXT.detachedStateToken,
+        sourceClientId: WINDOW_CONTEXT.sourceClientId,
+      };
+      const token = "detached-missing-state";
+
+      try {
+        installBootstrapWindowMock(buildPersistedTree());
+        (globalThis as any).window.sessionStorage = createStorage(new Map());
+        const handoff = installDetachedWindowHandoff(token, null);
+        (WINDOW_CONTEXT as any).role = "detached";
+        (WINDOW_CONTEXT as any).detachedStateToken = token;
+        (WINDOW_CONTEXT as any).sourceClientId = "win-main";
+
+        const store = new AppStore();
+        let layoutBootstrapped = false;
+        (store.layout as any).bootstrap = () => {
+          layoutBootstrapped = true;
+        };
+
+        await store.bootstrap();
+
+        assertEqual(
+          handoff.closeCalls(),
+          1,
+          "the window should close itself when its state is unavailable",
+        );
+        assertEqual(
+          store.isBootstrapped,
+          false,
+          "the window must not bootstrap without its state",
+        );
+        assertEqual(
+          layoutBootstrapped,
+          false,
+          "the main workspace layout must never be built in a detached window",
+        );
+
+        // A state the window cannot read, a bootstrap that fails, or a history
+        // migration that ended in an error: the window closes without
+        // reporting any tabs (the main process then returns the ones it was
+        // handed to its source window), and never falls back to a default
+        // workspace with a new local tab.
+        for (const failure of ["unreadable-state", "bootstrap-throws", "migration-error"] as const) {
+          installBootstrapWindowMock(buildPersistedTree());
+          (globalThis as any).window.sessionStorage = createStorage(new Map());
+          const failing = installDetachedWindowHandoff(
+            token,
+            failure === "unreadable-state"
+              ? '{"not":"a detached state"}'
+              : JSON.stringify({
+                  sourceClientId: "win-main",
+                  layoutTree: buildPersistedTree(),
+                  createdAt: 1,
+                }),
+          );
+          const published: unknown[] = [];
+          (globalThis as any).window.gyshell.windowing.updateTabOwnership = async (
+            ownership: unknown,
+          ) => {
+            published.push(ownership);
+            return { ok: true, registered: true };
+          };
+          if (failure === "bootstrap-throws") {
+            (globalThis as any).window.gyshell.settings.get = async () => {
+              throw new Error("settings unavailable");
+            };
+          } else if (failure === "migration-error") {
+            (globalThis as any).window.gyshell.historyMigration.waitUntilSettled =
+              async () => ({ status: "error", ready: false, active: false, blocking: true });
+          }
+          const listener = new BroadcastChannel(WINDOWING_BROADCAST_CHANNEL);
+          const broadcast = new Promise<unknown>((resolve) => {
+            listener.onmessage = (event) => resolve(event.data);
+            setTimeout(() => resolve(null), 300);
+          });
+          const originalConsoleError = console.error;
+          console.error = () => {};
+          try {
+            const failingStore = new AppStore();
+            await failingStore.bootstrap();
+            failingStore.publishDetachedTabOwnership();
+            assertEqual(failing.closeCalls(), 1, `${failure}: the window should close`);
+            assertEqual(
+              published.length,
+              0,
+              `${failure}: an unbooted window reports no tabs, so the main process hands back the ones it was handed`,
+            );
+            assertEqual(
+              await broadcast,
+              null,
+              `${failure}: the window itself broadcasts no handback (the main process owns it)`,
+            );
+            assertEqual(
+              failingStore.terminalTabs.length,
+              0,
+              `${failure}: no fallback local tab is created in a detached window`,
+            );
+          } finally {
+            console.error = originalConsoleError;
+            listener.close();
+          }
+        }
+      } finally {
+        (WINDOW_CONTEXT as any).role = originalContext.role;
+        (WINDOW_CONTEXT as any).detachedStateToken =
+          originalContext.detachedStateToken;
+        (WINDOW_CONTEXT as any).sourceClientId = originalContext.sourceClientId;
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "the main window shows again the tabs a closed detached window was handed",
+    () => {
+      const store = new AppStore();
+      (store as any).windowClientId = "win-main";
+      const suppressed = (store as any).suppressedTabIdsByKind as Record<string, Set<string>>;
+      store.suppressTabs("terminal", ["term-moved"], { syncLayout: false });
+      assertEqual(suppressed.terminal.has("term-moved"), true, "the handed-over tab is hidden");
+
+      store.reclaimDetachedTabs("win-other", { terminal: ["term-moved"] });
+      assertEqual(
+        suppressed.terminal.has("term-moved"),
+        true,
+        "tabs handed over by another window are not this window's to show",
+      );
+
+      store.reclaimDetachedTabs("win-main", { terminal: ["term-moved"] });
+      assertEqual(suppressed.terminal.has("term-moved"), false, "the source window shows its tab again");
+
+      const detached = new AppStore();
+      (detached as any).windowRole = "detached";
+      (detached as any).windowClientId = "win-main";
+      detached.suppressTabs("terminal", ["term-moved"], { syncLayout: false });
+      detached.reclaimDetachedTabs("win-main", { terminal: ["term-moved"] });
+      assertEqual(
+        ((detached as any).suppressedTabIdsByKind as Record<string, Set<string>>).terminal.has("term-moved"),
+        true,
+        "only the main window reclaims",
+      );
+    },
+  );
+
+  await runCase(
+    "a detached window publishes its tabs only after it booted from its state",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const originalContext = {
+        role: WINDOW_CONTEXT.role,
+        detachedStateToken: WINDOW_CONTEXT.detachedStateToken,
+        sourceClientId: WINDOW_CONTEXT.sourceClientId,
+      };
+      const token = "detached-publish-gate";
+      const detachedLayoutTree: LayoutTree = {
+        schemaVersion: 2,
+        root: {
+          type: "panel",
+          id: "node-chat",
+          panel: { id: "panel-chat", kind: "chat" },
+        },
+        focusedPanelId: "panel-chat",
+        panelTabs: {
+          "panel-chat": { tabIds: ["chat-moved"], activeTabId: "chat-moved" },
+        },
+      };
+
+      try {
+        installBootstrapWindowMock(buildPersistedTree(), {
+          allChatHistory: [{ id: "chat-moved", title: "Moved" }],
+        });
+        (globalThis as any).window.sessionStorage = createStorage(new Map());
+        installDetachedWindowHandoff(token, {
+          sourceClientId: "win-main",
+          layoutTree: detachedLayoutTree,
+          createdAt: 123,
+        });
+        const published: unknown[] = [];
+        (globalThis as any).window.gyshell.windowing.updateTabOwnership = async (
+          ownership: unknown,
+        ) => {
+          published.push(JSON.parse(JSON.stringify(ownership)));
+          return { ok: true, registered: true };
+        };
+        (WINDOW_CONTEXT as any).role = "detached";
+        (WINDOW_CONTEXT as any).detachedStateToken = token;
+        (WINDOW_CONTEXT as any).sourceClientId = "win-main";
+
+        const store = new AppStore();
+        (store as any).loadTools = async () => {};
+        (store as any).loadSkills = async () => {};
+        (store as any).loadMemory = async () => {};
+        (store as any).loadCommandPolicyLists = async () => {};
+        (store as any).loadAccessTokens = async () => {};
+        (store as any).loadVersionState = async () => {};
+        (store as any).loadMobileWebStatus = async () => {};
+        (store as any).checkVersion = async () => {};
+
+        // What LayoutWorkspace does on mount, before bootstrap has run.
+        assertEqual(
+          store.canPublishDetachedWindowState,
+          false,
+          "a detached window that has not booted must not publish",
+        );
+        store.publishDetachedTabOwnership();
+        assertEqual(
+          published.length,
+          0,
+          "the empty default layout must not overwrite the ownership the main process registered",
+        );
+
+        await store.bootstrap();
+        assertEqual(
+          store.canPublishDetachedWindowState,
+          true,
+          "a booted detached window publishes",
+        );
+        store.publishDetachedTabOwnership();
+        assertEqual(published.length, 1, "the booted window reports its tabs");
+        assertEqual(
+          JSON.stringify((published[0] as any).chat),
+          JSON.stringify(["chat-moved"]),
+          "the reported tabs come from the layout the window booted from",
+        );
+
+        // Its only panel moved to another window: the tabs are hidden here but
+        // still in the panel that is about to go. They are no longer this
+        // window's, so its close must not hand them back to the main window.
+        store.suppressTabs("chat", ["chat-moved"], { syncLayout: false });
+        assertEqual(
+          JSON.stringify(store.collectAssignedTabsByKind().chat),
+          JSON.stringify(["chat-moved"]),
+          "the moved tab is still in the layout",
+        );
+        await store.publishDetachedTabOwnership();
+        assertEqual(
+          JSON.stringify((published[published.length - 1] as any).chat),
+          JSON.stringify([]),
+          "a tab handed to another window is not reported as owned",
+        );
+
+        // A failure after the window booted keeps what it shows: no main-window
+        // fallback (empty inventory, new local tab), and the window stays open.
+        installBootstrapWindowMock(buildPersistedTree(), {
+          allChatHistory: [{ id: "chat-moved", title: "Moved" }],
+        });
+        (globalThis as any).window.sessionStorage = createStorage(new Map());
+        const lateFailure = installDetachedWindowHandoff(token, {
+          sourceClientId: "win-main",
+          layoutTree: detachedLayoutTree,
+          createdAt: 123,
+        });
+        (globalThis as any).window.gyshell.windowing.updateTabOwnership = async () => ({
+          ok: true,
+          registered: true,
+        });
+        (globalThis as any).window.gyshell.filesystem.listTransfers = async () => {
+          throw new Error("transfers unavailable");
+        };
+        const lateStore = new AppStore();
+        (lateStore as any).loadTools = async () => {};
+        (lateStore as any).loadSkills = async () => {};
+        (lateStore as any).loadMemory = async () => {};
+        (lateStore as any).loadCommandPolicyLists = async () => {};
+        (lateStore as any).loadAccessTokens = async () => {};
+        (lateStore as any).loadVersionState = async () => {};
+        (lateStore as any).loadMobileWebStatus = async () => {};
+        (lateStore as any).checkVersion = async () => {};
+        const originalConsoleError = console.error;
+        console.error = () => {};
+        try {
+          await lateStore.bootstrap();
+        } finally {
+          console.error = originalConsoleError;
+        }
+        assertEqual(lateFailure.closeCalls(), 0, "a booted window that fails later stays open");
+        assertEqual(lateStore.terminalTabs.length, 0, "no fallback local tab is created");
+        assertEqual(
+          JSON.stringify(lateStore.layout.getPanelIdsByKind("terminal")),
+          JSON.stringify([]),
+          "no terminal panel is added to the detached window",
+        );
+        assertEqual(
+          JSON.stringify(lateStore.collectAssignedTabsByKind().chat),
+          JSON.stringify(["chat-moved"]),
+          "the window keeps the chat it booted with",
+        );
+      } finally {
+        (WINDOW_CONTEXT as any).role = originalContext.role;
+        (WINDOW_CONTEXT as any).detachedStateToken =
+          originalContext.detachedStateToken;
+        (WINDOW_CONTEXT as any).sourceClientId = originalContext.sourceClientId;
+        (globalThis as any).window = originalWindow;
+      }
+
+      const mainStore = new AppStore();
+      (mainStore as any).isBootstrapped = true;
+      (mainStore.layout as any).isReady = true;
+      assertEqual(
+        mainStore.canPublishDetachedWindowState,
+        false,
+        "the main window never publishes detached-window state",
+      );
     },
   );
 
@@ -4904,7 +5242,7 @@ const run = async (): Promise<void> => {
           filesystem: [],
           monitor: [],
         }),
-        "detached tab should not remain in detached-closing payload inventory",
+        "a detached tab should not remain in the reported tab ownership",
       );
     },
   );
@@ -5379,7 +5717,7 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
-    "openDetachedFileEditorForPath stashes a loading editor snapshot for the new window",
+    "openDetachedFileEditorForPath hands a loading editor snapshot to the new window",
     async () => {
       const originalWindow = (globalThis as any).window;
       const localStorageState = new Map<string, string>();
@@ -5387,6 +5725,7 @@ const run = async (): Promise<void> => {
       const openDetachedCalls: Array<{
         token: string;
         sourceClientId: string;
+        initialState: string;
       }> = [];
 
       try {
@@ -5395,8 +5734,12 @@ const run = async (): Promise<void> => {
           sessionStorage: createStorage(sessionStorageState),
           gyshell: {
             windowing: {
-              openDetached: async (token: string, sourceClientId: string) => {
-                openDetachedCalls.push({ token, sourceClientId });
+              openDetached: async (
+                token: string,
+                sourceClientId: string,
+                initialState: string,
+              ) => {
+                openDetachedCalls.push({ token, sourceClientId, initialState });
                 return { ok: true };
               },
             },
@@ -5425,12 +5768,17 @@ const run = async (): Promise<void> => {
           "detached file editor should forward the current renderer client id",
         );
 
-        const detachedState = readDetachedWindowState(
-          openDetachedCalls[0].token,
+        const detachedState = parseDetachedWindowState(
+          openDetachedCalls[0].initialState,
         );
         assertCondition(
           detachedState !== null,
-          "detached file editor should stash a detached window state",
+          "detached file editor should send a detached window state with the open request",
+        );
+        assertEqual(
+          localStorageState.size + sessionStorageState.size,
+          0,
+          "the handoff must not go through web storage",
         );
         assertEqual(
           detachedState!.sourceClientId,

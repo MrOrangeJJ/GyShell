@@ -371,7 +371,7 @@ export const en = {
       scrollback:
         "The number of output lines to keep in memory. Older lines are discarded when this limit is reached.",
       terminalViewMode:
-        "How terminal tabs are shown. Also switchable from the terminal footer; the last choice is kept across restarts.\n- Classic: the native terminal.\n- Block: each command and its output as a block, with the live prompt below.",
+        "How terminal tabs are shown. Also switchable from the terminal footer; the last choice is kept across restarts.\n- Classic: the native terminal.\n- Block: a read-only list of each command and its output; switch to Classic to type.",
       saveTerminalHistory:
         "Keep Terminal output, Activity metadata, and Agent command records across app restarts. Disabling this deletes previously saved Terminal history.",
       copyOnSelect:
@@ -517,10 +517,13 @@ export const en = {
       outputRows: (count: number) => `${count} ${count === 1 ? "line" : "lines"}`,
       noOutput: "No output recorded",
       emptyTitle: "No command history",
-      emptyDescription: "Commands run by the agent or typed at the prompt below appear here.",
+      emptyDescription: "Commands run by the agent or typed in the Classic view appear here.",
       emptyConnecting: "Commands appear here once the session is connected.",
       emptyDisconnected: "This session is disconnected. Reconnect to run commands.",
       blockHint: "Click to open · ↑↓ move · Esc closes",
+      readOnlyHint: "Read-only · type in Classic",
+      latestOutput: "Latest terminal output",
+      answerInClassic: "Switch to Classic to answer",
     },
     divider: {
       title: "Session Resumed",
@@ -720,6 +723,14 @@ export const en = {
       failed:
         "The rollback was not applied, so nothing was removed. The conversation may have changed; try again.",
     },
+    turnActions: {
+      copy: "Copy assistant message group",
+      branch: "Branch from here",
+      branchWhileRunning: "Branching is available once this chat stops running",
+      branchWhileCommandRuns:
+        "Branching is available once the command still running in this chat finishes",
+      copyCode: "Copy code",
+    },
     queue: {
       modeQueue: "Queue",
       modeNormal: "Normal",
@@ -728,6 +739,67 @@ export const en = {
         "Your input box already has content. Continuing will replace it. Proceed?",
       editConfirm: "Replace and Edit",
       editCancel: "Cancel",
+    },
+  },
+  monitor: {
+    overview: "Overview",
+    backToOverview: "Back to overview",
+    openDetail: "Details",
+    openDetailTitle: (resource: string, total: number) =>
+      `${resource}: show all ${total}`,
+    resourceSwitcher: "Resource",
+    resources: {
+      processes: "Processes",
+      cores: "CPU Cores",
+      interfaces: "Interfaces",
+      sockets: "Sockets",
+      disks: "Storage",
+      gpus: "GPUs",
+    },
+    filter: "Filter rows",
+    filterPlaceholder: (resource: string) => `Filter ${resource}`,
+    clearFilter: "Clear filter",
+    sortBy: "Sort by",
+    sortOrder: {
+      textAsc: "A→Z",
+      textDesc: "Z→A",
+      numberAsc: "lowest first",
+      numberDesc: "highest first",
+    },
+    sortCurrent: (column: string, order: string) => `Sorted by ${column}, ${order}`,
+    sortAction: (column: string, order: string) => `Sort by ${column}, ${order}`,
+    rowCount: (shown: number, total: number) =>
+      shown === total
+        ? `${total} ${total === 1 ? "row" : "rows"}`
+        : `${shown} of ${total} ${total === 1 ? "row" : "rows"}`,
+    // Listings the collector caps: the count line and the overview entry say so.
+    coverage: {
+      busiestByCpu: {
+        count: (shown: number, total: number) =>
+          shown === total ? `Busiest ${total} by CPU` : `${shown} of the busiest ${total} by CPU`,
+        openDetail: (resource: string, total: number) => `${resource}: show the ${total} busiest`,
+      },
+      listenersFirst: {
+        count: (shown: number, total: number) =>
+          shown === total
+            ? `First ${total}, listeners first`
+            : `${shown} of the first ${total}, listeners first`,
+        openDetail: (resource: string, total: number) =>
+          `${resource}: show the first ${total}, listeners first`,
+      },
+    },
+    emptyResource: (resource: string) =>
+      `${resource}: nothing reported by this target.`,
+    noMatches: "No rows match the filter.",
+    rowText: {
+      idle: "idle",
+      trafficShare: (percent: string) => `${percent} of traffic`,
+      sharedMemory: (amount: string) => `shared ${amount}`,
+    },
+    status: {
+      runtimeExited: (source: string) => `${source} runtime exited.`,
+      waitingForRuntime: (source: string) => `Waiting for ${source} runtime...`,
+      collectingMetrics: (source: string) => `Collecting ${source} metrics...`,
     },
   },
   layout: {

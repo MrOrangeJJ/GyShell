@@ -41,7 +41,14 @@ export interface OpenDetachedWindowOptions {
   focusTarget?: WindowingTabTarget
 }
 
-const DETACHED_STATE_KEY_PREFIX = 'gyshell.detachedState.'
+/**
+ * Earlier releases handed a new detached window its state through
+ * localStorage under this prefix. Cross-process localStorage writes carry no
+ * ordering guarantee against IPC, so a window could boot before its state was
+ * visible; the handoff now goes through the main process. Leftover keys from
+ * those releases are purged by purgeLegacyDetachedWindowStateStorage.
+ */
+const LEGACY_DETACHED_STATE_KEY_PREFIX = 'gyshell.detachedState.'
 const DETACHED_STATE_SESSION_KEY_PREFIX = 'gyshell.detachedStateSession.'
 const TAB_DRAG_STATE_KEY_PREFIX = 'gyshell.tabDragState.'
 const PANEL_DRAG_STATE_KEY_PREFIX = 'gyshell.panelDragState.'
@@ -49,12 +56,6 @@ const WINDOW_CLIENT_ID_KEY = 'gyshell.windowClientId'
 export const WINDOWING_BROADCAST_CHANNEL = 'gyshell-windowing-v1'
 const WINDOWING_STORAGE_CHANNEL_KEY_PREFIX = 'gyshell.windowingChannel.'
 export const WINDOWING_STORAGE_CHANNEL_KEY = `${WINDOWING_STORAGE_CHANNEL_KEY_PREFIX}${WINDOWING_BROADCAST_CHANNEL}`
-
-const getDetachedStateLocalKey = (token: string): string | null => {
-  const normalizedToken = String(token || '').trim()
-  if (!normalizedToken) return null
-  return `${DETACHED_STATE_KEY_PREFIX}${normalizedToken}`
-}
 
 const getDetachedStateSessionKey = (token: string): string | null => {
   const normalizedToken = String(token || '').trim()
@@ -114,12 +115,6 @@ export interface WindowingPanelMovedMessage {
   tabIds: string[]
 }
 
-export interface WindowingDetachedClosingMessage {
-  type: 'detached-closing'
-  sourceClientId: string
-  tabsByKind: Partial<Record<Extract<PanelKind, 'chat' | 'terminal' | 'filesystem' | 'monitor'>, string[]>>
-}
-
 /**
  * Broadcast when a drag starts in any window, so other windows can accept
  * the drop even when DataTransfer.getData() is restricted during dragover.
@@ -166,7 +161,6 @@ export interface WindowingDragEndMessage {
 export type WindowingMessage =
   | WindowingPanelMovedMessage
   | WindowingTabMovedMessage
-  | WindowingDetachedClosingMessage
   | WindowingDragStartMessage
   | WindowingDragEndMessage
 
@@ -253,36 +247,6 @@ export const normalizeWindowingMessage = (
       kind,
       tabIds: Array.from(new Set(tabIds))
     }
-  }
-
-  if (raw.type === 'detached-closing') {
-    if (
-      !hasWindowingOnlyKeys(raw, [
-        'type',
-        'sourceClientId',
-        'tabsByKind',
-      ]) ||
-      !isWindowingRecord(raw.tabsByKind) ||
-      !hasWindowingOnlyKeys(raw.tabsByKind, [
-        'chat',
-        'terminal',
-        'filesystem',
-        'monitor',
-      ])
-    ) {
-      return null
-    }
-    const rawTabsByKind = raw.tabsByKind
-    const tabsByKind: WindowingTabOwnership = {}
-    for (const kind of ['chat', 'terminal', 'filesystem', 'monitor'] as const) {
-      const values = rawTabsByKind[kind]
-      if (values === undefined) continue
-      if (!Array.isArray(values)) return null
-      const tabIds = values.map((tabId) => readWindowingTabId(kind, tabId))
-      if (tabIds.some((tabId) => !tabId)) return null
-      tabsByKind[kind] = Array.from(new Set(tabIds as string[]))
-    }
-    return { type: 'detached-closing', sourceClientId, tabsByKind }
   }
 
   if (raw.type === 'drag-start') {
@@ -450,51 +414,91 @@ export const collectLayoutTabOwnership = (
   }
 }
 
-export const stashDetachedWindowState = (token: string, state: DetachedWindowState): boolean => {
-  const localKey = getDetachedStateLocalKey(token)
-  const serialized = serializeDetachedWindowState(state)
-  if (!localKey || !serialized) return false
+/** Removes detached-window handoff payloads left in localStorage by earlier releases. */
+export const purgeLegacyDetachedWindowStateStorage = (): void => {
   try {
-    window.localStorage?.setItem(localKey, serialized.raw)
-    return true
+    const storage = window.localStorage
+    if (!storage) return
+    const legacyKeys: string[] = []
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index)
+      if (key?.startsWith(LEGACY_DETACHED_STATE_KEY_PREFIX)) {
+        legacyKeys.push(key)
+      }
+    }
+    legacyKeys.forEach((key) => storage.removeItem(key))
   } catch {
-    return false
+    // Storage unavailable: nothing to purge.
+  }
+}
+
+/**
+ * Marks that this window's newest snapshot went to the main process (it was too
+ * large for sessionStorage), so a reload asks the main process before trusting
+ * an older local copy: the reply that drops that copy may not arrive before
+ * the page unloads.
+ */
+const getMainProcessNewerMarkerKey = (sessionKey: string): string =>
+  `${sessionKey}:main-process-newer`
+
+const writeSessionMarker = (key: string, present: boolean): void => {
+  try {
+    if (present) {
+      window.sessionStorage?.setItem(key, '1')
+    } else {
+      window.sessionStorage?.removeItem(key)
+    }
+  } catch {
+    // Without the marker a reload prefers the local copy, as before.
   }
 }
 
 /**
  * Detached windows refresh this renderer-local snapshot as layout/editor state
  * changes so reload recovery does not fall back to the stale "just detached"
- * payload from initial window creation.
+ * payload from initial window creation. A snapshot sessionStorage refuses (too
+ * large) goes to the main process instead, which a reload then boots from;
+ * once the main process holds it, the older local copy is dropped so it cannot
+ * shadow it (if the main process refuses it, that copy stays the newest one a
+ * reload can use). False when the snapshot was not kept locally.
  */
 export const syncDetachedWindowState = (token: string, state: DetachedWindowState): boolean => {
   const sessionKey = getDetachedStateSessionKey(token)
   const serialized = serializeDetachedWindowState(state)
   if (!sessionKey || !serialized) return false
+  const markerKey = getMainProcessNewerMarkerKey(sessionKey)
   try {
     window.sessionStorage?.setItem(sessionKey, serialized.raw)
+    writeSessionMarker(markerKey, false)
     return true
   } catch {
+    let olderLocalCopy: string | null = null
+    try {
+      olderLocalCopy = window.sessionStorage?.getItem(sessionKey) ?? null
+    } catch {
+      // Unreadable storage holds nothing to drop.
+    }
+    writeSessionMarker(markerKey, true)
+    void window.gyshell?.windowing
+      ?.replaceStoredState?.(token, serialized.raw)
+      ?.then((result) => {
+        if (result?.ok !== true) {
+          // The local copy stays the newest state a reload can use.
+          writeSessionMarker(markerKey, false)
+          return
+        }
+        if (olderLocalCopy === null) return
+        try {
+          // Unless a later snapshot was stored locally meanwhile.
+          if (window.sessionStorage?.getItem(sessionKey) === olderLocalCopy) {
+            window.sessionStorage?.removeItem(sessionKey)
+          }
+        } catch {
+          // Nothing stored to shadow the main process's copy.
+        }
+      })
+      .catch(() => {})
     return false
-  }
-}
-
-export const clearDetachedWindowState = (token: string): void => {
-  const sessionKey = getDetachedStateSessionKey(token)
-  const localKey = getDetachedStateLocalKey(token)
-  try {
-    if (sessionKey) {
-      window.sessionStorage?.removeItem(sessionKey)
-    }
-  } catch {
-    // ignore cleanup failures
-  }
-  try {
-    if (localKey) {
-      window.localStorage?.removeItem(localKey)
-    }
-  } catch {
-    // ignore cleanup failures
   }
 }
 
@@ -1003,40 +1007,78 @@ const serializeDetachedWindowState = (
   }
 }
 
-export const readDetachedWindowState = (token: string): DetachedWindowState | null => {
-  const localKey = getDetachedStateLocalKey(token)
-  const sessionKey = getDetachedStateSessionKey(token)
-  if (!localKey || !sessionKey) return null
+const readSessionDetachedWindowState = (
+  sessionKey: string,
+): DetachedWindowState | null => {
   try {
     const sessionRaw = window.sessionStorage?.getItem(sessionKey)
-    if (sessionRaw) {
-      const parsed = parseDetachedWindowState(sessionRaw)
-      if (parsed) {
-        return parsed
-      }
-      window.sessionStorage?.removeItem(sessionKey)
-    }
-
-    const localRaw = window.localStorage?.getItem(localKey)
-    if (!localRaw) return null
-    const parsed = parseDetachedWindowState(localRaw)
-    if (!parsed) {
-      window.localStorage?.removeItem(localKey)
-      return null
-    }
-    // Detached-state payloads can include large file-editor buffers. Mirror the
-    // initial payload into sessionStorage for reload survival, then remove the
-    // persistent localStorage copy so repeated detach/close cycles do not leak.
-    try {
-      window.sessionStorage?.setItem(sessionKey, localRaw)
-      window.localStorage?.removeItem(localKey)
-    } catch {
-      // If sessionStorage is unavailable, keep localStorage as a fallback.
-    }
+    if (!sessionRaw) return null
+    const parsed = parseDetachedWindowState(sessionRaw)
+    if (!parsed) window.sessionStorage?.removeItem(sessionKey)
     return parsed
   } catch {
     return null
   }
+}
+
+/** A detached window's bootstrap: the state it shows, if it has one. */
+export type DetachedWindowBootstrap =
+  | { status: 'ready'; state: DetachedWindowState }
+  | { status: 'unavailable' }
+
+/**
+ * The state this detached window shows. The renderer-local sessionStorage
+ * copy (kept current by syncDetachedWindowState) survives reloads; without it,
+ * the window reads the state the main process holds for it: the one it
+ * received in the same request that created the window (so it is available
+ * before this renderer starts), or the latest snapshot too large for
+ * sessionStorage, which it prefers over a local copy while marked newer.
+ */
+export const readDetachedWindowState = async (
+  token: string,
+): Promise<DetachedWindowBootstrap> => {
+  const sessionKey = getDetachedStateSessionKey(token)
+  if (!sessionKey) return { status: 'unavailable' }
+  const sessionState = readSessionDetachedWindowState(sessionKey)
+  let mainProcessNewer = false
+  try {
+    mainProcessNewer =
+      window.sessionStorage?.getItem(getMainProcessNewerMarkerKey(sessionKey)) === '1'
+  } catch {
+    // Unreadable marker: trust the local copy.
+  }
+  if (sessionState && !mainProcessNewer) return { status: 'ready', state: sessionState }
+
+  let initialRaw: string | null = null
+  try {
+    const initial = await window.gyshell.windowing.getInitialState(token)
+    initialRaw = typeof initial === 'string' ? initial : null
+  } catch {
+    return sessionState ? { status: 'ready', state: sessionState } : { status: 'unavailable' }
+  }
+  const parsed = initialRaw ? parseDetachedWindowState(initialRaw) : null
+  if (!initialRaw || !parsed) {
+    return sessionState ? { status: 'ready', state: sessionState } : { status: 'unavailable' }
+  }
+  if (mainProcessNewer) {
+    // Too large for sessionStorage: the main process keeps it.
+    return { status: 'ready', state: parsed }
+  }
+  try {
+    window.sessionStorage?.setItem(sessionKey, initialRaw)
+  } catch {
+    // Without sessionStorage a reload reads the initial state again.
+  }
+  return { status: 'ready', state: parsed }
+}
+
+/**
+ * Closes a detached window that cannot boot. The main process returns the tabs
+ * it was handed to its source window when it closes
+ * (windowing:reclaimDetachedTabs).
+ */
+export const abandonDetachedWindow = (): void => {
+  window.close()
 }
 
 export const normalizeWindowingTabTarget = (
@@ -1078,32 +1120,22 @@ export const openDetachedWindowState = async (
   }
 
   const token = `detached-${makeLayoutId('state')}`
-  const stashed = stashDetachedWindowState(token, normalizedState)
-  if (!stashed) {
-    return false
-  }
-
   try {
+    // The state travels with the request that creates the window: the main
+    // process holds it before the new renderer can ask for it.
     const result = await window.gyshell.windowing.openDetached(
       token,
       sourceClientId,
+      serialized.raw,
       {
         tabOwnership,
         ...(focusTarget ? { focusTarget } : {})
       }
     )
-    if (result?.ok) {
-      if (result.reused) {
-        clearDetachedWindowState(token)
-      }
-      return true
-    }
+    return result?.ok === true
   } catch {
-    // noop
+    return false
   }
-
-  clearDetachedWindowState(token)
-  return false
 }
 
 const readLocalStorage = (): Storage | null => {

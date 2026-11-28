@@ -1,0 +1,10 @@
+// ─── Platform-specific overrides (macOS) ─────────────────────────────────────
+.platform-darwin {
+  // macOS keeps its native scrollbars: overlays that appear while scrolling,
+  // or classic ones when System Settings shows them always (or a mouse is
+  // attached). Both take the shared thumb colour (components/scrollbar.scss)
+  // on a transparent track, so no light track is drawn over a dark theme.
+  * {
+    @include native-scrollbar-colors;
+  }
+}

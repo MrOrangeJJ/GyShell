@@ -7,7 +7,8 @@
   --monitor-font-size: 11px;
   --monitor-font-size-sm: 10px;
   --monitor-font-size-lg: 14px;
-  --monitor-line: rgba(255, 255, 255, 0.07);
+  --monitor-line: color-mix(in srgb, var(--fg) 8%, transparent);
+  --monitor-hairline: color-mix(in srgb, var(--fg) 6%, transparent);
   --monitor-accent: var(--accent, #58b2f7);
   --monitor-rx: #64d37c;
   --monitor-tx: #55a7ff;
@@ -118,10 +119,28 @@
 
 .monitor-panel-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 0;
   background: var(--panel-bg-2);
+}
+
+// Slimmer scrollbars for the monitor's scroll containers: a 10–15px scrollbar costs up to
+// 9% of a 175px side panel. Stays within the app-wide scrollbar design: the themed
+// Windows/Linux scrollbar reads the --scrollbar-* tokens, so a local size is enough there;
+// macOS keeps its native (overlay or classic) scrollbar and only takes the thin variant.
+// No gutter is reserved while the content fits.
+.monitor-panel-body,
+.monitor-scroll-area {
+  --scrollbar-size: 6px;
+  --scrollbar-thumb-inset: 1px;
+  scrollbar-gutter: auto;
+}
+
+.platform-darwin .monitor-panel-body,
+.platform-darwin .monitor-scroll-area {
+  scrollbar-width: thin;
 }
 
 // ── States ───────────────────────────────────────────
@@ -142,6 +161,13 @@
 
 .monitor-error {
   color: var(--monitor-danger);
+}
+
+// Status placeholders take focus only to keep it inside the panel while the overview
+// cannot render; they are not interactive, so no focus ring.
+.monitor-loading:focus,
+.monitor-error:focus {
+  outline: none;
 }
 
 .monitor-loading-spinner {
@@ -225,7 +251,7 @@
 .monitor-hud-meta span + span::before {
   content: '·';
   margin: 0 5px;
-  color: rgba(255, 255, 255, 0.2);
+  color: color-mix(in srgb, var(--fg) 20%, transparent);
 }
 
 .monitor-hud-side {
@@ -297,7 +323,7 @@
   border: none;
   border-radius: 0;
   background: transparent;
-  border-right: 1px solid rgba(255, 255, 255, 0.03);
+  border-right: 1px solid color-mix(in srgb, var(--fg) 4%, transparent);
   box-shadow: none;
 }
 
@@ -402,14 +428,6 @@
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-}
-
-.monitor-card.is-detail-source .monitor-card-header {
-  border-bottom-color: color-mix(in srgb, var(--accent) 28%, transparent);
-}
-
-.monitor-card.is-detail-source .monitor-card-title {
-  color: color-mix(in srgb, var(--accent) 88%, white 8%);
 }
 
 .monitor-card-header {
@@ -566,7 +584,7 @@
   border: none;
   border-radius: 0;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.04);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
 .monitor-inline-meter-fill,
@@ -675,7 +693,7 @@
   color: var(--fg);
   font-family: var(--font-mono);
   font-size: var(--monitor-font-size);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--monitor-hairline);
 }
 
 .monitor-table-row:last-child {
@@ -737,7 +755,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 3px 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.02);
+  border-top: 1px solid var(--monitor-hairline);
 }
 
 .monitor-network-row:first-child {
@@ -817,17 +835,20 @@
   gap: 0;
 }
 
+// Label and value share a line while both fit; otherwise the value wraps under the
+// label instead of squeezing it to nothing (narrow panels used to erase interface and
+// mount names).
 .monitor-compact-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  column-gap: 6px;
   min-height: 18px;
   padding: 2px 4px;
   border: none;
   border-radius: 0;
   background: transparent;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--monitor-hairline);
 }
 
 .monitor-compact-row:last-child {
@@ -835,7 +856,8 @@
 }
 
 .monitor-compact-main {
-  min-width: 0;
+  flex: 1 1 72px;
+  min-width: 72px;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -862,18 +884,17 @@
 .monitor-compact-detail {
   color: var(--fg-muted);
   font-size: var(--monitor-font-size-sm);
-}
-
-.monitor-compact-detail {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .monitor-compact-value {
+  flex: 0 1 auto;
+  margin-left: auto;
+  min-width: 0;
   color: var(--fg);
   text-align: right;
-  white-space: nowrap;
 }
 
 .monitor-compact-value.tone-rx { color: var(--monitor-rx); }
@@ -881,150 +902,645 @@
 .monitor-compact-value.tone-warn { color: var(--monitor-warn); }
 .monitor-compact-value.tone-danger { color: var(--monitor-danger); }
 
-.monitor-overflow-bar {
+// ── Detail entry (overview → detail) ─────────────────
+
+.monitor-detail-entry {
+  width: 100%;
+  min-height: 20px;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px 10px;
-  padding-top: 4px;
-  border-top: 1px dashed rgba(255, 255, 255, 0.05);
-}
-
-.monitor-overflow-meta,
-.monitor-overflow-toggle {
-  font-family: var(--font-mono);
-  font-size: var(--monitor-font-size-sm);
-  text-transform: uppercase;
-  letter-spacing: 0.48px;
-}
-
-.monitor-overflow-meta {
-  color: var(--fg-faint);
-}
-
-.monitor-overflow-toggle {
-  height: 18px;
-  padding: 0 6px;
-  border: 1px solid transparent;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 2px 4px;
+  border: 0;
+  border-top: 1px dashed var(--monitor-line);
   border-radius: 0;
   background: transparent;
   color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--monitor-font-size-sm);
   font-weight: 700;
+  letter-spacing: 0.48px;
+  text-transform: uppercase;
   cursor: pointer;
-  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+  transition: background 0.12s ease;
 }
 
-.monitor-overflow-toggle:hover {
-  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+.monitor-detail-entry:hover {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
-.monitor-overflow-toggle.is-active-detail {
-  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-}
-
-.monitor-overflow-toggle.is-active-detail:hover {
-  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
-}
-
-.monitor-overflow-toggle:focus-visible {
+.monitor-detail-entry:focus-visible {
   outline: none;
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
-.monitor-detail-wrap {
-  min-width: 0;
+.monitor-detail-entry-count {
+  color: var(--fg-faint);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
-.monitor-detail-dock {
+.monitor-detail-entry-label {
+  margin-left: auto;
+}
+
+.monitor-content:focus {
+  outline: none;
+}
+
+// ── Detail view ──────────────────────────────────────
+// Fills the panel body: a compact fixed header plus a single scrolling list.
+
+.monitor-detail {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--font-mono);
+  outline: none;
+}
+
+.monitor-detail-header {
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 4px 2px 3px;
-  border-top: 1px solid rgba(255, 255, 255, 0.04);
-  border-bottom: 1px dashed var(--monitor-line);
-  background: color-mix(in srgb, var(--panel-bg-2) 92%, var(--accent) 5%);
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, var(--panel-bg-2));
 }
 
-.monitor-detail-head {
+.monitor-detail-nav {
+  min-width: 0;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-  padding-bottom: 4px;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+  gap: 4px;
 }
 
-.monitor-detail-title,
-.monitor-detail-meta,
-.monitor-detail-close {
-  font-family: var(--font-mono);
-}
-
-.monitor-detail-title {
+.monitor-detail-back,
+.monitor-detail-icon-btn,
+.monitor-detail-filter-clear {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  color: var(--accent);
-  font-size: var(--monitor-font-size-sm);
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--fg-muted);
+  padding: 0;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
 
-.monitor-detail-meta {
+.monitor-detail-back {
+  height: 22px;
+  gap: 2px;
+  padding: 0 6px 0 2px;
+  font-family: var(--font-mono);
+  font-size: var(--monitor-font-size-sm);
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.monitor-detail-icon-btn {
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+}
+
+.monitor-detail-back:hover,
+.monitor-detail-icon-btn:hover,
+.monitor-detail-filter-clear:hover {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+
+.monitor-detail-icon-btn.is-active {
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+
+.monitor-detail-back:focus-visible,
+.monitor-detail-icon-btn:focus-visible,
+.monitor-detail-filter-clear:focus-visible,
+.monitor-detail-tab:focus-visible,
+.monitor-detail-sort-btn:focus-visible,
+.monitor-detail-switcher-trigger.win-select-trigger:focus-visible,
+.monitor-detail-text-btn:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: -1px;
+}
+
+.monitor-detail-tabs {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 0 2px;
+}
+
+.monitor-detail-tab,
+.monitor-detail-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-faint);
+  font-family: var(--font-mono);
+  font-size: var(--monitor-font-size-sm);
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.monitor-detail-tab {
+  height: 22px;
+  gap: 5px;
+  padding: 0 6px;
+}
+
+.monitor-detail-tab-count {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.monitor-detail-tab.is-active,
+.monitor-detail-sort-btn.is-active {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+
+.monitor-detail-tab:hover:not(.is-active),
+.monitor-detail-sort-btn:hover:not(.is-active) {
+  color: var(--fg-muted);
+}
+
+.monitor-detail-switcher {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+}
+
+.monitor-detail-switcher .win-select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.monitor-detail-switcher-trigger.win-select-trigger {
+  height: 22px;
+  max-width: 100%;
+  gap: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--monitor-font-size-sm);
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.monitor-detail-switcher-trigger.win-select-trigger:hover {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+.monitor-detail-toolbar {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.monitor-detail-filter {
+  flex: 1 1 160px;
+  min-width: 0;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--app-bg) 70%, transparent);
+  color: var(--fg-faint);
+}
+
+.monitor-detail-filter:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+}
+
+.monitor-detail-filter-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  outline: none;
+  font-family: var(--font-mono);
+  font-size: var(--monitor-font-size);
+}
+
+.monitor-detail-filter-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.monitor-detail-filter-clear {
+  width: 18px;
+  height: 18px;
+}
+
+.monitor-detail-sort {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.monitor-detail-sort-btn {
+  height: 20px;
+  gap: 2px;
+  padding: 0 5px;
+}
+
+.monitor-detail-count {
+  min-width: 0;
+  margin-left: auto;
+  color: var(--fg-faint);
+  font-size: var(--monitor-font-size-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.monitor-detail > .monitor-banner {
+  flex: 0 0 auto;
+  margin: 4px 8px 0;
+}
+
+.monitor-detail-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 6px 8px 8px;
+}
+
+// Stacked rows (medium): name on the left, the first two metrics stacked on the right,
+// remaining metrics on a wrapping line, optional usage meter at the bottom.
+.monitor-detail-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.monitor-detail-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'name values'
+    'extra extra'
+    'meter meter';
+  column-gap: 8px;
+  padding: 4px 2px;
+  border-bottom: 1px solid var(--monitor-hairline);
+  color: var(--fg);
+  font-size: var(--monitor-font-size);
+  line-height: 1.35;
+}
+
+.monitor-detail-row:not(.is-head):hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.monitor-detail-row-name {
+  grid-area: name;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.monitor-detail-row-title {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.monitor-detail-row-subtitle {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: var(--monitor-font-size-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-detail-metric {
+  display: inline-flex;
+  align-items: baseline;
   justify-content: flex-end;
-  gap: 4px 10px;
+  gap: 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-detail-row-values {
+  grid-area: values;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.monitor-detail-metric[data-rank='1'] {
+  font-weight: 700;
+}
+
+.monitor-detail-metric[data-rank='2'] {
   color: var(--fg-muted);
   font-size: var(--monitor-font-size-sm);
 }
 
-.monitor-detail-close {
-  height: 18px;
-  padding: 0 6px;
-  border: 1px solid transparent;
-  border-radius: 0;
-  background: transparent;
+.monitor-detail-metric-label {
+  color: var(--fg-faint);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
+.monitor-detail-metric.is-sorted .monitor-detail-metric-label {
   color: var(--accent);
+}
+
+.monitor-detail-metric.tone-rx .monitor-detail-metric-value { color: var(--monitor-rx); }
+.monitor-detail-metric.tone-tx .monitor-detail-metric-value { color: var(--monitor-tx); }
+.monitor-detail-metric.tone-warn .monitor-detail-metric-value { color: var(--monitor-warn); }
+.monitor-detail-metric.tone-danger .monitor-detail-metric-value { color: var(--monitor-danger); }
+
+.monitor-detail-row-extra {
+  grid-area: extra;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  color: var(--fg-muted);
+  font-size: var(--monitor-font-size-sm);
+}
+
+.monitor-detail-row.is-idle .monitor-detail-row-title,
+.monitor-detail-row.is-idle .monitor-detail-metric-value {
+  color: var(--fg-faint);
+}
+
+.monitor-detail-meter {
+  grid-area: meter;
+  height: 2px;
+  margin-top: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+.monitor-detail-meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--monitor-accent);
+}
+
+.monitor-detail-meter.tone-warn .monitor-detail-meter-fill { background: var(--monitor-warn); }
+.monitor-detail-meter.tone-danger .monitor-detail-meter-fill { background: var(--monitor-danger); }
+.monitor-detail-meter.tone-rx .monitor-detail-meter-fill { background: var(--monitor-rx); }
+.monitor-detail-meter.tone-tx .monitor-detail-meter-fill { background: var(--monitor-tx); }
+
+// Compact rows (very narrow): the name gets the full width, then one wrapping line of
+// labelled metrics (sorted metric first), then the secondary description.
+.monitor-detail.is-rows-compact .monitor-detail-header {
+  padding: 5px 6px;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-toolbar {
+  column-gap: 4px;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-sort-btn {
+  padding: 0 3px;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-scroll {
+  padding: 0 4px 8px 6px;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-row {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    'title'
+    'values'
+    'extra'
+    'subtitle'
+    'meter';
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-row-name {
+  display: contents;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-row-title {
+  grid-area: title;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-row-subtitle {
+  grid-area: subtitle;
+}
+
+.monitor-detail.is-rows-compact .monitor-detail-row-values {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+}
+
+// Table rows (wide enough): one line per entry, metric columns sized to their widest
+// value through subgrid so numbers never truncate and stay aligned across rows.
+.monitor-detail.is-rows-table .monitor-detail-scroll {
+  padding: 0 8px 8px;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(var(--monitor-detail-metric-count, 1), max-content);
+}
+
+.monitor-detail.is-rows-table .monitor-detail-row {
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  grid-template-areas: none;
+  align-items: baseline;
+  padding: 3px 2px;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-row-name {
+  grid-column: 1;
+  grid-row: 1;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-row-title {
+  flex: 0 1 auto;
+  display: block;
+  overflow-wrap: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-row-subtitle {
+  flex: 1 1 0;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-row-values,
+.monitor-detail.is-rows-table .monitor-detail-row-extra {
+  display: contents;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-metric {
+  grid-row: 1;
+  justify-self: end;
+  color: var(--fg);
+  font-size: var(--monitor-font-size);
+  font-weight: 400;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-metric.is-sorted {
+  font-weight: 700;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-metric[data-rank='1'] { grid-column: 2; }
+.monitor-detail.is-rows-table .monitor-detail-metric[data-rank='2'] { grid-column: 3; }
+.monitor-detail.is-rows-table .monitor-detail-metric[data-rank='3'] { grid-column: 4; }
+.monitor-detail.is-rows-table .monitor-detail-metric[data-rank='4'] { grid-column: 5; }
+.monitor-detail.is-rows-table .monitor-detail-metric[data-rank='5'] { grid-column: 6; }
+
+.monitor-detail.is-rows-table .monitor-detail-metric-label {
+  display: none;
+}
+
+.monitor-detail.is-rows-table .monitor-detail-meter {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin-top: 2px;
+}
+
+.monitor-detail-row.is-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 5px 2px 4px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-bg-2);
+  color: var(--fg-faint);
   font-size: var(--monitor-font-size-sm);
   font-weight: 700;
-  letter-spacing: 0.48px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.monitor-detail-row.is-head .monitor-detail-row-name,
+.monitor-detail-row.is-head .monitor-detail-metric {
+  align-items: center;
+  gap: 2px;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.monitor-detail-row.is-head .is-sorted {
+  color: var(--accent);
+}
+
+// Grid presentation (per-core load).
+.monitor-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  column-gap: 14px;
+  padding-top: 4px;
+}
+
+.monitor-detail-cell {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'title value'
+    'meter meter';
+  align-items: baseline;
+  column-gap: 6px;
+  padding: 3px 2px 4px;
+  border-bottom: 1px solid var(--monitor-hairline);
+  font-size: var(--monitor-font-size);
+}
+
+.monitor-detail-cell-title {
+  grid-area: title;
+  color: var(--fg-muted);
+}
+
+.monitor-detail-cell-value {
+  grid-area: value;
+  color: var(--fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-detail-cell-value.tone-warn { color: var(--monitor-warn); }
+.monitor-detail-cell-value.tone-danger { color: var(--monitor-danger); }
+
+.monitor-detail-empty {
+  min-height: 96px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px 8px;
+  color: var(--fg-faint);
+  font-size: var(--monitor-font-size);
+  text-align: center;
+}
+
+.monitor-detail-text-btn {
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--monitor-font-size-sm);
+  font-weight: 700;
+  letter-spacing: 0.5px;
   text-transform: uppercase;
   cursor: pointer;
 }
 
-.monitor-detail-close:hover {
-  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+.monitor-detail-text-btn:hover {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
-}
-
-.monitor-detail-close:focus-visible {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
-}
-
-.monitor-detail-body {
-  min-width: 0;
-  overflow: auto;
-  padding-right: 2px;
-  scrollbar-gutter: stable;
-}
-
-.monitor-detail-body .monitor-table,
-.monitor-detail-body .monitor-disk-list,
-.monitor-detail-body .monitor-compact-list,
-.monitor-detail-body .monitor-core-grid {
-  min-width: 0;
 }
 
 // ── Compact strip head (ultra compact) ───────────────
@@ -1098,7 +1614,7 @@
   gap: 1px 4px;
   padding: 3px 5px;
   border: none;
-  border-right: 1px solid rgba(255, 255, 255, 0.03);
+  border-right: 1px solid color-mix(in srgb, var(--fg) 4%, transparent);
   border-radius: 0;
   background: transparent;
 }
@@ -1157,7 +1673,7 @@
   border: none;
   border-radius: 0;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.03);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
 }
 
 .monitor-compact-column-fill {
@@ -1218,7 +1734,7 @@
   border: none;
   border-radius: 0;
   background: transparent;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--monitor-hairline);
   min-width: 0;
 }
 
@@ -1318,19 +1834,6 @@
 .monitor-content-ultra .monitor-compact-row {
   min-height: 16px;
   padding: 1px 3px;
-}
-
-.monitor-content-ultra .monitor-overflow-bar {
-  padding-top: 3px;
-}
-
-.monitor-content-ultra .monitor-detail-dock {
-  padding: 3px 4px;
-  gap: 3px;
-}
-
-.monitor-content-ultra .monitor-detail-head {
-  padding-bottom: 3px;
 }
 
 // ── Layout: dense ────────────────────────────────────

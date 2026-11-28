@@ -611,7 +611,11 @@ export class ResourceMonitorService {
     const disks = this.parseDfOutput(sections.get('disks') || '')
     const gpus = this.parseLinuxGpuOutput(sections.get('gpu') || '')
     const network = this.parseLinuxNetDevOutput(sections.get('network') || '', session)
-    const processes = this.parseUnixProcessOutput(sections.get('processes') || '')
+    const processes = this.parseProcessListings(
+      sections.get('processes') || '',
+      sections.get('processNames') || '',
+      'name'
+    )
     const socketEntries = this.parseLinuxSocketEntries(sections.get('sockets') || '')
     const loadAverage = this.parseLoadAvg(sections.get('load') || '')
     const uptimeSeconds = this.parseUptime(sections.get('uptime') || '')
@@ -664,7 +668,11 @@ export class ResourceMonitorService {
     )
     const gpus = this.parseNvidiaSmiOutput(sections.get('gpu') || '')
     const network = this.parseDarwinNetstatInterfaces(sections.get('network') || '', session)
-    const processes = this.parseUnixProcessOutput(sections.get('processes') || '')
+    const processes = this.parseProcessListings(
+      sections.get('processes') || '',
+      sections.get('processNames') || '',
+      'path'
+    )
     const socketEntries = this.parseMacLsofOutput(sections.get('sockets') || '')
     const loadAverage = this.parseDarwinLoadAvg(sections.get('load') || '')
     const uptimeSeconds = this.parseDarwinBootTime(sections.get('uptime') || '')
@@ -812,10 +820,7 @@ export class ResourceMonitorService {
       ['network', 'cat /proc/net/dev'],
       ['load', 'cat /proc/loadavg'],
       ['uptime', 'cat /proc/uptime'],
-      [
-        'processes',
-        `ps -Ao pid=,user=,state=,%cpu=,rss=,comm=,args= -r | sed -n '1,${MAX_TOP_PROCESSES}p'`,
-      ],
+      ...this.buildProcessSections('linux'),
       ['sockets', 'ss -H -tunap 2>/dev/null || netstat -tunap 2>/dev/null || true'],
     ])
   }
@@ -856,12 +861,35 @@ export class ResourceMonitorService {
       ['network', 'netstat -ibn'],
       ['load', 'sysctl -n vm.loadavg'],
       ['uptime', 'sysctl -n kern.boottime'],
-      [
-        'processes',
-        `ps -Ao pid=,user=,state=,%cpu=,rss=,comm=,args= -r | sed -n '1,${MAX_TOP_PROCESSES}p'`,
-      ],
+      ...this.buildProcessSections('darwin'),
       ['sockets', 'lsof -nP -iTCP -iUDP -FpcLfnPT || true'],
     ])
+  }
+
+  /**
+   * The busiest processes by CPU (`pid user state %cpu rss args`), then the
+   * same processes' `comm` (macOS: the executable path; Linux: the process
+   * name). `comm` gets its own listing, as its last column: ps cuts it
+   * otherwise (macOS to 16 characters), and a value containing a space
+   * ("/Volumes/My Disk/…", Linux "Web Content") would shift the columns after
+   * it. BSD ps sorts by CPU with `-r`; procps-ng rejects `-r` ("unsupported
+   * SysV option") and sorts with `--sort`.
+   */
+  private buildProcessSections(platform: 'linux' | 'darwin'): Array<[string, string]> {
+    const listByCpu =
+      platform === 'darwin'
+        ? 'ps -Ao pid=,user=,state=,%cpu=,rss=,args= -r'
+        : 'ps -eo pid=,user=,state=,%cpu=,rss=,args= --sort=-pcpu'
+    return [
+      [
+        'processes',
+        `gyshell_top_processes=$(${listByCpu} | sed -n '1,${MAX_TOP_PROCESSES}p'); printf '%s\\n' "$gyshell_top_processes"`,
+      ],
+      [
+        'processNames',
+        `gyshell_top_pids=$(printf '%s\\n' "$gyshell_top_processes" | awk '{print $1}' | paste -sd, -); [ -n "$gyshell_top_pids" ] && ps -o pid=,comm= -p "$gyshell_top_pids"`,
+      ],
+    ]
   }
 
   private buildWindowsMonitorScript(): string {
@@ -1660,33 +1688,52 @@ export class ResourceMonitorService {
     )
   }
 
-  private parseUnixProcessOutput(output: string): ProcessSnapshot[] {
-    if (!output) return []
+  /**
+   * The two listings of buildProcessSections: `processesOutput` lists
+   * `pid user state %cpu rss args`, `namesOutput` the same processes' `comm`,
+   * which names them: an executable path on macOS (`comm` is `path`), the
+   * process name on Linux (`name`, which may contain `/`, e.g. kernel
+   * threads). A process missing from the names listing (it exited between
+   * the two) is named by its command's first word.
+   */
+  private parseProcessListings(
+    processesOutput: string,
+    namesOutput: string,
+    comm: 'path' | 'name'
+  ): ProcessSnapshot[] {
+    const executableByPid = new Map<number, string>()
+    for (const line of namesOutput.split('\n')) {
+      const match = line.match(/^\s*(\d+)\s+(\S(?:.*\S)?)\s*$/)
+      if (match) executableByPid.set(parseInt(match[1], 10), match[2])
+    }
 
     const entries: ProcessSnapshot[] = []
-    for (const line of output.split('\n')) {
-      const match = line.match(
-        /^\s*(\d+)\s+(\S+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(\S+)\s*(.*)$/
-      )
+    for (const line of processesOutput.split('\n')) {
+      const match = line.match(/^\s*(\d+)\s+(\S+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(\S.*?)\s*$/)
       if (!match) continue
 
       const pid = parseInt(match[1], 10)
-      const user = match[2]
-      const state = match[3]
       const cpuPercent = parseFloat(match[4])
       const rssKb = parseInt(match[5], 10)
-      const name = match[6]
-      const command = match[7]?.trim() || name
-
+      const command = match[6]
+      const executable = executableByPid.get(pid)
+      const name = !executable
+        ? command.split(/\s+/)[0]
+        : comm === 'path'
+          ? executable.slice(executable.lastIndexOf('/') + 1) || executable
+          : executable
       entries.push({
         pid,
-        user,
-        state,
+        user: match[2],
+        state: match[3],
         name,
         cpuPercent: Number.isNaN(cpuPercent) ? undefined : this.roundToTenth(cpuPercent),
         memoryBytes: Number.isFinite(rssKb) ? rssKb * 1024 : undefined,
         command,
-        path: this.extractExecutablePath(command),
+        path:
+          comm === 'path' && executable?.startsWith('/')
+            ? executable
+            : this.extractExecutablePath(command),
       })
     }
     return entries

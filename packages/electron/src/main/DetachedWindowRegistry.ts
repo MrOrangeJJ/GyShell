@@ -207,6 +207,29 @@ export const normalizeDetachedWindowOpenOptions = (
   }
 };
 
+/**
+ * Upper bound for a detached window's serialized initial state (UTF-16 code
+ * units). The largest part is a file-editor buffer: loaded from at most 1 MiB
+ * of text, it can still grow while edited. A state over the cap is refused:
+ * the window is not opened and the panel stays where it is.
+ */
+export const DETACHED_WINDOW_INITIAL_STATE_MAX_LENGTH = 16 * 1024 * 1024;
+
+/** The renderer-serialized initial state, opaque to the main process. */
+export const normalizeDetachedWindowInitialState = (
+  value: unknown,
+): string | null =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= DETACHED_WINDOW_INITIAL_STATE_MAX_LENGTH
+    ? value
+    : null;
+
+interface DetachedWindowInitialState {
+  token: string;
+  state: string;
+}
+
 export class DetachedWindowRegistry<
   TWindow extends DetachedWindowHandle = DetachedWindowHandle,
 > {
@@ -215,12 +238,18 @@ export class DetachedWindowRegistry<
     {
       window: TWindow;
       tabsByKind: Record<DetachedWindowTabKind, Set<string>>;
+      initialState?: DetachedWindowInitialState;
+      /** The window that handed these tabs over (and hides them meanwhile). */
+      sourceClientId?: string;
+      /** The tabs went back to their source window (or another path reclaims them). */
+      reclaimed: boolean;
     }
   >();
 
   register(
     window: TWindow,
     ownership?: DetachedWindowTabOwnership | null,
+    sourceClientId?: string,
   ): boolean {
     const normalizedOwnership = normalizeDetachedWindowTabOwnership(ownership);
     if (window.isDestroyed() || !normalizedOwnership) {
@@ -237,6 +266,8 @@ export class DetachedWindowRegistry<
     this.records.set(window.id, {
       window,
       tabsByKind: toOwnershipSets(normalizedOwnership),
+      sourceClientId: readOpaqueNonBlankWellFormedString(sourceClientId) ?? undefined,
+      reclaimed: false,
     });
     return true;
   }
@@ -258,6 +289,108 @@ export class DetachedWindowRegistry<
     }
     record.tabsByKind = toOwnershipSets(normalizedOwnership);
     return true;
+  }
+
+  /** Another path (a cascade close) returns this window's tabs to the main window. */
+  markOwnershipReclaimed(window: TWindow): void {
+    const record = this.records.get(window.id);
+    if (record?.window === window) {
+      record.reclaimed = true;
+    }
+  }
+
+  /**
+   * For a closing window: the tabs it owns (the ones it was handed, or the
+   * ones its renderer last reported), to return to their source window, which
+   * hid them while it showed them. Taken once; null once reclaimed elsewhere.
+   */
+  takeOwnershipToReturn(window: TWindow): {
+    sourceClientId: string;
+    tabsByKind: NormalizedDetachedWindowTabOwnership;
+  } | null {
+    const record = this.records.get(window.id);
+    if (
+      !record ||
+      record.window !== window ||
+      record.reclaimed ||
+      !record.sourceClientId
+    ) {
+      return null;
+    }
+    record.reclaimed = true;
+    return {
+      sourceClientId: record.sourceClientId,
+      tabsByKind: {
+        chat: Array.from(record.tabsByKind.chat),
+        terminal: Array.from(record.tabsByKind.terminal),
+        filesystem: Array.from(record.tabsByKind.filesystem),
+        monitor: Array.from(record.tabsByKind.monitor),
+      },
+    };
+  }
+
+  /**
+   * Keeps the state a registered window was opened with, under its token, for
+   * the window's lifetime: the window reads it when it starts and again if it
+   * reloads without its renderer-local copy (replaceStoredState keeps it
+   * current when that copy cannot be written). Set once, before the window's
+   * renderer can ask for it.
+   */
+  attachInitialState(window: TWindow, token: string, state: string): boolean {
+    const record = this.records.get(window.id);
+    const normalizedToken = readOpaqueNonBlankWellFormedString(token);
+    const normalizedState = normalizeDetachedWindowInitialState(state);
+    if (
+      !record ||
+      record.window !== window ||
+      window.isDestroyed() ||
+      record.initialState ||
+      !normalizedToken ||
+      !normalizedState
+    ) {
+      return false;
+    }
+    record.initialState = { token: normalizedToken, state: normalizedState };
+    return true;
+  }
+
+  /**
+   * Replaces the state `window` boots from on a reload, for a window that
+   * cannot keep its latest snapshot itself (its sessionStorage refused it).
+   * Only the window opened under `token` may replace its own state.
+   */
+  replaceStoredState(window: TWindow, token: string, state: string): boolean {
+    const record = this.records.get(window.id);
+    const normalizedState = normalizeDetachedWindowInitialState(state);
+    if (
+      !record ||
+      record.window !== window ||
+      window.isDestroyed() ||
+      !record.initialState ||
+      record.initialState.token !== readOpaqueNonBlankWellFormedString(token) ||
+      !normalizedState
+    ) {
+      return false;
+    }
+    record.initialState = { ...record.initialState, state: normalizedState };
+    return true;
+  }
+
+  /**
+   * The state a registered detached `window` boots from (the one it was opened
+   * with, or the latest replaceStoredState), when `token` is the one it was
+   * opened under. Null for any other window or token.
+   */
+  getInitialState(window: TWindow, token: string): string | null {
+    const record = this.records.get(window.id);
+    if (!record || record.window !== window || window.isDestroyed()) {
+      return null;
+    }
+    const initialState = record.initialState;
+    return initialState &&
+      initialState.token === readOpaqueNonBlankWellFormedString(token)
+      ? initialState.state
+      : null;
   }
 
   unregister(window: TWindow): void {

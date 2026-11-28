@@ -111,37 +111,8 @@
     }
   }
 
-  // ─── Themed scrollbars (identical logic to Windows) ────────────────────────
-  ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
-  }
-
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-
-  ::-webkit-scrollbar-thumb {
-    background: color-mix(in srgb, var(--fg) 12%, transparent);
-    border-radius: 5px;
-    border: 2px solid var(--app-bg);
-    background-clip: content-box;
-
-    &:hover {
-      background: color-mix(in srgb, var(--fg) 22%, transparent);
-      border: 2px solid var(--app-bg);
-      background-clip: content-box;
-    }
-  }
-
-  ::-webkit-scrollbar-corner {
-    background: transparent;
-  }
-
-  // Terminal viewport scrollbar — matches the Windows treatment
-  .xterm-viewport::-webkit-scrollbar-thumb {
-    background: color-mix(in srgb, var(--fg) 16%, transparent) !important;
-    border: none;
-    border-radius: 4px;
+  // ─── Themed scrollbars (components/scrollbar.scss, as on Windows) ─────────
+  * {
+    @include themed-scrollbar;
   }
 }

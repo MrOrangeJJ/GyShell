@@ -20,6 +20,11 @@ export interface ChatRenderItem {
   showAssistantGroupCopy: boolean
   assistantGroupMessageIds: string[]
   assistantGroupBranchMessageId?: string | null
+  /**
+   * The branch target's cloned prefix still has a running command: the backend
+   * refuses that cut until the command settles.
+   */
+  assistantGroupBranchBlockedByRunningCommand?: boolean
   // Seamless mode: when set, this item represents a group of tool-call messages
   seamlessGroupMessageIds?: string[]
   // Seamless mode: true if any message in the group is currently streaming
@@ -156,6 +161,33 @@ const getRowDisplayKind = (
   return candidate.role === 'assistant' ? 'assistant' : 'hidden'
 }
 
+/**
+ * An assistant run owns its turn's copy/branch controls once the turn's output
+ * has ended: a later user row started a new turn, or the run ends the
+ * transcript and the session stopped thinking. Row-level streaming or running
+ * states never gate the controls: an interrupted or background row may keep
+ * them, and the backend validates a branch cut itself.
+ */
+const isTurnTailComplete = (
+  nextVisibleRow: VisibleRow | undefined,
+  isThinking: boolean,
+): boolean =>
+  nextVisibleRow?.kind === 'user' || (!nextVisibleRow && !isThinking)
+
+/** A command the backend's branch validation treats as unsettled (UIHistoryService.validateBranchFromMessage). */
+const isUnsettledCommand = (message: ChatMessage): boolean =>
+  message.type === 'command' &&
+  (message.streaming === true ||
+    message.metadata?.commandOutput?.executionState === 'running')
+
+/** The run's last row a branch can start from: system rows (ask/alert/error) are not branch targets. */
+const resolveBranchTargetId = (rows: readonly VisibleRow[]): string | null => {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (rows[index].msg.role !== 'system') return rows[index].id
+  }
+  return null
+}
+
 const hasAssistantItemInCurrentTurn = (
   items: readonly ChatRenderItem[],
 ): boolean => {
@@ -207,10 +239,10 @@ export const buildChatRenderItems = (
   })
 
   const items: ChatRenderItem[] = []
-  // A branch clones every message up to its target, while command completion
-  // events remain scoped to the source session. Keep all later branch/copy
-  // controls hidden whenever their cloned prefix would contain live state.
-  let hasUnsettledMessageInPrefix = false
+  // A branch clones every message up to its target; a command still running in
+  // that prefix makes the backend refuse the cut. The controls stay visible and
+  // say why instead.
+  let prefixHasUnsettledCommand = false
   let visibleIndex = 0
   while (visibleIndex < visibleRows.length) {
     const row = visibleRows[visibleIndex]
@@ -232,9 +264,9 @@ export const buildChatRenderItems = (
     // In seamless mode, group consecutive tool-call messages into one render item
     if (displayMode === 'seamless' && SEAMLESS_TOOL_TYPES.has(row.msg.type)) {
       const groupFirstId = row.id
+      const groupStart = visibleIndex
       const seamlessGroupMessageIds: string[] = [row.id]
       const seamlessGroupMessages: ChatMessage[] = [row.msg]
-      let isGroupStreaming = isSeamlessGroupRunning([row.msg])
 
       while (
         visibleIndex + 1 < visibleRows.length &&
@@ -245,28 +277,22 @@ export const buildChatRenderItems = (
         const nextRow = visibleRows[visibleIndex]
         seamlessGroupMessageIds.push(nextRow.id)
         seamlessGroupMessages.push(nextRow.msg)
-        if (isSeamlessGroupRunning([nextRow.msg])) isGroupStreaming = true
       }
-      hasUnsettledMessageInPrefix ||= isGroupStreaming
+      const isGroupStreaming = isSeamlessGroupRunning(seamlessGroupMessages)
+      prefixHasUnsettledCommand ||= seamlessGroupMessages.some(isUnsettledCommand)
 
       // Merge if this is not the first assistant item in the turn.
       const prevIsAssistant =
         items.length > 0 && items[items.length - 1].kind === 'assistant'
       const turnAlreadyHasLabel = hasAssistantItemInCurrentTurn(items)
 
-      // When this grouped tool activity is the tail of an assistant turn
-      // (followed by a user row, or the end of a settled session), it owns the
-      // copy/branch controls for the turn — mirroring a trailing text run.
-      // Otherwise the controls would vanish whenever a turn ends on a tool call.
-      const groupTailRow = visibleRows[visibleIndex]
-      const nextVisibleRow = findNextNonBoundaryVisibleRow(
-        visibleRows,
-        visibleIndex + 1,
+      // A grouped tool activity that ends its turn owns the turn's copy/branch
+      // controls, like a trailing text run; otherwise they would vanish
+      // whenever a turn ends on a tool call.
+      const isTurnTail = isTurnTailComplete(
+        findNextNonBoundaryVisibleRow(visibleRows, visibleIndex + 1),
+        isThinking,
       )
-      const nextVisibleKind = nextVisibleRow?.kind ?? null
-      const isTurnTail =
-        !hasUnsettledMessageInPrefix &&
-        (nextVisibleKind === 'user' || (!nextVisibleRow && !isThinking))
 
       items.push({
         id: groupFirstId,
@@ -286,8 +312,12 @@ export const buildChatRenderItems = (
           ? [...seamlessGroupMessageIds]
           : [],
         assistantGroupBranchMessageId: isTurnTail
-          ? (groupTailRow?.id ?? null)
+          ? resolveBranchTargetId(
+              visibleRows.slice(groupStart, visibleIndex + 1),
+            )
           : null,
+        assistantGroupBranchBlockedByRunningCommand:
+          isTurnTail && prefixHasUnsettledCommand,
         seamlessGroupMessageIds,
         seamlessGroupStreaming: isGroupStreaming,
       })
@@ -312,21 +342,16 @@ export const buildChatRenderItems = (
     }
 
     const runEnd = visibleIndex
-    const nextVisibleRow = findNextNonBoundaryVisibleRow(
-      visibleRows,
-      runEnd + 1,
+    for (let index = runStart; index <= runEnd; index += 1) {
+      prefixHasUnsettledCommand ||= isUnsettledCommand(visibleRows[index].msg)
+    }
+    const canShowGroupCopy = isTurnTailComplete(
+      findNextNonBoundaryVisibleRow(visibleRows, runEnd + 1),
+      isThinking,
     )
-    const nextVisibleKind = nextVisibleRow?.kind ?? null
-    const runMessages = visibleRows
-      .slice(runStart, runEnd + 1)
-      .map((entry) => entry.msg)
-    hasUnsettledMessageInPrefix ||=
-      isSeamlessGroupRunning(runMessages)
-    const canShowGroupCopy =
-      runMessages.length > 0 &&
-      !hasUnsettledMessageInPrefix &&
-      (nextVisibleKind === 'user' || (!nextVisibleRow && !isThinking))
-    const branchTargetMessageId = visibleRows[runEnd]?.id ?? null
+    const branchTargetMessageId = canShowGroupCopy
+      ? resolveBranchTargetId(visibleRows.slice(runStart, runEnd + 1))
+      : null
 
     let turnAlreadyHasLabel = hasAssistantItemInCurrentTurn(items)
     for (let index = runStart; index <= runEnd; index += 1) {
@@ -350,6 +375,8 @@ export const buildChatRenderItems = (
           canShowGroupCopy && index === runEnd ? assistantGroupMessageIds : [],
         assistantGroupBranchMessageId:
           canShowGroupCopy && index === runEnd ? branchTargetMessageId : null,
+        assistantGroupBranchBlockedByRunningCommand:
+          canShowGroupCopy && index === runEnd && prefixHasUnsettledCommand,
       })
     }
 

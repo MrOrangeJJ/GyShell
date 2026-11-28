@@ -14,7 +14,9 @@ import {
   createChatTextGeometryShape,
   encodeOpaqueStringPair,
   extractCommandOutputDisplayText,
+  isChatSessionActivityUpdate,
   parseCommandOutputContractV1,
+  resolveChatSessionActivityTime,
   readOpaqueNonBlankWellFormedString,
   type ChatMessageGeometry,
   type CommandOutputContractV1,
@@ -675,25 +677,16 @@ export class ChatStore {
     ]).has(String(updateType || ""));
   }
 
-  private doesUiUpdateAdvanceSessionRecency(updateType: unknown): boolean {
-    switch (String(updateType || "")) {
-      case "ADD_MESSAGE":
-      case "INSERT_MESSAGE":
-      case "REMOVE_MESSAGE":
-      case "UPDATE_MESSAGE":
-      case "ROLLBACK":
-      case "SESSION_RENAMED":
-        return true;
-      default:
-        return false;
-    }
-  }
-
+  /**
+   * Chat-directory recency follows only the user's own activity (a user
+   * message or a rollback; see resolveChatSessionActivityTime), the same rule
+   * the backend stores, so chats running side by side keep their order.
+   */
   private advanceSessionRecencyFromUiUpdate(
     session: ChatSession,
     update: any,
   ): void {
-    if (!this.doesUiUpdateAdvanceSessionRecency(update?.type)) return;
+    if (!isChatSessionActivityUpdate(update)) return;
     const incomingRevision = this.normalizeUiRevision(update?.uiRevision);
     if (
       incomingRevision > 0 &&
@@ -702,10 +695,11 @@ export class ChatStore {
     ) {
       return;
     }
-    const messageTimestamp = Number(update?.message?.timestamp);
-    session.updatedAt = Number.isFinite(messageTimestamp)
-      ? Math.max(session.updatedAt || 0, messageTimestamp)
-      : Date.now();
+    session.updatedAt = resolveChatSessionActivityTime(
+      update,
+      session.updatedAt,
+      Date.now(),
+    );
   }
 
   private normalizeUiRevision(value: unknown): number {
@@ -2065,7 +2059,11 @@ export class ChatStore {
           : fullMsg;
         session.messagesById.set(id, nextMessage);
         session.messageIds.push(id);
-        session.updatedAt = nextMessage.timestamp;
+        session.updatedAt = resolveChatSessionActivityTime(
+          { type: "ADD_MESSAGE", message: nextMessage },
+          session.updatedAt,
+          nextMessage.timestamp,
+        );
         this.rebuildGeometryPositionMap(session);
         const nextPosition = session.messagePositionById?.get(id);
         if (typeof nextPosition === "number" && !nextMessage.deferredPayload) {
@@ -3421,10 +3419,8 @@ export class ChatStore {
       await window.gyshell.agent.renameSession(sessionId, newTitle);
       runInAction(() => {
         const session = this.sessions.find((s) => s.id === sessionId);
-        if (session) {
-          session.title = newTitle;
-          session.updatedAt = Date.now();
-        }
+        // A rename keeps the chat's place in recency order.
+        if (session) session.title = newTitle;
       });
     } catch (error) {
       console.error("Failed to rename chat session:", error);

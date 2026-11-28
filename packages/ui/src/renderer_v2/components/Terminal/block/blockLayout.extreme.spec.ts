@@ -145,7 +145,7 @@ assert.deepEqual(
   ]),
   { activeId: "b", expandedId: "b" },
 );
-// Release (Escape, stream background, dock) collapses everything but keeps the tab stop.
+// Release (Escape, stream background) collapses everything but keeps the tab stop.
 assert.deepEqual(
   apply([
     { type: "focus-header", id: "a" },

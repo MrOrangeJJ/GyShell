@@ -15,11 +15,11 @@ import {
   normalizeWindowingTerminalTabSnapshot,
   openDetachedWindowState,
   parseDetachedWindowState,
+  purgeLegacyDetachedWindowStateStorage,
   readPanelDragState,
   readTabDragState,
   readDetachedWindowState,
   syncDetachedWindowState,
-  stashDetachedWindowState,
   stashTabDragState,
   stashPanelDragState,
   WINDOWING_STORAGE_CHANNEL_KEY
@@ -222,26 +222,68 @@ runCase('stashed tab drag state round-trips through localStorage by token', () =
   }
 })
 
-runCase('detached window state survives repeated reads for renderer reloads', () => {
+const createMapStorage = (state: Map<string, string>) => ({
+  get length() {
+    return state.size
+  },
+  key(index: number) {
+    return Array.from(state.keys())[index] ?? null
+  },
+  getItem(key: string) {
+    return state.has(key) ? state.get(key)! : null
+  },
+  setItem(key: string, value: string) {
+    state.set(key, value)
+  },
+  removeItem(key: string) {
+    state.delete(key)
+  }
+})
+
+await (async () => {
   const originalWindow = (globalThis as any).window
-  const localStorageState = new Map<string, string>()
   const sessionStorageState = new Map<string, string>()
+  const initialStateByToken = new Map<string, string>()
+  const initialStateRequests: string[] = []
 
-  const createStorage = (state: Map<string, string>) => ({
-    getItem(key: string) {
-      return state.has(key) ? state.get(key)! : null
-    },
+  // Models sessionStorage's quota: values longer than this are refused.
+  let sessionStorageQuota = Number.POSITIVE_INFINITY
+  const sessionStorage = createMapStorage(sessionStorageState)
+  const quotaLimitedSessionStorage = {
+    ...sessionStorage,
+    getItem: sessionStorage.getItem,
+    removeItem: sessionStorage.removeItem,
     setItem(key: string, value: string) {
-      state.set(key, value)
-    },
-    removeItem(key: string) {
-      state.delete(key)
+      if (value.length > sessionStorageQuota) {
+        throw new Error('QuotaExceededError')
+      }
+      sessionStorage.setItem(key, value)
     }
-  })
-
+  }
+  const replacedStates: string[] = []
+  let acceptReplacement = true
   ;(globalThis as any).window = {
-    localStorage: createStorage(localStorageState),
-    sessionStorage: createStorage(sessionStorageState)
+    sessionStorage: quotaLimitedSessionStorage,
+    gyshell: {
+      windowing: {
+        // The main process hands the state only to the token the window was
+        // opened under.
+        getInitialState: async (token: string) => {
+          initialStateRequests.push(token)
+          return initialStateByToken.get(token) ?? null
+        },
+        replaceStoredState: async (token: string, state: string) => {
+          replacedStates.push(token)
+          if (!acceptReplacement) return { ok: false }
+          initialStateByToken.set(token, state)
+          return { ok: true }
+        }
+      }
+    }
+  }
+  const readState = async (token: string) => {
+    const bootstrap = await readDetachedWindowState(token)
+    return bootstrap.status === 'ready' ? bootstrap.state : null
   }
 
   try {
@@ -282,13 +324,28 @@ runCase('detached window state survives repeated reads for renderer reloads', ()
       ]
     }
 
-    assertEqual(stashDetachedWindowState(token, detachedState), true, 'detached state should be stashed')
-    assertDeepEqual(readDetachedWindowState(token), detachedState, 'first detached state read should succeed')
-    assertCondition(
-      !localStorageState.has(`gyshell.detachedState.${token}`),
-      'first detached state read should clear the persistent localStorage blob'
+    assertDeepEqual(
+      await readDetachedWindowState('detached-unknown-token'),
+      { status: 'unavailable' },
+      'a token the window was not opened under reads no state'
     )
-    assertDeepEqual(readDetachedWindowState(token), detachedState, 'second detached state read should still succeed after reload')
+
+    initialStateByToken.set(token, JSON.stringify(detachedState))
+    assertDeepEqual(
+      await readState(token),
+      detachedState,
+      'the first read should take the initial state from the main process'
+    )
+    assertDeepEqual(
+      await readState(token),
+      detachedState,
+      'a reload should read the renderer-local copy'
+    )
+    assertEqual(
+      initialStateRequests.filter((requested) => requested === token).length,
+      1,
+      'once mirrored into sessionStorage, reloads should not ask the main process again'
+    )
 
     const refreshedState = {
       sourceClientId: detachedState.sourceClientId,
@@ -300,7 +357,104 @@ runCase('detached window state survives repeated reads for renderer reloads', ()
       createdAt: 456
     }
     assertEqual(syncDetachedWindowState(token, refreshedState), true, 'detached state refresh should update session snapshot')
-    assertDeepEqual(readDetachedWindowState(token), refreshedState, 'later reads should pick refreshed detached session snapshot')
+    assertDeepEqual(await readState(token), refreshedState, 'later reads should pick refreshed detached session snapshot')
+    assertEqual(replacedStates.length, 0, 'a snapshot kept locally is not sent to the main process')
+
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+    const oversized = (createdAt: number) => ({ ...refreshedState, createdAt })
+
+    // The main process refuses the snapshot: the newest local copy stays.
+    acceptReplacement = false
+    sessionStorageQuota = 16
+    assertEqual(syncDetachedWindowState(token, oversized(700)), false, 'a refused-locally snapshot is not kept locally')
+    await settle()
+    assertEqual(replacedStates.length, 1, 'it is handed to the main process instead')
+    assertEqual(
+      (await readState(token))?.createdAt,
+      456,
+      'when the main process refuses it too, a reload keeps the newest local copy'
+    )
+
+    // The main process takes it while a later snapshot is stored locally: the later one stays.
+    acceptReplacement = true
+    assertEqual(syncDetachedWindowState(token, oversized(750)), false, 'too large for sessionStorage')
+    sessionStorageQuota = Number.POSITIVE_INFINITY
+    assertEqual(syncDetachedWindowState(token, oversized(760)), true, 'a later snapshot fits again')
+    await settle()
+    assertEqual(
+      (await readState(token))?.createdAt,
+      760,
+      'a later local snapshot is never dropped for an earlier one the main process took'
+    )
+
+    // The main process takes it: the older local copy is dropped so it cannot shadow it.
+    sessionStorageQuota = 16
+    assertEqual(syncDetachedWindowState(token, oversized(789)), false, 'too large for sessionStorage')
+    await settle()
+    assertEqual(
+      (await readState(token))?.createdAt,
+      789,
+      'a reload boots from the latest snapshot, not the stale local or detach-time one'
+    )
+
+    // A reload right after an oversized snapshot, before the reply that drops
+    // the older local copy: the main process's newer copy still wins.
+    sessionStorageQuota = Number.POSITIVE_INFINITY
+    assertEqual(syncDetachedWindowState(token, oversized(790)), true, 'a snapshot that fits again')
+    sessionStorageQuota = 16
+    assertEqual(syncDetachedWindowState(token, oversized(800)), false, 'too large again')
+    assertEqual(
+      (await readState(token))?.createdAt,
+      800,
+      'the newest snapshot boots even before the older local copy is dropped'
+    )
+    await settle()
+    sessionStorageQuota = Number.POSITIVE_INFINITY
+    assertEqual(syncDetachedWindowState(token, oversized(810)), true, 'fits again')
+    initialStateByToken.set(token, JSON.stringify(oversized(805)))
+    assertEqual(
+      (await readState(token))?.createdAt,
+      810,
+      'once a snapshot is kept locally again, the local copy is the newest'
+    )
+    initialStateByToken.set(token, JSON.stringify(detachedState))
+
+    sessionStorageState.clear()
+    assertDeepEqual(
+      await readState(token),
+      detachedState,
+      'without a renderer-local copy the window should fall back to its initial state'
+    )
+
+    sessionStorageState.clear()
+    initialStateByToken.set(token, '{"not":"a detached state"}')
+    assertDeepEqual(
+      await readDetachedWindowState(token),
+      { status: 'unavailable' },
+      'a malformed initial state must not be shown'
+    )
+    console.log('PASS detached window state is handed off by the main process and survives reloads')
+  } finally {
+    ;(globalThis as any).window = originalWindow
+  }
+})()
+
+runCase('legacy localStorage detached-state payloads are purged', () => {
+  const originalWindow = (globalThis as any).window
+  const localStorageState = new Map<string, string>([
+    ['gyshell.detachedState.detached-state-a', '{}'],
+    ['gyshell.detachedState.detached-state-b', '{}'],
+    ['gyshell.detachedStateSession.detached-state-c', '{}'],
+    ['gyshell.windowClientId', 'win-main']
+  ])
+  ;(globalThis as any).window = { localStorage: createMapStorage(localStorageState) }
+  try {
+    purgeLegacyDetachedWindowStateStorage()
+    assertDeepEqual(
+      Array.from(localStorageState.keys()),
+      ['gyshell.detachedStateSession.detached-state-c', 'gyshell.windowClientId'],
+      'only legacy handoff payloads should be removed'
+    )
   } finally {
     ;(globalThis as any).window = originalWindow
   }
@@ -1006,54 +1160,55 @@ runCase('detached ownership is derived from exact panel-kind bindings', () => {
 await (async () => {
   const originalWindow = (globalThis as any).window
   const localStorageState = new Map<string, string>()
+  const sessionStorageState = new Map<string, string>()
   let receivedOptions: unknown = null
-  const storage = {
-    getItem(key: string) {
-      return localStorageState.get(key) ?? null
-    },
-    setItem(key: string, value: string) {
-      localStorageState.set(key, value)
-    },
-    removeItem(key: string) {
-      localStorageState.delete(key)
-    }
-  }
+  let receivedInitialState: unknown = null
+  let reuseWindow = true
+  let failOpen = false
   ;(globalThis as any).window = {
-    localStorage: storage,
-    sessionStorage: storage,
+    localStorage: createMapStorage(localStorageState),
+    sessionStorage: createMapStorage(sessionStorageState),
     gyshell: {
       windowing: {
         openDetached: async (
           _token: string,
           _sourceClientId: string,
+          initialState: unknown,
           options: unknown
         ) => {
+          if (failOpen) throw new Error('main process refused the window')
+          receivedInitialState = initialState
           receivedOptions = options
-          return { ok: true, reused: true }
+          return { ok: true, reused: reuseWindow }
         }
       }
     }
   }
 
   try {
-    const opened = await openDetachedWindowState(
-      {
-        sourceClientId: 'win-main',
-        layoutTree: buildDetachedLayoutTree('terminal', {
-          tabIds: ['term-a'],
-          activeTabId: 'term-a'
-        }),
-        createdAt: 123
-      },
-      {
-        focusTarget: {
-          kind: 'terminal',
-          tabId: 'term-a'
-        }
+    const detachedState = {
+      sourceClientId: 'win-main',
+      layoutTree: buildDetachedLayoutTree('terminal', {
+        tabIds: ['term-a'],
+        activeTabId: 'term-a'
+      }),
+      createdAt: 123
+    }
+    const opened = await openDetachedWindowState(detachedState, {
+      focusTarget: {
+        kind: 'terminal',
+        tabId: 'term-a'
       }
-    )
+    })
 
     assertEqual(opened, true, 'reusing a detached window should count as a successful open')
+    assertDeepEqual(
+      typeof receivedInitialState === 'string'
+        ? parseDetachedWindowState(receivedInitialState)
+        : null,
+      detachedState,
+      'the open request should carry the serialized state the new window boots from'
+    )
     assertDeepEqual(
       receivedOptions,
       {
@@ -1071,11 +1226,29 @@ await (async () => {
       'open request should atomically register ownership and the tab to activate'
     )
     assertEqual(
-      localStorageState.size,
+      localStorageState.size + sessionStorageState.size,
       0,
-      'a reused window should discard the unused detached bootstrap payload'
+      'opening a detached window must not hand its state through web storage'
     )
-    console.log('PASS repeated detached open reuses ownership and clears unused state')
+
+    reuseWindow = false
+    assertEqual(
+      await openDetachedWindowState(detachedState),
+      true,
+      'a newly created detached window should count as a successful open'
+    )
+    failOpen = true
+    assertEqual(
+      await openDetachedWindowState(detachedState),
+      false,
+      'a refused open should report failure so the caller can fall back'
+    )
+    assertEqual(
+      localStorageState.size + sessionStorageState.size,
+      0,
+      'no open path should leave state in web storage'
+    )
+    console.log('PASS detached open sends its state with the request and leaves no storage behind')
   } finally {
     ;(globalThis as any).window = originalWindow
   }

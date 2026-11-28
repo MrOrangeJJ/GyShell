@@ -412,7 +412,7 @@ runCase(
 )
 
 runCase(
-  'typed running command blocks branch cuts throughout its cloned prefix',
+  'a background command keeps its spinner but never hides finished turns\' controls',
   () => {
     const session = createSession([
       createMessage({ id: 'u1', role: 'user', type: 'text', content: 'start' }),
@@ -454,16 +454,186 @@ runCase(
     )
     assertEqual(
       items[2]?.showAssistantGroupCopy,
-      false,
-      'settled text must not expose a branch cut that clones an earlier live command',
+      true,
+      'a turn whose output ended keeps its controls while an earlier command runs in the background',
     )
     assertEqual(
       items[4]?.assistantGroupBranchMessageId,
-      null,
-      'a later user turn must remain non-branchable until the earlier command settles',
+      'a2',
+      'a later turn keeps its branch control',
     )
+    assertEqual(
+      items[2]?.assistantGroupBranchBlockedByRunningCommand,
+      true,
+      'a cut through the running command is marked unavailable',
+    )
+    assertEqual(
+      items[4]?.assistantGroupBranchBlockedByRunningCommand,
+      true,
+      'every later cut clones the running command too',
+    )
+
+    for (const displayMode of ['classic', 'seamless'] as const) {
+      const settled = createSession(
+        session.messageIds.map((id) => {
+          const message = session.messagesById.get(id)!
+          return id === 'command-running'
+            ? {
+                ...message,
+                metadata: { commandOutput: createCommandOutputContract('finished') },
+              }
+            : message
+        }),
+      )
+      const settledItems = buildChatRenderItems(settled, false, displayMode)
+      assertEqual(
+        settledItems.some(
+          (item) => item.assistantGroupBranchBlockedByRunningCommand === true,
+        ),
+        false,
+        `${displayMode}: once the command settles every cut is available again`,
+      )
+    }
   },
 )
+
+runCase('a cut before a running command stays available', () => {
+  const session = createSession([
+    createMessage({ id: 'u1', role: 'user', type: 'text', content: 'first' }),
+    createMessage({
+      id: 'a1',
+      role: 'assistant',
+      type: 'text',
+      content: 'done',
+      backendMessageId: 'backend-a1',
+      streaming: false,
+    }),
+    createMessage({ id: 'u2', role: 'user', type: 'text', content: 'start it' }),
+    createMessage({
+      id: 'command-running',
+      role: 'assistant',
+      type: 'command',
+      content: 'long task',
+      backendMessageId: 'backend-command-running',
+      streaming: false,
+      metadata: { commandOutput: createCommandOutputContract('running') },
+    }),
+  ])
+
+  const items = buildChatRenderItems(session, false, 'classic')
+  assertEqual(items[1]?.assistantGroupBranchMessageId, 'a1', 'the earlier turn has a branch target')
+  assertEqual(
+    items[1]?.assistantGroupBranchBlockedByRunningCommand,
+    false,
+    'a cut before the running command does not clone it',
+  )
+  assertEqual(
+    items[3]?.assistantGroupBranchBlockedByRunningCommand,
+    true,
+    'the turn holding the running command is marked unavailable',
+  )
+})
+
+runCase(
+  'stale streaming rows never hide the controls of finished turns',
+  () => {
+    // A run stopped by an inserted message can leave rows of the earlier turn
+    // flagged as streaming until the final DONE settles them.
+    const session = createSession([
+      createMessage({ id: 'u1', role: 'user', type: 'text', content: 'first' }),
+      createMessage({
+        id: 'a1',
+        role: 'assistant',
+        type: 'text',
+        content: 'interrupted reply',
+        backendMessageId: 'backend-a1',
+        streaming: true,
+      }),
+      createMessage({ id: 'u2', role: 'user', type: 'text', content: 'second' }),
+      createMessage({
+        id: 'a2',
+        role: 'assistant',
+        type: 'text',
+        content: 'final reply',
+        backendMessageId: 'backend-a2',
+        streaming: true,
+      }),
+    ])
+
+    for (const displayMode of ['classic', 'seamless'] as const) {
+      const idle = buildChatRenderItems(session, false, displayMode)
+      assertEqual(
+        idle[1]?.showAssistantGroupCopy,
+        true,
+        `${displayMode}: a turn followed by a new user message has ended`,
+      )
+      assertEqual(
+        idle[1]?.assistantGroupBranchMessageId,
+        'a1',
+        `${displayMode}: the ended turn should expose its branch target`,
+      )
+      assertEqual(
+        idle[3]?.showAssistantGroupCopy,
+        true,
+        `${displayMode}: the last turn of an idle chat has ended`,
+      )
+
+      const thinking = buildChatRenderItems(session, true, displayMode)
+      assertEqual(
+        thinking[1]?.showAssistantGroupCopy,
+        true,
+        `${displayMode}: earlier turns keep their controls while the chat runs`,
+      )
+      assertEqual(
+        thinking[3]?.showAssistantGroupCopy,
+        false,
+        `${displayMode}: the turn being written has no controls yet`,
+      )
+      assertEqual(
+        thinking[3]?.assistantGroupBranchMessageId,
+        null,
+        `${displayMode}: the turn being written has no branch target yet`,
+      )
+    }
+  },
+)
+
+runCase('a turn ending on a system row branches from its last assistant row', () => {
+  const session = createSession([
+    createMessage({ id: 'u1', role: 'user', type: 'text', content: 'run it' }),
+    createMessage({
+      id: 'a1',
+      role: 'assistant',
+      type: 'text',
+      content: 'running',
+      backendMessageId: 'backend-a1',
+      streaming: false,
+    }),
+    createMessage({
+      id: 'err1',
+      role: 'system',
+      type: 'error',
+      content: 'provider failed',
+    }),
+  ])
+
+  const items = buildChatRenderItems(session, false, 'classic')
+  assertDeepEqual(
+    items.map((item) => item.id),
+    ['u1', 'a1', 'err1'],
+    'the error stays in the classic transcript',
+  )
+  assertEqual(
+    items[2]?.showAssistantGroupCopy,
+    true,
+    'a turn that ended in an error still has its controls',
+  )
+  assertEqual(
+    items[2]?.assistantGroupBranchMessageId,
+    'a1',
+    'system rows are skipped when choosing the branch target',
+  )
+})
 
 runCase(
   'hidden non-terminal reasoning and retry-hint rows stay out of the render model',

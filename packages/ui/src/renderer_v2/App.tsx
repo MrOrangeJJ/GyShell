@@ -104,8 +104,17 @@ export const App: React.FC = observer(() => {
             ? "platform-windows"
             : "platform-darwin";
 
+  // On the document root rather than this element, so surfaces portaled to
+  // <body> (menus, dialogs, popovers) get the platform styles too, such as
+  // the scrollbars. Set before the first paint.
+  React.useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.classList.add(platformClass);
+    return () => root.classList.remove(platformClass);
+  }, [platformClass]);
+
   return (
-    <div className={`gyshell ${platformClass}`}>
+    <div className="gyshell">
       <ConfirmDialog
         open={store.showVersionUpdateDialog && hasVersionDifference}
         title={t.settings.versionUpdateTitle}

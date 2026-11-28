@@ -54,6 +54,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
         placement: "center" | "pointer";
         terminalId: string;
       } | null>(null);
+    const commandDraftRequestSeqRef = React.useRef(0);
     const [findOpen, setFindOpen] = React.useState(false);
     const [searchQuery, setSearchQuery] = React.useState("");
     const [searchResultCount, setSearchResultCount] = React.useState(0);
@@ -471,11 +472,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                       if (!activeTab) {
                         return;
                       }
-                      setCommandDraftOpenRequest((current) => ({
-                        id: (current?.id || 0) + 1,
+                      // Ids only grow: a handled request is cleared, and the
+                      // view ignores an id it has already handled.
+                      commandDraftRequestSeqRef.current += 1;
+                      setCommandDraftOpenRequest({
+                        id: commandDraftRequestSeqRef.current,
                         placement: "center",
                         terminalId: activeTab.id,
-                      }));
+                      });
                       setOpenMenu(null);
                     }}
                   >

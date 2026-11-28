@@ -14,7 +14,11 @@ import {
   Show,
 } from "solid-js";
 import { createStore, produce } from "solid-js/store";
-import { transformPassChatMentionText } from "@gyshell/shared";
+import {
+  isChatSessionActivityUpdate,
+  resolveChatSessionActivityTime,
+  transformPassChatMentionText,
+} from "@gyshell/shared";
 import {
   shouldReplayUiUpdateAfterSnapshot,
   type GatewayClient,
@@ -475,12 +479,7 @@ function TuiApp(props: {
         if (update.type === "SESSION_RENAMED") {
           const meta = draft.sessionMeta[sessionId];
           if (
-            applyRenameToUnloadedSession(
-              current,
-              meta,
-              update.title,
-              Date.now(),
-            )
+            applyRenameToUnloadedSession(current, meta, update.title)
           ) {
             if (
               typeof update.uiRevision === "number" &&
@@ -555,7 +554,10 @@ function TuiApp(props: {
         applyUiUpdate(session, update);
         if (meta) {
           meta.title = session.title;
-          meta.updatedAt = Date.now();
+          // Streamed output of chats running side by side must not reorder them.
+          meta.updatedAt =
+            resolveChatSessionActivityTime(update, meta.updatedAt, Date.now()) ??
+            meta.updatedAt;
           meta.messagesCount = session.messages.length;
           meta.lastMessagePreview = previewFromSession(session);
           meta.loaded = true;
@@ -566,7 +568,7 @@ function TuiApp(props: {
             meta.uiRevision = update.uiRevision;
           }
         }
-        if (update.type === "SESSION_RENAMED") {
+        if (isChatSessionActivityUpdate(update)) {
           const nextOrder = reorderSessionIdsByUpdatedAt(
             draft.sessionOrder,
             draft.sessionMeta,

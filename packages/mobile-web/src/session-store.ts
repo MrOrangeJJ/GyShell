@@ -7,6 +7,7 @@ import type {
 import {
   extractCommandOutputDisplayText,
   readOpaqueNonBlankWellFormedString,
+  resolveChatSessionActivityTime,
   transformPassChatMentionText,
 } from "@gyshell/shared";
 
@@ -199,11 +200,11 @@ export function cloneSession(session: SessionState): SessionState {
   };
 }
 
+/** A rename keeps the chat's place in recency order (see isChatSessionActivityUpdate). */
 export function applyRenameToUnloadedSession(
   session: SessionState | undefined,
   meta: SessionMeta | undefined,
   title: string,
-  updatedAt: number,
 ): boolean {
   if (!meta || meta.loaded) {
     return false;
@@ -212,7 +213,6 @@ export function applyRenameToUnloadedSession(
     session.title = title;
   }
   meta.title = title;
-  meta.updatedAt = updatedAt;
   return true;
 }
 
@@ -236,11 +236,12 @@ export function createUnloadedRenamedSession(
   };
 }
 
+/** Chat activity moves the chat's recency (resolveChatSessionActivityTime); `receivedAt` dates a rollback. */
 export function applyUiUpdateToUnloadedSession(
   session: SessionState,
   meta: SessionMeta,
   update: UIUpdateAction,
-  updatedAt: number,
+  receivedAt: number,
 ): void {
   switch (update.type) {
     case "SESSION_RENAMED":
@@ -288,7 +289,9 @@ export function applyUiUpdateToUnloadedSession(
       break;
   }
   meta.title = session.title;
-  meta.updatedAt = updatedAt;
+  meta.updatedAt =
+    resolveChatSessionActivityTime(update, meta.updatedAt, receivedAt) ??
+    meta.updatedAt;
   if (
     typeof update.uiRevision === "number" &&
     Number.isFinite(update.uiRevision)

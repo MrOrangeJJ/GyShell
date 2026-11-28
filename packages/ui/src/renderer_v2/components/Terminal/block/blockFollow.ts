@@ -10,7 +10,7 @@
  * scroll up, PageUp/Home/arrow keys, keyboard navigation to an older block,
  * or a text selection in the stream. While paused, an "N new · Jump to
  * latest" pill counts line feeds since the pause. Following resumes at the
- * bottom, from the pill, or when the user types into the docked prompt.
+ * bottom, from the pill, or when the view is shown again.
  */
 
 const BLOCK_FOLLOW_BOTTOM_TOLERANCE_PX = 4;
@@ -37,8 +37,8 @@ export type BlockFollowEvent =
   | { type: "navigate"; toLatest: boolean }
   | { type: "select-text" }
   | { type: "jump-to-latest" }
-  /** The user typed into the docked prompt. */
-  | { type: "typed" };
+  /** The view was shown (again): it opens at the latest output. */
+  | { type: "show" };
 
 const pause = (state: BlockFollowState, lineFeeds: number): BlockFollowState =>
   state.following ? { following: false, pausedAtLineFeed: lineFeeds } : state;
@@ -61,7 +61,7 @@ export const reduceBlockFollow = (
     case "navigate":
       return event.toLatest ? state : pause(state, lineFeeds);
     case "jump-to-latest":
-    case "typed":
+    case "show":
       return resume(state, lineFeeds);
   }
 };

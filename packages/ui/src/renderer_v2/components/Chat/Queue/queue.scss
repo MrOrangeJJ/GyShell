@@ -9,8 +9,6 @@
   max-height: 50vh;
   overflow-y: auto;
   padding-right: 4px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
 }
 
 .queue-stack.is-running {
@@ -164,17 +162,4 @@
 .queue-drop-spacer {
   height: 16px;
   pointer-events: none;
-}
-
-.queue-stack::-webkit-scrollbar {
-  width: 6px;
-}
-
-.queue-stack::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.queue-stack::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 3px;
 }

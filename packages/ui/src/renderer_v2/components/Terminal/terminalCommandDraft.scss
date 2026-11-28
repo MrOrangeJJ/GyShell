@@ -88,21 +88,13 @@
   line-height: 1.35;
   font-size: 12px;
   font-family: var(--font-mono);
+  // Scrollbar (when over three lines): the app's design, through the
+  // document root's platform class (see styles/global.scss).
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 
 .terminal-command-draft-input::placeholder {
   color: var(--fg-faint);
-}
-
-.terminal-command-draft-input::-webkit-scrollbar {
-  width: 6px;
-}
-
-.terminal-command-draft-input::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--fg) 16%, transparent);
-  border-radius: 4px;
 }
 
 .terminal-command-draft-popover:focus-within {

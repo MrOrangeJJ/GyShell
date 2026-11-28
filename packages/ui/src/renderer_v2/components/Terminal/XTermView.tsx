@@ -13,8 +13,6 @@ import {
 } from "./TerminalConnectionStatusCard";
 import { TerminalSessionDividerOverlay } from "./TerminalSessionDividerOverlay";
 import { TerminalCommandMarks } from "./TerminalCommandMarks";
-import { useTerminalBlockDock } from "./block/useTerminalBlockDock";
-import { resolveTerminalDockAnchor } from "./block/terminalDockModel";
 import {
   TerminalCommandNavigator,
   type TerminalCommandNavigatorLabels,
@@ -106,6 +104,12 @@ import {
 import { resolveTerminalRevealTop } from "./terminalReveal";
 import { TerminalBlockView } from "./block/TerminalBlockView";
 import {
+  commandDraftShortcutApplies,
+  locateKeyboardFocus,
+  resolveDraftResultFocus,
+  resolveTerminalInputHandoff,
+} from "./block/blockKeyboard";
+import {
   blockStatusText,
   type TerminalBlockLabels,
 } from "./block/blockLabels";
@@ -114,13 +118,11 @@ import {
   resolveTerminalFontOptions,
 } from "./terminalFontOptions";
 import {
-  TERMINAL_FOOTER_HEIGHT_PX,
   TERMINAL_REVEAL_FLASH_MS,
   TERMINAL_VIEW_CHROME_STYLE,
 } from "./terminalViewChrome";
 import "./terminalViewChrome.scss";
 
-const SCROLLBAR_HIDE_DELAY = 2000; // ms
 const RUNTIME_RELEASE_DELAY = 4000; // ms
 const TERMINAL_WRITE_RECOVERY_DRAIN_TIMEOUT_MS = 10_000;
 const COMMAND_DRAFT_SPINNER_FRAMES = ["|", "/", "-", "\\"];
@@ -216,7 +218,6 @@ interface TerminalRuntime {
   hostEl: HTMLDivElement | null;
   refCount: number;
   releaseTimer: number | null;
-  scrollHideTimer: number | null;
   activityMarkers: Map<string, TerminalActivityMarkerRange>;
   sessionMarkers: Map<string, IMarker>;
   offsetAnchors: Map<number, IMarker>;
@@ -235,7 +236,6 @@ interface TerminalRuntime {
   cleanupContextMenuListener: () => void;
   inputDispose: () => void;
   selectionDispose: () => void;
-  scrollDispose: () => void;
   removeDomListeners: () => void;
   refitFrame: number | null;
   settleRefitFrame: number | null;
@@ -493,11 +493,9 @@ const attachRuntimeToHost = (
 
 const disposeRuntime = (runtime: TerminalRuntime): void => {
   clearTimer(runtime.releaseTimer);
-  clearTimer(runtime.scrollHideTimer);
   clearAnimationFrame(runtime.refitFrame);
   clearAnimationFrame(runtime.settleRefitFrame);
   runtime.releaseTimer = null;
-  runtime.scrollHideTimer = null;
   runtime.activityMarkers.clear();
   runtime.markerRegistry.dispose();
   runtime.refitFrame = null;
@@ -506,7 +504,6 @@ const disposeRuntime = (runtime: TerminalRuntime): void => {
   runtime.cleanupContextMenuListener();
   runtime.inputDispose();
   runtime.selectionDispose();
-  runtime.scrollDispose();
   runtime.removeDomListeners();
   runtime.hostEl = null;
   runtime.writeCoordinator.dispose();
@@ -599,7 +596,6 @@ const createRuntime = (
     hostEl: null,
     refCount: 0,
     releaseTimer: null,
-    scrollHideTimer: null,
     markerRegistry,
     activityMarkers: new Map(),
     sessionMarkers: markerRegistry.boundaryMarkers,
@@ -612,7 +608,6 @@ const createRuntime = (
     cleanupContextMenuListener: () => {},
     inputDispose: () => {},
     selectionDispose: () => {},
-    scrollDispose: () => {},
     removeDomListeners: () => {},
     refitFrame: null,
     settleRefitFrame: null,
@@ -634,15 +629,6 @@ const createRuntime = (
 
   installRuntimeWriteCoordinatorDrainHandler(runtime);
 
-  const showScrollbar = () => {
-    runtime.hostEl?.classList.add("is-scrollbar-visible");
-    clearTimer(runtime.scrollHideTimer);
-    runtime.scrollHideTimer = window.setTimeout(() => {
-      runtime.hostEl?.classList.remove("is-scrollbar-visible");
-      runtime.scrollHideTimer = null;
-    }, SCROLLBAR_HIDE_DELAY);
-  };
-
   const inputDisposable = term.onData((data) => {
     window.gyshell.terminal.write(config.id, data);
   });
@@ -655,10 +641,6 @@ const createRuntime = (
         // ignore
       });
     }
-  });
-
-  const scrollDisposable = term.onScroll(() => {
-    showScrollbar();
   });
 
   const handlePaste = (event: ClipboardEvent) => {
@@ -1542,7 +1524,6 @@ const createRuntime = (
   runtime.cleanupContextMenuListener = removeContextMenuListener;
   runtime.inputDispose = () => inputDisposable.dispose();
   runtime.selectionDispose = () => selectionDisposable.dispose();
-  runtime.scrollDispose = () => scrollDisposable.dispose();
   runtime.removeDomListeners = () => {
     mountEl.removeEventListener("paste", handlePaste);
     mountEl.removeEventListener("dragover", handleDragOver, true);
@@ -1632,6 +1613,7 @@ const releaseRuntime = (
 export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
   function XTermView(props, ref): React.ReactElement {
     const hostRef = useRef<HTMLDivElement>(null);
+    const shellRef = useRef<HTMLDivElement>(null);
     const runtimeRef = useRef<TerminalRuntime | null>(null);
     const searchHandleRef = useRef<XTermSearchHandle | null>(null);
     const onSearchResultsChangeRef = useRef<
@@ -1670,31 +1652,15 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     const [blockNative, setBlockNative] = useState(false);
     const pendingRevealRef = useRef<{ activityId: string }>();
     const revealFlashRef = useRef<() => void>();
-    // The Block view always docks the active prompt (the real xterm) at the
-    // bottom; only the alternate-screen fallback shows the full terminal.
-    // A disconnected session has no prompt to dock (connecting keeps it:
-    // SSH password and host-key prompts are answered there).
-    const dockVisible =
-      props.terminalViewMode === "block" &&
-      !blockNative &&
-      props.runtimeState !== "exited" &&
-      props.isActive !== false;
-    const dockActivitiesRef = useRef(activities);
-    dockActivitiesRef.current = activities;
-    const getDockAnchor = useCallback(
-      () =>
-        resolveTerminalDockAnchor(dockActivitiesRef.current, (activityId) =>
-          runtimeRef.current?.activityMarkers.get(activityId),
-        ),
-      [],
-    );
-    const dock = useTerminalBlockDock(
-      runtimeTerminal,
-      hostRef.current,
-      dockVisible,
-      TERMINAL_FOOTER_HEIGHT_PX,
-      getDockAnchor,
-    );
+    // Set when this panel leaves the Block view to take input; the prompt
+    // gets the keyboard as soon as the Classic view is shown.
+    const focusInputOnClassicRef = useRef(false);
+    const [blockKeyboardRequest, setBlockKeyboardRequest] = useState(0);
+    // Latest view mode and its setter, for code that runs after an await.
+    const viewModeRef = useRef(props.terminalViewMode);
+    viewModeRef.current = props.terminalViewMode;
+    const onViewModeChangeRef = useRef(props.onTerminalViewModeChange);
+    onViewModeChangeRef.current = props.onTerminalViewModeChange;
     const resolvedCommandDraftShortcut =
       props.commandDraftShortcut ?? getDefaultCommandDraftShortcut();
 
@@ -1724,6 +1690,35 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     useEffect(() => {
       onSearchResultsChangeRef.current = props.onSearchResultsChange;
     }, [props.onSearchResultsChange]);
+
+    /**
+     * The Block view is read-only: input happens in the Classic view. Shows
+     * it when this panel is in Block view; `focusInput` hands the keyboard to
+     * the prompt once it is shown.
+     */
+    const showClassicView = useCallback((focusInput: boolean) => {
+      if (viewModeRef.current !== "block") return;
+      focusInputOnClassicRef.current = focusInput;
+      onViewModeChangeRef.current?.("classic");
+    }, []);
+
+    /**
+     * Shows the Block view from this panel's own controls. The view mode is
+     * shared by every terminal panel, so only the panel the switch came from
+     * hands its Block view the keyboard (a request it consumes once shown).
+     */
+    const showBlockView = useCallback(() => {
+      if (viewModeRef.current === "block") return;
+      setBlockKeyboardRequest((request) => request + 1);
+      onViewModeChangeRef.current?.("block");
+    }, []);
+
+    /** The footers' view switch: the panel it is used in takes the keyboard. */
+    const switchViewHere = useCallback(
+      (mode: TerminalViewMode) =>
+        mode === "classic" ? showClassicView(true) : showBlockView(),
+      [showBlockView, showClassicView],
+    );
 
     const resolveDraftPosition = useCallback(
       (
@@ -1777,11 +1772,14 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
         if (commandDraftPending) {
           return;
         }
+        // The drafted command is pasted into the prompt, which only the
+        // Classic view shows (like Find, which searches what Classic shows).
+        showClassicView(false);
         setCommandDraftInput("");
         setCommandDraftPosition(resolveDraftPosition(placement));
         setCommandDraftOpen(true);
       },
-      [commandDraftPending, resolveDraftPosition],
+      [commandDraftPending, resolveDraftPosition, showClassicView],
     );
 
     const submitCommandDraft = useCallback(async () => {
@@ -1826,9 +1824,21 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
           });
           return;
         }
-        if (isActiveRef.current) {
-          runtime.term.focus();
-        }
+        // Pasted at the prompt as returned. The prompt takes the keyboard
+        // (back in Classic if the view went back to Block meanwhile) only
+        // while the user is still with this terminal; otherwise it is pasted
+        // without taking focus (resolveDraftResultFocus).
+        const focus = resolveDraftResultFocus({
+          viewMode: viewModeRef.current,
+          isActive: isActiveRef.current,
+          focus: locateKeyboardFocus<Node>(
+            document.activeElement,
+            document.body,
+            shellRef.current,
+          ),
+        });
+        if (focus === "show-classic") showClassicView(true);
+        else if (focus === "focus-prompt") runtime.term.focus();
         runtime.term.paste(command);
         console.debug("[TerminalCommandDraftUI] Finished", {
           terminalId: props.config.id,
@@ -1862,6 +1872,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       commandDraftPending,
       props.commandDraftProfileId,
       props.config.id,
+      showClassicView,
     ]);
 
     useEffect(() => {
@@ -1892,7 +1903,9 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       setCommandDraftPosition(null);
     }, [props.isActive]);
 
-    useEffect(() => {
+    // A layout effect, declared before the view-mode layout effect that reads
+    // it (inert/prompt focus), so a commit that changes both sees this one.
+    React.useLayoutEffect(() => {
       isActiveRef.current = props.isActive !== false;
     }, [props.isActive]);
 
@@ -1988,7 +2001,6 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
         );
         resizeObserver?.disconnect();
         removeRecoveryHintListener();
-        hostEl.classList.remove("is-scrollbar-visible");
         const activeRuntime = runtimeRef.current;
         if (activeRuntime && activeRuntime.terminalId === props.config.id) {
           runtimeRef.current = null;
@@ -1997,9 +2009,11 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       };
     }, [props.config.id]);
 
+    // On the whole shell, not just the xterm host: the Block view (where the
+    // inert xterm never has the keyboard) opens the draft too, in Classic.
     useEffect(() => {
-      const hostEl = hostRef.current;
-      if (!hostEl || !resolvedCommandDraftShortcut) return;
+      const shellEl = shellRef.current;
+      if (!shellEl || !resolvedCommandDraftShortcut) return;
 
       const handleMouseMove = (event: MouseEvent) => {
         lastPointerRef.current = { x: event.clientX, y: event.clientY };
@@ -2011,6 +2025,10 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
         }
         if (
           event.repeat ||
+          !commandDraftShortcutApplies(
+            event.target,
+            runtimeRef.current?.term.textarea,
+          ) ||
           !matchesCommandDraftShortcut(event, resolvedCommandDraftShortcut)
         ) {
           return;
@@ -2020,12 +2038,12 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
         openCommandDraft("pointer");
       };
 
-      hostEl.addEventListener("mousemove", handleMouseMove, true);
-      hostEl.addEventListener("keydown", handleKeyDown, true);
+      shellEl.addEventListener("mousemove", handleMouseMove, true);
+      shellEl.addEventListener("keydown", handleKeyDown, true);
 
       return () => {
-        hostEl.removeEventListener("mousemove", handleMouseMove, true);
-        hostEl.removeEventListener("keydown", handleKeyDown, true);
+        shellEl.removeEventListener("mousemove", handleMouseMove, true);
+        shellEl.removeEventListener("keydown", handleKeyDown, true);
       };
     }, [
       commandDraftPending,
@@ -2124,7 +2142,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       runtime.term.options.theme = props.theme;
     }, [props.theme, props.config.id]);
 
-    // Shared with the Block view so its rows match the docked prompt.
+    // Shared with the Block view so its rows match the terminal's.
     const terminalFont = React.useMemo(
       () =>
         resolveTerminalFontOptions({
@@ -2256,7 +2274,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
         activityId,
         revision: (current?.revision || 0) + 1,
       }));
-      props.onTerminalViewModeChange?.("block");
+      showBlockView();
     };
     /** Viewport top that shows the command row near the top, with a little
      *  of the previous output above it; undefined when it cannot be shown. */
@@ -2317,8 +2335,9 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     };
     const revealCommandInTerminal = (activityId: string) => {
       setSelectedCommandId(activityId);
-      props.onTerminalViewModeChange?.("classic");
-      // Leaving the Block view refits xterm a frame or two later, and xterm
+      showClassicView(true);
+      // Showing the Classic view schedules a refit a frame or two later (the
+      // panel may have been resized while Block was shown), and xterm
       // re-syncs its scroll position after a resize (shifting it by the row
       // delta). Hold the landing until the layout has been stable for a few
       // frames; a wheel by the user cancels it (see the effect below).
@@ -2413,17 +2432,27 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       />
     );
 
+    // The Block view is read-only. The xterm stays mounted at the same size
+    // (one runtime, unchanged PTY dimensions) but is inert there: it can
+    // neither hold nor take focus or pointer input, so no keystroke, paste
+    // or mouse report reaches a shell the user cannot see. Alternate-screen
+    // apps stay visible through the Block view, read-only as well.
     React.useLayoutEffect(() => {
-      const mount = runtimeRef.current?.mountEl;
-      if (!mount) return;
-      const reading =
-        props.terminalViewMode === "block" && !blockNative && !dockVisible;
-      mount.inert = reading;
-      if (reading) runtimeRef.current?.term.blur();
+      const runtime = runtimeRef.current;
+      if (!runtime) return;
+      const handoff = resolveTerminalInputHandoff({
+        viewMode: props.terminalViewMode,
+        promptFocusPending: focusInputOnClassicRef.current,
+        isActive: isActiveRef.current,
+      });
+      focusInputOnClassicRef.current = handoff.promptFocusPending;
+      runtime.mountEl.inert = handoff.inert;
+      if (handoff.blur) runtime.term.blur();
+      if (handoff.focusPrompt) runtime.term.focus();
       return () => {
-        mount.inert = false;
+        runtime.mountEl.inert = false;
       };
-    }, [props.terminalViewMode, blockNative, runtimeTerminal, dockVisible]);
+    }, [props.terminalViewMode, runtimeTerminal]);
 
     useEffect(() => {
       const runtime = runtimeRef.current;
@@ -2437,10 +2466,14 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     return (
       <>
         <div
-          className={`xterm-shell${props.terminalViewMode === "block" ? ` is-block-mode${blockNative ? " is-block-native" : ""}${dockVisible ? " is-block-input" : ""}` : ""}`}
+          ref={shellRef}
+          className={`xterm-shell${props.terminalViewMode === "block" ? ` is-block-mode${blockNative ? " is-block-native" : ""}` : ""}`}
           style={TERMINAL_VIEW_CHROME_STYLE}
         >
-          <div className="xterm-host" ref={hostRef} />
+          <div
+            className={`xterm-host${props.terminalSettings?.scrollback === 0 ? " is-scrollback-disabled" : ""}`}
+            ref={hostRef}
+          />
           {runtimeTerminal && props.terminalViewMode === "classic" ? (
             <TerminalCommandMarks
               terminal={runtimeTerminal}
@@ -2507,16 +2540,15 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
                 props.isActive !== false && props.terminalViewMode === "block"
               }
               focusRequest={blockFocusRequest}
+              keyboardRequest={blockKeyboardRequest}
               onSelectActivity={setSelectedCommandId}
               onNativeModeChange={setBlockNative}
               onSelectionChange={props.onSelectionChange}
               copyOnSelect={props.terminalSettings?.copyOnSelect}
-              rightClickToPaste={
-                dockVisible && props.terminalSettings?.rightClickToPaste
-              }
               viewModeLabels={props.viewModeLabels}
-              onViewModeChange={props.onTerminalViewModeChange}
-              dock={dockVisible ? dock : undefined}
+              onViewModeChange={
+                props.onTerminalViewModeChange ? switchViewHere : undefined
+              }
               onRevealInTerminal={revealCommandInTerminal}
               sessionTitleLookup={props.sessionTitleLookup}
               commandSessionTitleLookup={props.commandSessionTitleLookup}
@@ -2577,7 +2609,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
                 <TerminalViewSwitch
                   value="classic"
                   labels={props.viewModeLabels}
-                  onChange={props.onTerminalViewModeChange}
+                  onChange={switchViewHere}
                 />
               ) : null}
             </footer>

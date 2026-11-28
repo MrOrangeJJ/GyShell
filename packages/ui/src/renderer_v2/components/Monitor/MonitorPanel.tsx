@@ -1,6 +1,7 @@
 import React from 'react'
 import {
   Activity,
+  ChevronRight,
   Cpu,
   GripVertical,
   HardDrive,
@@ -18,7 +19,37 @@ import {
   resolveMonitorVisibleRows,
   type MonitorVisibleCollection,
 } from './monitorPresentation'
-import { resolvePrimaryDisk } from './monitorData'
+import {
+  resolveGpuDisplayName,
+  resolveMonitorGpuEntries,
+  resolvePrimaryDisk,
+  resolveProcessDisplayName,
+  type MonitorGpuEntry,
+} from './monitorData'
+import {
+  clampPercent,
+  formatBytes,
+  formatBytesPerSec,
+  formatGpuCompactValue,
+  formatGpuMemoryFootprint,
+  formatGpuPowerFootprint,
+  formatGpuSupplemental,
+  formatPercent,
+  formatWatts,
+  resolveGpuMemoryTone,
+  resolveGpuMemoryUsagePercent,
+  resolveGpuPowerTone,
+  resolveGpuPowerUsagePercent,
+  resolveUsageTone,
+  type MeterTone,
+} from './monitorFormat'
+import {
+  getMonitorDetailCoverage,
+  resolveMonitorNavigationFocusStep,
+  sortMonitorEntries,
+  type MonitorNavigationFocusRequest,
+} from './monitorDetail'
+import { MonitorDetailView, type MonitorDetailRequest } from './MonitorDetailView'
 import { CompactPanelTabSelect } from '../Layout/CompactPanelTabSelect'
 import { resolvePanelTabBarMode } from '../Layout/panelHeaderPresentation'
 import './monitor.scss'
@@ -37,53 +68,10 @@ type NetworkEntry = NonNullable<ResourceSnapshot['network']>[number]
 type ProcessEntry = NonNullable<ResourceSnapshot['processes']>[number]
 type SocketEntry = NonNullable<ResourceSnapshot['networkConnections']>[number]
 type DiskEntry = NonNullable<ResourceSnapshot['disks']>[number]
-type GpuEntry = NonNullable<ResourceSnapshot['gpus']>[number]
 
 type CpuViewMode = 'cores' | 'processes'
 type NetworkViewMode = 'throughput' | 'sockets'
-type MeterTone = 'default' | 'warn' | 'danger' | 'rx' | 'tx'
-type MonitorDetailSectionId =
-  | 'cpu-cores'
-  | 'cpu-processes'
-  | 'memory-processes'
-  | 'network-interfaces'
-  | 'network-sockets'
-  | 'storage-disks'
-  | 'gpu-devices'
 const HISTORY_BAR_COUNT = 24
-
-const formatBytes = (bytes: number | undefined): string => {
-  if (!bytes || bytes <= 0) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-  if (bytes < 1024 ** 4) return `${(bytes / 1024 ** 3).toFixed(1)} GB`
-  return `${(bytes / 1024 ** 4).toFixed(1)} TB`
-}
-
-const formatBytesPerSec = (bytesPerSec: number | undefined): string => {
-  if (!bytesPerSec || bytesPerSec <= 0) return '0 B/s'
-  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`
-  if (bytesPerSec < 1024 ** 2) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`
-  if (bytesPerSec < 1024 ** 3) return `${(bytesPerSec / 1024 ** 2).toFixed(1)} MB/s`
-  return `${(bytesPerSec / 1024 ** 3).toFixed(1)} GB/s`
-}
-
-const formatPercent = (value: number | undefined): string =>
-  value === undefined ? '--' : `${value.toFixed(1)}%`
-
-const formatMiB = (value: number | undefined): string =>
-  formatBytes((Number.isFinite(value) ? Number(value) : 0) * 1024 ** 2)
-
-const formatWatts = (value: number | undefined): string => {
-  if (value === undefined || !Number.isFinite(value)) return '--'
-  return `${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1)} W`
-}
-
-const formatMHz = (value: number | undefined): string => {
-  if (value === undefined || !Number.isFinite(value)) return '--'
-  return `${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1)} MHz`
-}
 
 const formatUptime = (seconds: number | undefined): string => {
   if (seconds === undefined || !Number.isFinite(seconds)) return '--'
@@ -109,11 +97,6 @@ const formatPlatform = (platform: 'linux' | 'darwin' | 'windows' | 'unknown') =>
   return 'Unknown'
 }
 
-const clampPercent = (value: number | undefined): number => {
-  if (value === undefined || !Number.isFinite(value)) return 0
-  return Math.max(0, Math.min(100, value))
-}
-
 const sumNetwork = (network: ResourceSnapshot['network']) =>
   (network || []).reduce(
     (acc: { rx: number; tx: number }, entry: NetworkEntry) => {
@@ -123,92 +106,6 @@ const sumNetwork = (network: ResourceSnapshot['network']) =>
     },
     { rx: 0, tx: 0 }
   )
-
-const resolveGpuMemoryUsagePercent = (gpu: GpuEntry): number | undefined => {
-  if (typeof gpu.memoryUsagePercent === 'number' && Number.isFinite(gpu.memoryUsagePercent)) {
-    return gpu.memoryUsagePercent
-  }
-  if (gpu.memoryTotalMiB > 0) {
-    return (gpu.memoryUsedMiB / gpu.memoryTotalMiB) * 100
-  }
-  return undefined
-}
-
-const formatGpuMemoryFootprint = (gpu: GpuEntry): string => {
-  const parts: string[] = []
-  if (gpu.memoryTotalMiB > 0) {
-    parts.push(`VRAM ${formatMiB(gpu.memoryUsedMiB)} / ${formatMiB(gpu.memoryTotalMiB)}`)
-  } else if (gpu.memoryUsedMiB > 0) {
-    parts.push(`VRAM ${formatMiB(gpu.memoryUsedMiB)} used`)
-  }
-  if ((gpu.sharedMemoryUsedMiB || 0) > 0) {
-    parts.push(`shared ${formatMiB(gpu.sharedMemoryUsedMiB)}`)
-  }
-  return parts.join(' · ') || 'VRAM unavailable'
-}
-
-const formatGpuCompactValue = (gpu: GpuEntry): string => {
-  const parts = [`GPU ${formatPercent(gpu.utilizationPercent)}`]
-  const memoryUsagePercent = resolveGpuMemoryUsagePercent(gpu)
-  if (memoryUsagePercent !== undefined) {
-    parts.push(`VRAM ${formatPercent(memoryUsagePercent)}`)
-  } else if (
-    typeof gpu.memoryUtilizationPercent === 'number' &&
-    Number.isFinite(gpu.memoryUtilizationPercent)
-  ) {
-    parts.push(`MEM ${formatPercent(gpu.memoryUtilizationPercent)}`)
-  }
-  if (gpu.powerUsageWatts !== undefined) {
-    parts.push(formatWatts(gpu.powerUsageWatts))
-  }
-  if (gpu.temperatureC !== undefined) {
-    parts.push(`${gpu.temperatureC}°C`)
-  }
-  return parts.join(' · ')
-}
-
-const resolveGpuPowerUsagePercent = (gpu: GpuEntry): number | undefined => {
-  if (
-    typeof gpu.powerUsageWatts === 'number' &&
-    Number.isFinite(gpu.powerUsageWatts) &&
-    typeof gpu.powerLimitWatts === 'number' &&
-    Number.isFinite(gpu.powerLimitWatts) &&
-    gpu.powerLimitWatts > 0
-  ) {
-    return (gpu.powerUsageWatts / gpu.powerLimitWatts) * 100
-  }
-  return undefined
-}
-
-const formatGpuPowerFootprint = (gpu: GpuEntry): string => {
-  if (gpu.powerUsageWatts === undefined) return '--'
-  if (gpu.powerLimitWatts !== undefined && gpu.powerLimitWatts > 0) {
-    return `${formatWatts(gpu.powerUsageWatts)} / ${formatWatts(gpu.powerLimitWatts)}`
-  }
-  return formatWatts(gpu.powerUsageWatts)
-}
-
-const formatGpuSupplemental = (gpu: GpuEntry): string => {
-  const parts = [
-    gpu.powerState,
-    gpu.memoryClockMHz !== undefined ? `MEMCLK ${formatMHz(gpu.memoryClockMHz)}` : null,
-  ].filter((value): value is string => !!value)
-  return parts.join(' · ')
-}
-
-const resolveGpuMemoryTone = (percent: number | undefined): MeterTone => {
-  if (percent === undefined) return 'default'
-  if (percent >= 90) return 'danger'
-  if (percent >= 75) return 'warn'
-  return 'rx'
-}
-
-const resolveGpuPowerTone = (percent: number | undefined): MeterTone => {
-  if (percent === undefined) return 'default'
-  if (percent >= 95) return 'danger'
-  if (percent >= 80) return 'warn'
-  return 'tx'
-}
 
 const MiniHistory: React.FC<{
   values: number[]
@@ -322,419 +219,35 @@ const CompactList: React.FC<{
   </div>
 )
 
-const SectionOverflowControl: React.FC<{
+/** One-line footer of a truncated overview section that opens its full detail view. */
+const MonitorDetailEntry: React.FC<{
   visibility: MonitorVisibleCollection
-  itemLabel: string
-  active: boolean
-  onToggle: () => void
-}> = ({ visibility, itemLabel, active, onToggle }) => {
+  entryKey: string
+  label: string
+  title: string
+  onOpen: () => void
+}> = ({ visibility, entryKey, label, title, onOpen }) => {
   if (!visibility.hasOverflow) {
     return null
   }
 
-  const buttonLabel = active ? 'CLOSE DETAIL' : 'OPEN DETAIL'
-  const ariaLabel = active
-    ? `Close ${itemLabel} detail`
-    : `Open ${itemLabel} detail`
-
   return (
-    <div className="monitor-overflow-bar">
-      <span className="monitor-overflow-meta">
-        VISIBLE {visibility.visibleCount} / {visibility.totalCount}
+    <button
+      type="button"
+      className="monitor-detail-entry"
+      data-monitor-detail-entry={entryKey}
+      title={title}
+      // The accessible name starts with the visible label (voice control
+      // matches on it) and adds what the count alone does not say.
+      aria-label={`${label}: ${title}`}
+      onClick={onOpen}
+    >
+      <span className="monitor-detail-entry-count">
+        {visibility.visibleCount}/{visibility.totalCount}
       </span>
-      <button
-        type="button"
-        className={
-          active
-            ? 'monitor-overflow-toggle is-active-detail'
-            : 'monitor-overflow-toggle'
-        }
-        aria-label={ariaLabel}
-        onClick={onToggle}
-      >
-        {buttonLabel}
-      </button>
-    </div>
-  )
-}
-
-const MonitorDetailDock: React.FC<{
-  sectionId: MonitorDetailSectionId
-  availableWidth: number
-  maxBodyHeight: number
-  onClose: () => void
-  cpuCorePercents: number[]
-  cpuProcesses: ProcessEntry[]
-  memoryProcesses: ProcessEntry[]
-  networkEntries: NetworkEntry[]
-  totals: { rx: number; tx: number }
-  socketEntries: SocketEntry[]
-  diskEntries: DiskEntry[]
-  gpuEntries: GpuEntry[]
-}> = ({
-  sectionId,
-  availableWidth,
-  maxBodyHeight,
-  onClose,
-  cpuCorePercents,
-  cpuProcesses,
-  memoryProcesses,
-  networkEntries,
-  totals,
-  socketEntries,
-  diskEntries,
-  gpuEntries,
-}) => {
-  const useCompactTables = availableWidth < 860
-  let title = ''
-  let subtitle = ''
-  let rowCount = 0
-  let icon: React.ReactNode = <Activity size={14} />
-  let content: React.ReactNode = null
-
-  if (sectionId === 'cpu-cores') {
-    title = 'CPU CORES'
-    subtitle = 'Per-core usage map'
-    rowCount = cpuCorePercents.length
-    icon = <Cpu size={14} />
-    content =
-      cpuCorePercents.length > 0 ? (
-        <div className="monitor-core-grid">
-          {cpuCorePercents.map((percent: number, index: number) => (
-            <div key={`detail-cpu-core-${index}`} className="monitor-core-row">
-              <span className="monitor-core-name">
-                CPU{String(index).padStart(2, '0')}
-              </span>
-              <div className="monitor-core-track">
-                <div
-                  className="monitor-core-fill"
-                  style={{ width: `${clampPercent(percent)}%` }}
-                />
-              </div>
-              <span className="monitor-core-value">{formatPercent(percent)}</span>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="monitor-card-empty">Per-core data is unavailable for this target.</div>
-      )
-  } else if (sectionId === 'cpu-processes') {
-    title = 'CPU TOP'
-    subtitle = 'Sorted by CPU pressure'
-    rowCount = cpuProcesses.length
-    icon = <Cpu size={14} />
-    content =
-      cpuProcesses.length > 0 ? (
-        useCompactTables ? (
-          <CompactList
-            rows={cpuProcesses.map((process: ProcessEntry) => ({
-              id: `detail-cpu-proc-${process.pid}`,
-              label: process.name,
-              detail: `PID ${process.pid}${process.user ? ` · ${process.user}` : ''}`,
-              value: `${formatPercent(process.cpuPercent)} · ${formatBytes(process.memoryBytes)}`,
-            }))}
-          />
-        ) : (
-          <div className="monitor-table">
-            <div className="monitor-table-head monitor-table-row monitor-table-row-process">
-              <span>PID</span>
-              <span>CPU</span>
-              <span>RSS</span>
-              <span>COMMAND</span>
-            </div>
-            {cpuProcesses.map((process: ProcessEntry) => (
-              <div
-                key={`detail-cpu-proc-${process.pid}`}
-                className="monitor-table-row monitor-table-row-process"
-              >
-                <span>{process.pid}</span>
-                <span>{formatPercent(process.cpuPercent)}</span>
-                <span>{formatBytes(process.memoryBytes)}</span>
-                <span title={process.command || process.name}>
-                  {process.command || process.name}
-                </span>
-              </div>
-            ))}
-          </div>
-        )
-      ) : (
-        <div className="monitor-card-empty">No process data.</div>
-      )
-  } else if (sectionId === 'memory-processes') {
-    title = 'MEMORY TOP'
-    subtitle = 'Sorted by resident memory'
-    rowCount = memoryProcesses.length
-    icon = <MemoryStick size={14} />
-    content =
-      memoryProcesses.length > 0 ? (
-        useCompactTables ? (
-          <CompactList
-            rows={memoryProcesses.map((process: ProcessEntry) => ({
-              id: `detail-mem-proc-${process.pid}`,
-              label: process.name,
-              detail: `PID ${process.pid}${process.user ? ` · ${process.user}` : ''}`,
-              value: `${formatBytes(process.memoryBytes)} · ${formatPercent(process.cpuPercent)}`,
-            }))}
-          />
-        ) : (
-          <div className="monitor-table">
-            <div className="monitor-table-head monitor-table-row monitor-table-row-memory">
-              <span>PID</span>
-              <span>USER</span>
-              <span>RSS</span>
-              <span>COMMAND</span>
-            </div>
-            {memoryProcesses.map((process: ProcessEntry) => (
-              <div
-                key={`detail-mem-proc-${process.pid}`}
-                className="monitor-table-row monitor-table-row-memory"
-              >
-                <span>{process.pid}</span>
-                <span>{process.user || '--'}</span>
-                <span>{formatBytes(process.memoryBytes)}</span>
-                <span title={process.command || process.name}>
-                  {process.command || process.name}
-                </span>
-              </div>
-            ))}
-          </div>
-        )
-      ) : (
-        <div className="monitor-card-empty">No process memory data.</div>
-      )
-  } else if (sectionId === 'network-interfaces') {
-    title = 'NETWORK IFACES'
-    subtitle = 'Traffic split by interface'
-    rowCount = networkEntries.length
-    icon = <Network size={14} />
-    content =
-      networkEntries.length > 0 ? (
-        useCompactTables ? (
-          <CompactList
-            rows={networkEntries.map((entry: NetworkEntry) => {
-              const ifaceTotal = entry.rxBytesPerSec + entry.txBytesPerSec
-              const ifacePercent =
-                totals.rx + totals.tx > 0
-                  ? (ifaceTotal / (totals.rx + totals.tx)) * 100
-                  : 0
-              return {
-                id: `detail-net-iface-${entry.interface}`,
-                label: entry.interface,
-                detail: `${ifacePercent.toFixed(1)}% share`,
-                value: `↓ ${formatBytesPerSec(entry.rxBytesPerSec)} · ↑ ${formatBytesPerSec(entry.txBytesPerSec)}`,
-              }
-            })}
-          />
-        ) : (
-          <div className="monitor-table">
-            <div className="monitor-table-head monitor-table-row monitor-table-row-network">
-              <span>IFACE</span>
-              <span>RX</span>
-              <span>TX</span>
-            </div>
-            {networkEntries.map((entry: NetworkEntry) => {
-              const ifaceTotal = entry.rxBytesPerSec + entry.txBytesPerSec
-              const ifacePercent =
-                totals.rx + totals.tx > 0
-                  ? (ifaceTotal / (totals.rx + totals.tx)) * 100
-                  : 0
-              return (
-                <div
-                  key={`detail-net-iface-${entry.interface}`}
-                  className="monitor-network-row"
-                >
-                  <div className="monitor-network-row-head">
-                    <span className="monitor-network-name">{entry.interface}</span>
-                    <span className="monitor-network-share">
-                      {ifacePercent.toFixed(1)}% share
-                    </span>
-                  </div>
-                  <div className="monitor-network-row-meta">
-                    <span className="is-rx">↓ {formatBytesPerSec(entry.rxBytesPerSec)}</span>
-                    <span className="is-tx">↑ {formatBytesPerSec(entry.txBytesPerSec)}</span>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )
-      ) : (
-        <div className="monitor-card-empty">No interface throughput data.</div>
-      )
-  } else if (sectionId === 'network-sockets') {
-    title = 'SOCKET HOTSPOTS'
-    subtitle = 'Connection fan-out by process'
-    rowCount = socketEntries.length
-    icon = <Network size={14} />
-    content =
-      socketEntries.length > 0 ? (
-        useCompactTables ? (
-          <CompactList
-            rows={socketEntries.map((entry: SocketEntry) => ({
-              id: `detail-socket-${entry.protocol}-${entry.pid || 'na'}-${entry.localAddress}-${entry.localPort || 'na'}`,
-              label: entry.processName || `${entry.localAddress}:${entry.localPort ?? '--'}`,
-              detail: `${entry.protocol.toUpperCase()} ${entry.localAddress}:${entry.localPort ?? '--'}${entry.state ? ` · ${entry.state}` : ''}`,
-              value: `${entry.remoteHostCount} hosts · ${entry.connectionCount} conn`,
-              tone: entry.isListening ? 'rx' : 'default',
-            }))}
-          />
-        ) : (
-          <div className="monitor-table">
-            <div className="monitor-table-head monitor-table-row monitor-table-row-socket">
-              <span>PROTO</span>
-              <span>PROC</span>
-              <span>BIND</span>
-              <span>PORT</span>
-              <span>HOSTS</span>
-              <span>CONN</span>
-              <span>STATE</span>
-            </div>
-            {socketEntries.map((entry: SocketEntry) => (
-              <div
-                key={`detail-socket-${entry.protocol}-${entry.pid || 'na'}-${entry.localAddress}-${entry.localPort || 'na'}`}
-                className="monitor-table-row monitor-table-row-socket"
-              >
-                <span>{entry.protocol.toUpperCase()}</span>
-                <span title={entry.processName || '--'}>{entry.processName || '--'}</span>
-                <span title={entry.localAddress}>{entry.localAddress}</span>
-                <span>{entry.localPort ?? '--'}</span>
-                <span>{entry.remoteHostCount}</span>
-                <span>{entry.connectionCount}</span>
-                <span className={entry.isListening ? 'is-listening' : ''}>
-                  {entry.state || '--'}
-                </span>
-              </div>
-            ))}
-          </div>
-        )
-      ) : (
-        <div className="monitor-card-empty">No socket data.</div>
-      )
-  } else if (sectionId === 'storage-disks') {
-    title = 'STORAGE'
-    subtitle = 'Sorted by usage pressure'
-    rowCount = diskEntries.length
-    icon = <HardDrive size={14} />
-    content =
-      diskEntries.length > 0 ? (
-        <div className="monitor-disk-list">
-          {diskEntries.map((disk: DiskEntry) => (
-            <div
-              key={`detail-disk-${disk.filesystem}-${disk.mountPoint}`}
-              className="monitor-disk-row"
-            >
-              <div className="monitor-disk-row-head">
-                <span className="monitor-disk-name">{disk.mountPoint}</span>
-                <span className="monitor-disk-meta">
-                  {formatBytes(disk.usedBytes)} / {formatBytes(disk.totalBytes)}
-                </span>
-              </div>
-              <div className="monitor-core-track">
-                <div
-                  className="monitor-core-fill"
-                  style={{ width: `${clampPercent(disk.usagePercent)}%` }}
-                />
-              </div>
-              <div className="monitor-disk-row-foot">
-                <span>{disk.filesystem}</span>
-                <span>{formatPercent(disk.usagePercent)}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="monitor-card-empty">No disk data.</div>
-      )
-  } else {
-    title = 'GPU'
-    subtitle = 'Accelerator load and memory'
-    rowCount = gpuEntries.length
-    icon = <Gauge size={14} />
-    content =
-      gpuEntries.length > 0 ? (
-        <div className="monitor-disk-list">
-          {gpuEntries.map((gpu: GpuEntry, index: number) => {
-            const memoryUsagePercent = resolveGpuMemoryUsagePercent(gpu)
-            const powerUsagePercent = resolveGpuPowerUsagePercent(gpu)
-            return (
-              <div key={`detail-gpu-${index}`} className="monitor-disk-row">
-                <div className="monitor-disk-row-head">
-                  <span className="monitor-disk-name">
-                    {gpu.name || `GPU ${index + 1}`}
-                  </span>
-                  <span className="monitor-disk-meta">
-                    {formatPercent(gpu.utilizationPercent)}
-                  </span>
-                </div>
-                <div className="monitor-meter-grid">
-                  <InlineMeter
-                    label="GPU"
-                    value={formatPercent(gpu.utilizationPercent)}
-                    percent={gpu.utilizationPercent || 0}
-                    tone="warn"
-                  />
-                  <InlineMeter
-                    label="VRAM"
-                    value={formatGpuMemoryFootprint(gpu)}
-                    percent={memoryUsagePercent || 0}
-                    tone={resolveGpuMemoryTone(memoryUsagePercent)}
-                  />
-                  {typeof gpu.memoryUtilizationPercent === 'number' &&
-                    Number.isFinite(gpu.memoryUtilizationPercent) && (
-                      <InlineMeter
-                        label="MEM"
-                        value={formatPercent(gpu.memoryUtilizationPercent)}
-                        percent={gpu.memoryUtilizationPercent}
-                        tone="rx"
-                      />
-                    )}
-                  {gpu.powerUsageWatts !== undefined && (
-                    <InlineMeter
-                      label="POWER"
-                      value={formatGpuPowerFootprint(gpu)}
-                      percent={powerUsagePercent || 0}
-                      tone={resolveGpuPowerTone(powerUsagePercent)}
-                    />
-                  )}
-                </div>
-                <div className="monitor-disk-row-foot">
-                  <span>{formatGpuSupplemental(gpu) || formatGpuMemoryFootprint(gpu)}</span>
-                  <span>
-                    {gpu.temperatureC !== undefined
-                      ? `${gpu.temperatureC}°C`
-                      : gpu.powerUsageWatts !== undefined
-                        ? formatWatts(gpu.powerUsageWatts)
-                        : '--'}
-                  </span>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      ) : (
-        <div className="monitor-card-empty">No GPU data.</div>
-      )
-  }
-
-  return (
-    <section className="monitor-detail-dock" data-monitor-detail-section={sectionId}>
-      <div className="monitor-detail-head">
-        <div className="monitor-detail-title">
-          {icon}
-          <span>{title}</span>
-        </div>
-        <div className="monitor-detail-meta">
-          <span>{subtitle}</span>
-          <span>{rowCount} rows</span>
-          <button type="button" className="monitor-detail-close" onClick={onClose}>
-            CLOSE DETAIL
-          </button>
-        </div>
-      </div>
-      <div className="monitor-detail-body" style={{ maxHeight: `${maxBodyHeight}px` }}>
-        {content}
-      </div>
-    </section>
+      <span className="monitor-detail-entry-label">{label}</span>
+      <ChevronRight size={12} strokeWidth={2.2} aria-hidden="true" />
+    </button>
   )
 }
 
@@ -804,6 +317,27 @@ const CompactInfoPill: React.FC<{
   </div>
 )
 
+/**
+ * Waiting, collecting or failed state of a monitor source, centered in its container. It can
+ * hold focus (tabIndex -1) while the overview it replaces cannot render yet.
+ */
+const MonitorStatusMessage: React.FC<{
+  message: string
+  isError?: boolean
+  focusRef?: React.Ref<HTMLDivElement>
+}> = ({ message, isError = false, focusRef }) =>
+  isError ? (
+    <div ref={focusRef} className="monitor-error" role="status" tabIndex={-1}>
+      <AlertTriangle size={16} />
+      <span className="monitor-error-text">{message}</span>
+    </div>
+  ) : (
+    <div ref={focusRef} className="monitor-loading" role="status" tabIndex={-1}>
+      <Activity size={16} className="monitor-loading-spinner" />
+      <span>{message}</span>
+    </div>
+  )
+
 const MonitorTabView: React.FC<{
   store: AppStore
   terminalId: string
@@ -811,14 +345,27 @@ const MonitorTabView: React.FC<{
   runtimeState?: TerminalTabModel['runtimeState']
   availableWidth: number
   availableHeight: number
-}> = observer(({ store, terminalId, terminalTitle, runtimeState, availableWidth, availableHeight }) => {
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>
+}> = observer(({
+  store,
+  terminalId,
+  terminalTitle,
+  runtimeState,
+  availableWidth,
+  availableHeight,
+  scrollContainerRef,
+}) => {
+  const labels = store.i18n.t.monitor
   const [cpuMode, setCpuMode] = React.useState<CpuViewMode>('cores')
   const [networkMode, setNetworkMode] = React.useState<NetworkViewMode>('throughput')
-  const [detailSectionId, setDetailSectionId] = React.useState<MonitorDetailSectionId | null>(null)
-  const detailDockRef = React.useRef<HTMLDivElement | null>(null)
-  const toggleDetailSection = (sectionId: MonitorDetailSectionId) => {
-    setDetailSectionId((current) => (current === sectionId ? null : sectionId))
-  }
+  const [detailRequest, setDetailRequest] = React.useState<
+    (MonitorDetailRequest & { entryKey: string }) | null
+  >(null)
+  const overviewRef = React.useRef<HTMLDivElement | null>(null)
+  const overviewScrollTopRef = React.useRef(0)
+  const detailBackButtonRef = React.useRef<HTMLButtonElement | null>(null)
+  const pendingFocusRef = React.useRef<MonitorNavigationFocusRequest | null>(null)
+  const statusRef = React.useRef<HTMLDivElement | null>(null)
   const monitorState = store.getMonitorTerminalState(terminalId)
   const snapshot = monitorState?.snapshot || null
   const lastError = monitorState?.lastError || null
@@ -829,187 +376,166 @@ const MonitorTabView: React.FC<{
 
   const isReady = runtimeState === 'ready' || runtimeState === undefined
   const presentation = getMonitorPresentationConfig(availableWidth, availableHeight)
-  const detailBodyMaxHeight = (() => {
-    const ratio =
-      presentation.mode === 'standard'
-        ? 0.38
-        : presentation.mode === 'dense'
-          ? 0.34
-          : 0.3
-    const minimum = presentation.mode === 'compact-horizontal' ? 88 : 120
-    const maximum =
-      presentation.mode === 'standard'
-        ? 340
-        : presentation.mode === 'dense'
-          ? 280
-          : 220
-    return Math.max(
-      minimum,
-      Math.min(maximum, Math.floor(Math.max(availableHeight, 0) * ratio))
-    )
-  })()
-  const cpuProcessesSorted = (snapshot?.processes || [])
-    .slice()
-    .sort((left: ProcessEntry, right: ProcessEntry) => (right.cpuPercent || 0) - (left.cpuPercent || 0))
-  const memoryProcessesSorted = (snapshot?.processes || [])
-    .slice()
-    .sort((left: ProcessEntry, right: ProcessEntry) => (right.memoryBytes || 0) - (left.memoryBytes || 0))
-  const networkEntries = (snapshot?.network || [])
-    .slice()
-    .sort(
-      (left: NetworkEntry, right: NetworkEntry) =>
-        right.rxBytesPerSec +
-        right.txBytesPerSec -
-        (left.rxBytesPerSec + left.txBytesPerSec)
-    )
-  const socketEntries = (snapshot?.networkConnections || [])
-    .slice()
-    .sort((left: SocketEntry, right: SocketEntry) => {
-      const leftScore = left.connectionCount * 1000 + left.remoteHostCount
-      const rightScore = right.connectionCount * 1000 + right.remoteHostCount
-      return rightScore - leftScore
-    })
-  const diskEntries = (snapshot?.disks || [])
-    .slice()
-    .sort((left: DiskEntry, right: DiskEntry) => right.usagePercent - left.usagePercent)
-  const gpuEntries = (snapshot?.gpus || [])
-    .slice()
-    .sort(
-      (left: GpuEntry, right: GpuEntry) =>
-        (right.utilizationPercent || 0) - (left.utilizationPercent || 0)
-    )
+  const cpuProcessesSorted = sortMonitorEntries('processes', snapshot?.processes, {
+    key: 'cpu',
+    direction: 'desc',
+  })
+  const memoryProcessesSorted = sortMonitorEntries('processes', snapshot?.processes, {
+    key: 'memory',
+    direction: 'desc',
+  })
+  const networkEntries = sortMonitorEntries('interfaces', snapshot?.network)
+  const socketEntries = sortMonitorEntries('sockets', snapshot?.networkConnections)
+  const diskEntries = sortMonitorEntries('disks', snapshot?.disks)
+  const gpuEntries = sortMonitorEntries('gpus', resolveMonitorGpuEntries(snapshot?.gpus))
   const cpuCoreRows = resolveMonitorVisibleRows<number>(
     snapshot?.cpu?.corePercents || [],
-    presentation.coreRows,
-    false
+    presentation.coreRows
   )
   const cpuProcessRows = resolveMonitorVisibleRows(
     cpuProcessesSorted,
-    presentation.cpuProcessRows,
-    false
+    presentation.cpuProcessRows
   )
   const memoryProcessRows = resolveMonitorVisibleRows(
     memoryProcessesSorted,
-    presentation.memoryProcessRows,
-    false
+    presentation.memoryProcessRows
   )
   const interfaceRows = resolveMonitorVisibleRows(
     networkEntries,
-    presentation.interfaceRows,
-    false
+    presentation.interfaceRows
   )
   const socketRows = resolveMonitorVisibleRows(
     socketEntries,
-    presentation.socketRows,
-    false
+    presentation.socketRows
   )
   const ultraSocketRows = resolveMonitorVisibleRows(
     socketEntries,
-    presentation.mode === 'compact-horizontal' ? 2 : 1,
-    false
+    presentation.mode === 'compact-horizontal' ? 2 : 1
   )
   const diskRows = resolveMonitorVisibleRows(
     diskEntries,
-    presentation.diskRows,
-    false
+    presentation.diskRows
   )
   const gpuRows = resolveMonitorVisibleRows(
     gpuEntries,
-    presentation.gpuRows,
-    false
+    presentation.gpuRows
   )
 
-  React.useEffect(() => {
-    if (!detailSectionId) {
-      return
-    }
+  const openDetail = (request: MonitorDetailRequest, entryKey: string) => {
+    overviewScrollTopRef.current = scrollContainerRef.current?.scrollTop || 0
+    pendingFocusRef.current = { target: 'detail' }
+    setDetailRequest({ ...request, entryKey })
+  }
 
-    const detailStillAvailable =
-      (detailSectionId === 'cpu-cores' && cpuCoreRows.hasOverflow) ||
-      (detailSectionId === 'cpu-processes' && cpuProcessRows.hasOverflow) ||
-      (detailSectionId === 'memory-processes' && memoryProcessRows.hasOverflow) ||
-      (detailSectionId === 'network-interfaces' && interfaceRows.hasOverflow) ||
-      (detailSectionId === 'network-sockets' && socketRows.hasOverflow) ||
-      (detailSectionId === 'storage-disks' && diskRows.hasOverflow) ||
-      (detailSectionId === 'gpu-devices' && gpuRows.hasOverflow)
+  const closeDetail = React.useCallback(() => {
+    pendingFocusRef.current = detailRequest
+      ? { target: 'overview', entryKey: detailRequest.entryKey }
+      : null
+    setDetailRequest(null)
+  }, [detailRequest])
 
-    if (!detailStillAvailable) {
-      setDetailSectionId(null)
-    }
-  }, [
-    detailSectionId,
-    cpuCoreRows.hasOverflow,
-    cpuProcessRows.hasOverflow,
-    memoryProcessRows.hasOverflow,
-    interfaceRows.hasOverflow,
-    socketRows.hasOverflow,
-    diskRows.hasOverflow,
-    gpuRows.hasOverflow,
-  ])
+  const isSourceAvailable = isReady && Boolean(snapshot)
 
-  React.useEffect(() => {
-    if (!detailSectionId) {
-      return
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setDetailSectionId(null)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [detailSectionId])
-
-  React.useEffect(() => {
-    if (!detailSectionId) {
-      return
-    }
-    const detailDock = detailDockRef.current
-    if (!detailDock) {
-      return
-    }
-    const frame = window.requestAnimationFrame(() => {
-      detailDock.scrollIntoView({
-        block: 'nearest',
-        behavior: 'smooth',
-      })
+  // Focus follows only the user's own navigation: opening the detail focuses its back
+  // button; going back restores the reading position and the control the user came from.
+  // If the overview cannot render yet, focus waits on the status message and the request is
+  // kept until the overview appears, unless the user has moved focus elsewhere meanwhile.
+  React.useLayoutEffect(() => {
+    const request = pendingFocusRef.current
+    const active = document.activeElement
+    const step = resolveMonitorNavigationFocusStep({
+      request,
+      detailOpen: Boolean(detailRequest),
+      overviewRendered: !detailRequest && isSourceAvailable,
+      focusIsFree:
+        !active ||
+        active === document.body ||
+        Boolean(scrollContainerRef.current?.contains(active)),
     })
-    return () => {
-      window.cancelAnimationFrame(frame)
+    if (step === 'wait') {
+      return
     }
-  }, [detailSectionId])
+    if (step === 'hold-on-status') {
+      statusRef.current?.focus({ preventScroll: true })
+      return
+    }
+    pendingFocusRef.current = null
+    if (step === 'focus-detail') {
+      detailBackButtonRef.current?.focus({ preventScroll: true })
+      return
+    }
+    if (step !== 'restore-overview' || request?.target !== 'overview') {
+      return
+    }
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = overviewScrollTopRef.current
+    }
+    const entry = overviewRef.current?.querySelector<HTMLElement>(
+      `[data-monitor-detail-entry="${request.entryKey}"]`
+    )
+    ;(entry || overviewRef.current)?.focus({ preventScroll: true })
+  }, [detailRequest, isSourceAvailable, scrollContainerRef])
 
-  if (!isReady) {
-    const waitingMessage =
-      runtimeState === 'exited'
-        ? `${terminalTitle} runtime exited.`
-        : `Waiting for ${terminalTitle} runtime...`
+  const renderDetailEntry = (
+    visibility: MonitorVisibleCollection,
+    request: MonitorDetailRequest
+  ) => {
+    const entryKey = request.sortKey ? `${request.resourceId}:${request.sortKey}` : request.resourceId
+    const coverage = getMonitorDetailCoverage(request.resourceId)
+    const resourceLabel = labels.resources[request.resourceId]
     return (
-      <div className="monitor-loading">
-        <Activity size={16} className="monitor-loading-spinner" />
-        <span>{waitingMessage}</span>
-      </div>
+      <MonitorDetailEntry
+        visibility={visibility}
+        entryKey={entryKey}
+        label={labels.openDetail}
+        title={
+          coverage === 'complete'
+            ? labels.openDetailTitle(resourceLabel, visibility.totalCount)
+            : labels.coverage[coverage].openDetail(resourceLabel, visibility.totalCount)
+        }
+        onOpen={() => openDetail(request, entryKey)}
+      />
     )
   }
 
-  if (!snapshot && lastError) {
+
+  const unavailableContent = !isReady ? (
+    <MonitorStatusMessage
+      focusRef={statusRef}
+      message={
+        runtimeState === 'exited'
+          ? labels.status.runtimeExited(terminalTitle)
+          : labels.status.waitingForRuntime(terminalTitle)
+      }
+    />
+  ) : !snapshot ? (
+    <MonitorStatusMessage
+      focusRef={statusRef}
+      message={lastError || labels.status.collectingMetrics(terminalTitle)}
+      isError={Boolean(lastError)}
+    />
+  ) : null
+
+  // The detail view stays mounted through runtime and collection gaps so the user's
+  // resource, sort and filter survive; it shows the status in place of its rows.
+  if (detailRequest) {
     return (
-      <div className="monitor-error">
-        <AlertTriangle size={16} />
-        <span className="monitor-error-text">{lastError}</span>
-      </div>
+      <MonitorDetailView
+        snapshot={snapshot}
+        lastError={lastError}
+        unavailableContent={unavailableContent}
+        request={detailRequest}
+        width={availableWidth}
+        height={availableHeight}
+        labels={labels}
+        backButtonRef={detailBackButtonRef}
+        onBack={closeDetail}
+      />
     )
   }
 
-  if (!snapshot) {
-    return (
-      <div className="monitor-loading">
-        <Activity size={16} className="monitor-loading-spinner" />
-        <span>Collecting {terminalTitle} metrics...</span>
-      </div>
-    )
+  if (unavailableContent || !snapshot) {
+    return unavailableContent
   }
 
   const useCompactCards = presentation.mode !== 'standard'
@@ -1031,9 +557,9 @@ const MonitorTabView: React.FC<{
   const visibleSockets = socketRows.rows
   const visibleDisks = diskRows.rows
   const visibleGpus = gpuRows.rows
-  const compactGpuRows = visibleGpus.map((gpu: GpuEntry, index: number) => ({
-    id: `compact-gpu-${index}`,
-    label: gpu.name || `GPU ${index + 1}`,
+  const compactGpuRows = visibleGpus.map((gpu: MonitorGpuEntry) => ({
+    id: `compact-gpu-${gpu.position}`,
+    label: resolveGpuDisplayName(gpu),
     detail: [formatGpuMemoryFootprint(gpu), formatGpuSupplemental(gpu)]
       .filter(Boolean)
       .join(' · '),
@@ -1091,12 +617,7 @@ const MonitorTabView: React.FC<{
       value: formatPercent(snapshot.memory.usagePercent),
       detail: `${formatBytes(snapshot.memory.usedBytes)} / ${formatBytes(snapshot.memory.totalBytes)}`,
       percent: snapshot.memory.usagePercent,
-      tone:
-        snapshot.memory.usagePercent >= 85
-          ? 'danger'
-          : snapshot.memory.usagePercent >= 70
-            ? 'warn'
-            : 'default',
+      tone: resolveUsageTone(snapshot.memory.usagePercent),
     })
   }
 
@@ -1118,12 +639,7 @@ const MonitorTabView: React.FC<{
       value: formatPercent(primaryDisk.usagePercent),
       detail: `${primaryDisk.mountPoint} · ${formatBytes(primaryDisk.usedBytes)}`,
       percent: primaryDisk.usagePercent,
-      tone:
-        primaryDisk.usagePercent >= 85
-          ? 'danger'
-          : primaryDisk.usagePercent >= 70
-            ? 'warn'
-            : 'default',
+      tone: resolveUsageTone(primaryDisk.usagePercent),
     })
   }
 
@@ -1161,7 +677,7 @@ const MonitorTabView: React.FC<{
       id: 'gpu',
       label: 'GPU',
       value: formatPercent(leadGpu.utilizationPercent),
-      detail: leadGpu.name || 'accelerator',
+      detail: resolveGpuDisplayName(leadGpu),
       percent: leadGpu.utilizationPercent || 0,
       tone: 'warn',
     })
@@ -1177,7 +693,7 @@ const MonitorTabView: React.FC<{
       id: 'proc',
       label: 'PROC',
       value: leadProcess
-        ? `${leadProcess.name} ${formatPercent(leadProcess.cpuPercent)}`
+        ? `${resolveProcessDisplayName(leadProcess)} ${formatPercent(leadProcess.cpuPercent)}`
         : `${snapshot.processes?.length || 0} total`,
     },
     {
@@ -1213,35 +729,9 @@ const MonitorTabView: React.FC<{
     })
   }
 
-  const cpuCardActive =
-    detailSectionId === 'cpu-cores' || detailSectionId === 'cpu-processes'
-  const memoryCardActive = detailSectionId === 'memory-processes'
-  const networkCardActive =
-    detailSectionId === 'network-interfaces' || detailSectionId === 'network-sockets'
-  const storageCardActive = detailSectionId === 'storage-disks'
-  const gpuCardActive = detailSectionId === 'gpu-devices'
-  const detailDock = detailSectionId ? (
-    <div ref={detailDockRef} className="monitor-detail-wrap">
-      <MonitorDetailDock
-        sectionId={detailSectionId}
-        availableWidth={availableWidth}
-        maxBodyHeight={detailBodyMaxHeight}
-        onClose={() => setDetailSectionId(null)}
-        cpuCorePercents={snapshot.cpu?.corePercents || []}
-        cpuProcesses={cpuProcessesSorted}
-        memoryProcesses={memoryProcessesSorted}
-        networkEntries={networkEntries}
-        totals={totals}
-        socketEntries={socketEntries}
-        diskEntries={diskEntries}
-        gpuEntries={gpuEntries}
-      />
-    </div>
-  ) : null
-
   const compactDetailGrid = (
     <div className="monitor-compact-grid">
-      <section className={cpuCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+      <section className="monitor-card">
         <div className="monitor-card-header">
           <div className="monitor-card-title">
             <Cpu size={14} />
@@ -1255,17 +745,12 @@ const MonitorTabView: React.FC<{
               <CompactList
                 rows={topCpuProcesses.map((process: ProcessEntry) => ({
                   id: `compact-proc-${process.pid}`,
-                  label: process.name,
+                  label: resolveProcessDisplayName(process),
                   detail: `PID ${process.pid}${process.user ? ` · ${process.user}` : ''}`,
                   value: `${formatPercent(process.cpuPercent)} · ${formatBytes(process.memoryBytes)}`,
                 }))}
               />
-              <SectionOverflowControl
-                visibility={cpuProcessRows}
-                itemLabel="processes"
-                active={detailSectionId === 'cpu-processes'}
-                onToggle={() => toggleDetailSection('cpu-processes')}
-              />
+              {renderDetailEntry(cpuProcessRows, { resourceId: 'processes', sortKey: 'cpu' })}
             </>
           ) : (
             <div className="monitor-card-empty">No process data.</div>
@@ -1273,7 +758,7 @@ const MonitorTabView: React.FC<{
         </div>
       </section>
 
-      <section className={networkCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+      <section className="monitor-card">
         <div className="monitor-card-header">
           <div className="monitor-card-title">
             <Network size={14} />
@@ -1298,12 +783,7 @@ const MonitorTabView: React.FC<{
                   value: `↓ ${formatBytesPerSec(entry.rxBytesPerSec)} · ↑ ${formatBytesPerSec(entry.txBytesPerSec)}`,
                 }))}
               />
-              <SectionOverflowControl
-                visibility={interfaceRows}
-                itemLabel="interfaces"
-                active={detailSectionId === 'network-interfaces'}
-                onToggle={() => toggleDetailSection('network-interfaces')}
-              />
+              {renderDetailEntry(interfaceRows, { resourceId: 'interfaces' })}
             </>
           ) : (
             <div className="monitor-card-empty">No interface data.</div>
@@ -1330,18 +810,13 @@ const MonitorTabView: React.FC<{
                   tone: entry.isListening ? 'rx' : 'default',
                 }))}
               />
-              <SectionOverflowControl
-                visibility={ultraSocketRows}
-                itemLabel="sockets"
-                active={detailSectionId === 'network-sockets'}
-                onToggle={() => toggleDetailSection('network-sockets')}
-              />
+              {renderDetailEntry(ultraSocketRows, { resourceId: 'sockets' })}
             </div>
           )}
         </div>
       </section>
 
-      <section className={storageCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+      <section className="monitor-card">
         <div className="monitor-card-header">
           <div className="monitor-card-title">
             <HardDrive size={14} />
@@ -1362,12 +837,7 @@ const MonitorTabView: React.FC<{
                   value: `${formatPercent(disk.usagePercent)} · ${formatBytes(disk.usedBytes)} / ${formatBytes(disk.totalBytes)}`,
                 }))}
               />
-              <SectionOverflowControl
-                visibility={diskRows}
-                itemLabel="disks"
-                active={detailSectionId === 'storage-disks'}
-                onToggle={() => toggleDetailSection('storage-disks')}
-              />
+              {renderDetailEntry(diskRows, { resourceId: 'disks' })}
             </>
           ) : (
             <div className="monitor-card-empty">No disk data.</div>
@@ -1376,7 +846,7 @@ const MonitorTabView: React.FC<{
       </section>
 
       {gpuRows.totalCount > 0 && (
-        <section className={gpuCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+        <section className="monitor-card">
           <div className="monitor-card-header">
             <div className="monitor-card-title">
               <Gauge size={14} />
@@ -1386,12 +856,7 @@ const MonitorTabView: React.FC<{
           </div>
           <div className="monitor-card-body">
             <CompactList rows={compactGpuRows} />
-            <SectionOverflowControl
-              visibility={gpuRows}
-              itemLabel="gpus"
-              active={detailSectionId === 'gpu-devices'}
-              onToggle={() => toggleDetailSection('gpu-devices')}
-            />
+            {renderDetailEntry(gpuRows, { resourceId: 'gpus' })}
           </div>
         </section>
       )}
@@ -1401,8 +866,10 @@ const MonitorTabView: React.FC<{
   if (isUltraCompact) {
     return (
       <div
+        ref={overviewRef}
         className={`monitor-content layout-${presentation.mode} monitor-content-ultra`}
         data-monitor-presentation={presentation.mode}
+        tabIndex={-1}
       >
         <div className={`monitor-compact-strip-head ${isUltraHorizontal ? 'is-horizontal' : 'is-vertical'}`}>
           <div className="monitor-compact-strip-identity">
@@ -1450,7 +917,6 @@ const MonitorTabView: React.FC<{
                 />
               ))}
             </div>
-            {detailDock}
             {compactDetailGrid}
           </>
         ) : (
@@ -1478,13 +944,7 @@ const MonitorTabView: React.FC<{
                   value={`${formatBytes(snapshot.memory.usedBytes)} / ${formatBytes(snapshot.memory.totalBytes)}`}
                   detail={`used ${formatPercent(snapshot.memory.usagePercent)} · avail ${formatBytes(snapshot.memory.availableBytes)}`}
                   percent={snapshot.memory.usagePercent}
-                  tone={
-                    snapshot.memory.usagePercent >= 85
-                      ? 'danger'
-                      : snapshot.memory.usagePercent >= 70
-                        ? 'warn'
-                        : 'default'
-                  }
+                  tone={resolveUsageTone(snapshot.memory.usagePercent)}
                 />
               )}
               {snapshot.memory?.swap && snapshot.memory.swap.totalBytes > 0 && swapUsagePercent !== undefined && (
@@ -1502,11 +962,10 @@ const MonitorTabView: React.FC<{
                   value={`${formatBytes(primaryDisk.usedBytes)} / ${formatBytes(primaryDisk.totalBytes)}`}
                   detail={`${primaryDisk.mountPoint} · ${formatPercent(primaryDisk.usagePercent)}`}
                   percent={primaryDisk.usagePercent}
-                  tone={primaryDisk.usagePercent >= 85 ? 'danger' : primaryDisk.usagePercent >= 70 ? 'warn' : 'default'}
+                  tone={resolveUsageTone(primaryDisk.usagePercent)}
                 />
               )}
             </div>
-            {detailDock}
             {compactDetailGrid}
           </>
         )}
@@ -1516,8 +975,10 @@ const MonitorTabView: React.FC<{
 
   return (
     <div
+      ref={overviewRef}
       className={`monitor-content layout-${presentation.mode}`}
       data-monitor-presentation={presentation.mode}
+      tabIndex={-1}
     >
       <div className="monitor-hud">
         <div className="monitor-hud-main">
@@ -1631,11 +1092,10 @@ const MonitorTabView: React.FC<{
         </div>
       </div>
 
-      {detailDock}
 
       <div className="monitor-grid">
         {snapshot.cpu ? (
-          <section className={cpuCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+          <section className="monitor-card">
             <div className="monitor-card-header">
               <div className="monitor-card-title">
                 <Cpu size={14} />
@@ -1701,12 +1161,7 @@ const MonitorTabView: React.FC<{
                         </div>
                       ))}
                     </div>
-                    <SectionOverflowControl
-                      visibility={cpuCoreRows}
-                      itemLabel="cpu cores"
-                      active={detailSectionId === 'cpu-cores'}
-                      onToggle={() => toggleDetailSection('cpu-cores')}
-                    />
+                    {renderDetailEntry(cpuCoreRows, { resourceId: 'cores' })}
                   </>
                 ) : (
                   <div className="monitor-card-empty">Per-core data is unavailable for this target.</div>
@@ -1717,17 +1172,12 @@ const MonitorTabView: React.FC<{
                     <CompactList
                       rows={topCpuProcesses.map((process: ProcessEntry) => ({
                         id: `cpu-proc-${process.pid}`,
-                        label: process.name,
+                        label: resolveProcessDisplayName(process),
                         detail: `PID ${process.pid}${process.user ? ` · ${process.user}` : ''}`,
                         value: `${formatPercent(process.cpuPercent)} · ${formatBytes(process.memoryBytes)}`,
                       }))}
                     />
-                    <SectionOverflowControl
-                      visibility={cpuProcessRows}
-                      itemLabel="processes"
-                      active={detailSectionId === 'cpu-processes'}
-                      onToggle={() => toggleDetailSection('cpu-processes')}
-                    />
+                    {renderDetailEntry(cpuProcessRows, { resourceId: 'processes', sortKey: 'cpu' })}
                   </>
                 ) : (
                   <>
@@ -1752,12 +1202,7 @@ const MonitorTabView: React.FC<{
                         </div>
                       ))}
                     </div>
-                    <SectionOverflowControl
-                      visibility={cpuProcessRows}
-                      itemLabel="processes"
-                      active={detailSectionId === 'cpu-processes'}
-                      onToggle={() => toggleDetailSection('cpu-processes')}
-                    />
+                    {renderDetailEntry(cpuProcessRows, { resourceId: 'processes', sortKey: 'cpu' })}
                   </>
                 )
               ) : (
@@ -1770,7 +1215,7 @@ const MonitorTabView: React.FC<{
         )}
 
         {snapshot.memory ? (
-          <section className={memoryCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+          <section className="monitor-card">
             <div className="monitor-card-header">
               <div className="monitor-card-title">
                 <MemoryStick size={14} />
@@ -1794,7 +1239,7 @@ const MonitorTabView: React.FC<{
                   label="USED"
                   value={formatBytes(snapshot.memory.usedBytes)}
                   percent={snapshot.memory.usagePercent}
-                  tone={snapshot.memory.usagePercent >= 85 ? 'danger' : snapshot.memory.usagePercent >= 70 ? 'warn' : 'default'}
+                  tone={resolveUsageTone(snapshot.memory.usagePercent)}
                 />
                 <InlineMeter
                   label="AVAILABLE"
@@ -1836,17 +1281,12 @@ const MonitorTabView: React.FC<{
                     <CompactList
                       rows={topMemoryProcesses.map((process: ProcessEntry) => ({
                         id: `mem-proc-${process.pid}`,
-                        label: process.name,
+                        label: resolveProcessDisplayName(process),
                         detail: `PID ${process.pid}${process.user ? ` · ${process.user}` : ''}`,
                         value: `${formatBytes(process.memoryBytes)} · ${formatPercent(process.cpuPercent)}`,
                       }))}
                     />
-                    <SectionOverflowControl
-                      visibility={memoryProcessRows}
-                      itemLabel="processes"
-                      active={detailSectionId === 'memory-processes'}
-                      onToggle={() => toggleDetailSection('memory-processes')}
-                    />
+                    {renderDetailEntry(memoryProcessRows, { resourceId: 'processes', sortKey: 'memory' })}
                   </>
                 ) : (
                   <>
@@ -1871,12 +1311,7 @@ const MonitorTabView: React.FC<{
                         </div>
                       ))}
                     </div>
-                    <SectionOverflowControl
-                      visibility={memoryProcessRows}
-                      itemLabel="processes"
-                      active={detailSectionId === 'memory-processes'}
-                      onToggle={() => toggleDetailSection('memory-processes')}
-                    />
+                    {renderDetailEntry(memoryProcessRows, { resourceId: 'processes', sortKey: 'memory' })}
                   </>
                 )
               ) : (
@@ -1888,7 +1323,7 @@ const MonitorTabView: React.FC<{
           <EmptyCard title="Memory" body="No memory data." icon={<MemoryStick size={14} />} />
         )}
 
-        <section className={networkCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+        <section className="monitor-card">
           <div className="monitor-card-header">
             <div className="monitor-card-title">
               <Network size={14} />
@@ -1956,12 +1391,7 @@ const MonitorTabView: React.FC<{
                         }
                       })}
                     />
-                      <SectionOverflowControl
-                        visibility={interfaceRows}
-                        itemLabel="interfaces"
-                        active={detailSectionId === 'network-interfaces'}
-                        onToggle={() => toggleDetailSection('network-interfaces')}
-                      />
+                      {renderDetailEntry(interfaceRows, { resourceId: 'interfaces' })}
                     </>
                   ) : (
                     <>
@@ -1996,12 +1426,7 @@ const MonitorTabView: React.FC<{
                           )
                         })}
                       </div>
-                      <SectionOverflowControl
-                        visibility={interfaceRows}
-                        itemLabel="interfaces"
-                        active={detailSectionId === 'network-interfaces'}
-                        onToggle={() => toggleDetailSection('network-interfaces')}
-                      />
+                      {renderDetailEntry(interfaceRows, { resourceId: 'interfaces' })}
                     </>
                   )}
                 </>
@@ -2020,12 +1445,7 @@ const MonitorTabView: React.FC<{
                       tone: entry.isListening ? 'rx' : 'default',
                     }))}
                   />
-                  <SectionOverflowControl
-                    visibility={socketRows}
-                    itemLabel="sockets"
-                    active={detailSectionId === 'network-sockets'}
-                    onToggle={() => toggleDetailSection('network-sockets')}
-                  />
+                  {renderDetailEntry(socketRows, { resourceId: 'sockets' })}
                 </>
               ) : (
                 <>
@@ -2056,12 +1476,7 @@ const MonitorTabView: React.FC<{
                       </div>
                     ))}
                   </div>
-                  <SectionOverflowControl
-                    visibility={socketRows}
-                    itemLabel="sockets"
-                    active={detailSectionId === 'network-sockets'}
-                    onToggle={() => toggleDetailSection('network-sockets')}
-                  />
+                  {renderDetailEntry(socketRows, { resourceId: 'sockets' })}
                 </>
               )
             ) : (
@@ -2070,7 +1485,7 @@ const MonitorTabView: React.FC<{
           </div>
         </section>
 
-        <section className={storageCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+        <section className="monitor-card">
           <div className="monitor-card-header">
             <div className="monitor-card-title">
               <HardDrive size={14} />
@@ -2090,12 +1505,7 @@ const MonitorTabView: React.FC<{
                       value: `${formatBytes(disk.usedBytes)} / ${formatBytes(disk.totalBytes)} · ${formatPercent(disk.usagePercent)}`,
                     }))}
                   />
-                  <SectionOverflowControl
-                    visibility={diskRows}
-                    itemLabel="disks"
-                    active={detailSectionId === 'storage-disks'}
-                    onToggle={() => toggleDetailSection('storage-disks')}
-                  />
+                  {renderDetailEntry(diskRows, { resourceId: 'disks' })}
                 </>
               ) : (
                 <>
@@ -2124,12 +1534,7 @@ const MonitorTabView: React.FC<{
                       </div>
                     ))}
                   </div>
-                  <SectionOverflowControl
-                    visibility={diskRows}
-                    itemLabel="disks"
-                    active={detailSectionId === 'storage-disks'}
-                    onToggle={() => toggleDetailSection('storage-disks')}
-                  />
+                  {renderDetailEntry(diskRows, { resourceId: 'disks' })}
                 </>
               )
             ) : (
@@ -2139,7 +1544,7 @@ const MonitorTabView: React.FC<{
         </section>
 
         {gpuRows.totalCount > 0 && (
-          <section className={gpuCardActive ? 'monitor-card is-detail-source' : 'monitor-card'}>
+          <section className="monitor-card">
             <div className="monitor-card-header">
               <div className="monitor-card-title">
                 <Gauge size={14} />
@@ -2151,24 +1556,19 @@ const MonitorTabView: React.FC<{
               {useCompactCards ? (
                 <>
                   <CompactList rows={compactGpuRows} />
-                  <SectionOverflowControl
-                    visibility={gpuRows}
-                    itemLabel="gpus"
-                    active={detailSectionId === 'gpu-devices'}
-                    onToggle={() => toggleDetailSection('gpu-devices')}
-                  />
+                  {renderDetailEntry(gpuRows, { resourceId: 'gpus' })}
                 </>
               ) : (
                 <>
                   <div className="monitor-disk-list">
-                    {visibleGpus.map((gpu: GpuEntry, index: number) => {
+                    {visibleGpus.map((gpu: MonitorGpuEntry) => {
                       const memoryUsagePercent = resolveGpuMemoryUsagePercent(gpu)
                       const powerUsagePercent = resolveGpuPowerUsagePercent(gpu)
                       return (
-                        <div key={`gpu-${index}`} className="monitor-disk-row">
+                        <div key={`gpu-${gpu.position}`} className="monitor-disk-row">
                           <div className="monitor-disk-row-head">
                             <span className="monitor-disk-name">
-                              {gpu.name || `GPU ${index + 1}`}
+                              {resolveGpuDisplayName(gpu)}
                             </span>
                             <span className="monitor-disk-meta">
                               {formatPercent(gpu.utilizationPercent)}
@@ -2219,12 +1619,7 @@ const MonitorTabView: React.FC<{
                       )
                     })}
                   </div>
-                  <SectionOverflowControl
-                    visibility={gpuRows}
-                    itemLabel="gpus"
-                    active={detailSectionId === 'gpu-devices'}
-                    onToggle={() => toggleDetailSection('gpu-devices')}
-                  />
+                  {renderDetailEntry(gpuRows, { resourceId: 'gpus' })}
                 </>
               )}
             </div>
@@ -2448,6 +1843,7 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
               runtimeState={activeTab.runtimeState}
               availableWidth={panelBodySize.width}
               availableHeight={panelBodySize.height}
+              scrollContainerRef={panelBodyRef}
             />
           ) : (
             <div className="monitor-paused-state">

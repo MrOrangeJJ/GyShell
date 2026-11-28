@@ -3,9 +3,8 @@ import type { FontWeight, Terminal } from "@xterm/xterm";
 import type { AppSettings } from "../../lib/ipcTypes";
 
 /**
- * One source for the terminal's font: the xterm runtime (Classic and the
- * Block view's docked prompt) and the Block view's own rows both read it, so
- * a block reads exactly like the prompt below it.
+ * One source for the terminal's font: the xterm runtime and the Block view's
+ * rows both read it, so a block reads exactly like the terminal.
  */
 export interface TerminalFontOptions {
   fontFamily: string;

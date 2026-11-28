@@ -1011,6 +1011,9 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
                     showAssistantGroupCopy={item.showAssistantGroupCopy}
                     assistantGroupMessageIds={item.assistantGroupMessageIds}
                     assistantGroupBranchMessageId={item.assistantGroupBranchMessageId}
+                    assistantGroupBranchBlockedByRunningCommand={
+                      item.assistantGroupBranchBlockedByRunningCommand
+                    }
                     seamlessGroupMessageIds={item.seamlessGroupMessageIds}
                     bannerUiState={bannerUiStateByKey[bannerUiStateKey]}
                     onBannerUiStateChange={(patch) =>
@@ -1060,6 +1063,9 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
                     showAssistantGroupCopy={item.showAssistantGroupCopy}
                     assistantGroupMessageIds={item.assistantGroupMessageIds}
                     assistantGroupBranchMessageId={item.assistantGroupBranchMessageId}
+                    assistantGroupBranchBlockedByRunningCommand={
+                      item.assistantGroupBranchBlockedByRunningCommand
+                    }
                     seamlessGroupMessageIds={item.seamlessGroupMessageIds}
                     bannerUiState={bannerUiStateByKey[bannerUiStateKey]}
                     onBannerUiStateChange={(patch) =>

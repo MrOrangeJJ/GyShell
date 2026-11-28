@@ -7215,8 +7215,12 @@ export class AgentService_v2 {
     if (this.deletedSessionIds.has(sessionId)) {
       throw new Error(`Chat ${sessionId} was deleted, so it was not renamed.`);
     }
+    // A rename is not chat activity: a UI history first created by it starts at
+    // the transcript's time, so the chat keeps its place in recency order.
+    const transcriptUpdatedAt =
+      this.chatHistoryService.getSessionSummary(sessionId)?.updatedAt;
     this.chatHistoryService.renameSession(sessionId, newTitle);
-    this.uiHistoryService.renameSession(sessionId, newTitle);
+    this.uiHistoryService.renameSession(sessionId, newTitle, transcriptUpdatedAt);
   }
 
   /** The stored session through the redaction projection (the backend part of exportHistory). */
@@ -7642,14 +7646,19 @@ export class AgentService_v2 {
       uiSessions.map((session) => [session.id, session] as const),
     );
 
-    return backendSessions.map((backend) => {
-      const ui = uiById.get(backend.id);
-      return {
-        ...backend,
-        title: ui?.title || backend.title,
-        messagesCount: ui?.messagesCount || 0,
-        lastMessagePreview: ui?.lastMessagePreview || "",
-      };
-    });
+    return backendSessions
+      .map((backend) => {
+        const ui = uiById.get(backend.id);
+        return {
+          ...backend,
+          title: ui?.title || backend.title,
+          // Chat activity (user messages, rollbacks), which every chat list sorts
+          // by; the transcript's own time also moves with each agent save.
+          updatedAt: ui?.updatedAt ?? backend.updatedAt,
+          messagesCount: ui?.messagesCount || 0,
+          lastMessagePreview: ui?.lastMessagePreview || "",
+        };
+      })
+      .sort((left, right) => right.updatedAt - left.updatedAt);
   }
 }

@@ -361,7 +361,7 @@ export const zh = {
       lineHeight: "设置终端行与行之间的间距倍数。",
       scrollback: "终端在内存中保留的历史行数。超过此限制的旧输出将被丢弃。",
       terminalViewMode:
-        "终端标签页的显示方式。也可在终端底栏切换；上次的选择在重启后保留。\n- 经典：原生终端。\n- 块：每条命令及其输出显示为一个块，实时提示符位于下方。",
+        "终端标签页的显示方式。也可在终端底栏切换；上次的选择在重启后保留。\n- 经典：原生终端。\n- 块：以只读块的形式列出每条命令及其输出；需要输入时请切换到经典视图。",
       saveTerminalHistory:
         "跨应用重启保存终端输出、Activity 元数据和 Agent 命令记录。关闭后会删除之前保存的终端历史。",
       copyOnSelect:
@@ -505,10 +505,13 @@ export const zh = {
       outputRows: (count: number) => `${count} 行`,
       noOutput: "没有记录到输出",
       emptyTitle: "暂无命令历史",
-      emptyDescription: "Agent 执行或在下方提示符中输入的命令会显示在这里。",
+      emptyDescription: "Agent 执行或在经典视图中输入的命令会显示在这里。",
       emptyConnecting: "会话连接成功后，命令会显示在这里。",
       emptyDisconnected: "会话已断开，重新连接后即可执行命令。",
       blockHint: "点击展开 · ↑↓ 切换 · Esc 关闭",
+      readOnlyHint: "只读 · 在经典视图中输入",
+      latestOutput: "终端最新输出",
+      answerInClassic: "切换到经典视图作答",
     },
     divider: {
       title: "会话已恢复",
@@ -695,6 +698,13 @@ export const zh = {
       cancel: "取消",
       failed: "回撤未执行，没有删除任何消息。会话内容可能已变化，请重试。",
     },
+    turnActions: {
+      copy: "复制助手消息组",
+      branch: "从此处分支",
+      branchWhileRunning: "该会话运行结束后即可分支",
+      branchWhileCommandRuns: "该会话中仍在运行的命令结束后即可分支",
+      copyCode: "复制代码",
+    },
     queue: {
       modeQueue: "队列",
       modeNormal: "普通",
@@ -702,6 +712,63 @@ export const zh = {
       editConfirmMessage: "当前输入框已有内容，继续会覆盖它。是否继续？",
       editConfirm: "覆盖并编辑",
       editCancel: "取消",
+    },
+  },
+  monitor: {
+    overview: "概览",
+    backToOverview: "返回概览",
+    openDetail: "详情",
+    openDetailTitle: (resource: string, total: number) =>
+      `查看全部 ${total} 项${resource}`,
+    resourceSwitcher: "资源",
+    resources: {
+      processes: "进程",
+      cores: "CPU 核心",
+      interfaces: "网络接口",
+      sockets: "套接字",
+      disks: "存储",
+      gpus: "GPU",
+    },
+    filter: "筛选",
+    filterPlaceholder: (resource: string) => `筛选${resource}`,
+    clearFilter: "清除筛选",
+    sortBy: "排序",
+    sortOrder: {
+      textAsc: "A→Z",
+      textDesc: "Z→A",
+      numberAsc: "从低到高",
+      numberDesc: "从高到低",
+    },
+    sortCurrent: (column: string, order: string) => `当前按 ${column} ${order} 排序`,
+    sortAction: (column: string, order: string) => `按 ${column} ${order} 排序`,
+    rowCount: (shown: number, total: number) =>
+      shown === total ? `共 ${total} 行` : `${shown} / ${total} 行`,
+    coverage: {
+      busiestByCpu: {
+        count: (shown: number, total: number) =>
+          shown === total
+            ? `CPU 占用最高的 ${total} 个`
+            : `CPU 占用最高的 ${total} 个中的 ${shown} 个`,
+        openDetail: (resource: string, total: number) =>
+          `查看 CPU 占用最高的 ${total} 项${resource}`,
+      },
+      listenersFirst: {
+        count: (shown: number, total: number) =>
+          shown === total ? `监听优先的前 ${total} 个` : `监听优先的前 ${total} 个中的 ${shown} 个`,
+        openDetail: (resource: string, total: number) => `查看监听优先的前 ${total} 项${resource}`,
+      },
+    },
+    emptyResource: (resource: string) => `该目标未上报${resource}数据。`,
+    noMatches: "没有符合筛选条件的行。",
+    rowText: {
+      idle: "空闲",
+      trafficShare: (percent: string) => `占流量 ${percent}`,
+      sharedMemory: (amount: string) => `共享 ${amount}`,
+    },
+    status: {
+      runtimeExited: (source: string) => `${source} 运行时已退出。`,
+      waitingForRuntime: (source: string) => `正在等待 ${source} 运行时…`,
+      collectingMetrics: (source: string) => `正在采集 ${source} 指标…`,
     },
   },
   layout: {

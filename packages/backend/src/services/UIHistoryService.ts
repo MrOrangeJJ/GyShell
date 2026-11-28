@@ -3,6 +3,7 @@ import {
   extractCommandOutputDisplayText,
   parseCommandOutputContractV1,
   readOpaqueNonBlankWellFormedString,
+  resolveChatSessionActivityTime,
   type CommandOutputContractV1,
 } from "@gyshell/shared";
 import type { AgentEvent, AgentEventType } from "../types";
@@ -371,18 +372,11 @@ export class UIHistoryService {
     }
     const cacheEntry = this.sessionsCache[sessionId];
     cacheEntry.lastAccessedAt = Date.now();
-    session.updatedAt = Date.now();
 
     this.hydrateProjectedMessagesForEvent(sessionId, session, event);
     const previousMessageIds = new Set(
       session.messages.map((message) => message.id),
     );
-    const streamingMessageIdsBeforeEvent =
-      event.type === "done"
-        ? session.messages
-            .filter((message) => message.streaming)
-            .map((message) => message.id)
-        : [];
     const previousDurableCount = session.messages.filter(
       (message) => message.type !== "ask",
     ).length;
@@ -391,6 +385,15 @@ export class UIHistoryService {
       (message) => message.type !== "ask",
     ).length;
     cacheEntry.totalCount += nextDurableCount - previousDurableCount;
+    // Recency moves only with the user's own activity, by the same rule every
+    // client applies (resolveChatSessionActivityTime): streamed output of chats
+    // running side by side must not reorder them.
+    const receivedAt = Date.now();
+    for (const action of actions) {
+      session.updatedAt =
+        resolveChatSessionActivityTime(action, session.updatedAt, receivedAt) ??
+        session.updatedAt;
+    }
 
     for (const action of actions) {
       if (
@@ -417,13 +420,6 @@ export class UIHistoryService {
     }
     if (event.type === "compaction_boundary") {
       cacheEntry.requiresFullRewrite = true;
-    }
-    if (event.type === "done") {
-      // DONE settles every streaming row, not just the last row returned by
-      // stopLatestStreaming. Only those rows need an incremental write.
-      streamingMessageIdsBeforeEvent.forEach((messageId) =>
-        cacheEntry.dirtyMessageIds.add(messageId),
-      );
     }
     this.syncSessionSummary(sessionId);
     this.dirtySessions.add(sessionId);
@@ -1077,12 +1073,11 @@ export class UIHistoryService {
         }
       }
     } else if (type === "done") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      // A run ends with nothing left streaming. Every row settled here is told
+      // to clients too; otherwise rows a stopped or restarted run left
+      // streaming stay live in open windows until they reload.
+      actions.push(...this.settleAllStreaming(session, sessionId));
       actions.push({ type: "DONE", sessionId });
-      session.messages.forEach((message) => {
-        message.streaming = false;
-      });
     } else if (type === "alert") {
       const stopAction = this.stopLatestStreaming(session, sessionId);
       if (stopAction) actions.push(stopAction);
@@ -1147,12 +1142,32 @@ export class UIHistoryService {
         );
         this.dirtySessions.add(sessionId);
         actions.push({
-          type: "ROLLBACK" as any,
+          type: "ROLLBACK",
           sessionId,
           messageId: backendMessageId,
-        } as any);
+          // dates the chat's activity alike on every client
+          timestamp: Date.now(),
+        });
       }
     }
+    return actions;
+  }
+
+  private settleAllStreaming(
+    session: UIChatSession,
+    sessionId: string,
+  ): UIUpdateAction[] {
+    const actions: UIUpdateAction[] = [];
+    session.messages.forEach((message) => {
+      if (!message.streaming) return;
+      message.streaming = false;
+      actions.push({
+        type: "UPDATE_MESSAGE",
+        sessionId,
+        messageId: message.id,
+        patch: { streaming: false },
+      });
+    });
     return actions;
   }
 
@@ -1606,8 +1621,8 @@ export class UIHistoryService {
       });
       if (!message) continue;
       if (message.metadata?.decision === decision) return null;
+      // An approval is not chat activity: the chat keeps its place in recency order.
       message.metadata = { ...(message.metadata || {}), decision };
-      entry.session.updatedAt = Date.now();
       this.syncSessionSummary(sessionId);
       this.dirtySessions.add(sessionId);
       this.flush(sessionId);
@@ -1636,22 +1651,12 @@ export class UIHistoryService {
       ...(stored.message.metadata || {}),
       decision,
     };
-    const updatedAt = Date.now();
     const updateStoredMessage = (this.store as any).updateUiMessage;
     if (
       typeof updateStoredMessage !== "function" ||
-      !updateStoredMessage.call(
-        this.store,
-        storedSessionId,
-        stored.message,
-        updatedAt,
-      )
+      !updateStoredMessage.call(this.store, storedSessionId, stored.message)
     ) {
       return null;
-    }
-    const summary = this.sessionSummaryCache[storedSessionId];
-    if (summary) {
-      this.sessionSummaryCache[storedSessionId] = { ...summary, updatedAt };
     }
     return {
       type: "UPDATE_MESSAGE",
@@ -1681,13 +1686,15 @@ export class UIHistoryService {
     });
   }
 
-  renameSession(sessionId: string, newTitle: string): void {
+  /**
+   * A rename is not chat activity: an existing chat keeps its place in recency order. A chat first stored here
+   * starts at `activityAt` (the time its transcript was last active, when it has one) or now.
+   */
+  renameSession(sessionId: string, newTitle: string, activityAt?: number): void {
     sessionId = requireUiHistorySessionId(sessionId);
-    const updatedAt = Date.now();
     const session = this.getOrLoadSession(sessionId);
     if (session) {
       session.title = newTitle;
-      session.updatedAt = updatedAt;
       this.syncSessionSummary(sessionId);
       this.dirtySessions.add(sessionId);
       // a rename ends no run: an approval request a run waits on stays in the cache (it is never stored), so the page
@@ -1703,6 +1710,10 @@ export class UIHistoryService {
 
     const summary = this.sessionSummaryCache[sessionId];
     if (!summary) {
+      const updatedAt =
+        typeof activityAt === "number" && Number.isFinite(activityAt)
+          ? activityAt
+          : Date.now();
       const createdSession: UIChatSession = {
         id: sessionId,
         title: newTitle,
@@ -1713,7 +1724,7 @@ export class UIHistoryService {
         session: createdSession,
         startPosition: 0,
         totalCount: 0,
-        lastAccessedAt: updatedAt,
+        lastAccessedAt: Date.now(),
         dirtyMessageIds: new Set(),
         requiresFullRewrite: false,
       };
@@ -1725,9 +1736,8 @@ export class UIHistoryService {
     this.sessionSummaryCache[sessionId] = {
       ...summary,
       title: newTitle,
-      updatedAt,
     };
-    this.store.renameUiSession(sessionId, newTitle, updatedAt);
+    this.store.renameUiSession(sessionId, newTitle);
   }
 
   rollbackToMessage(sessionId: string, backendMessageId: string): number {

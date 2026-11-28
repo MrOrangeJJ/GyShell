@@ -81,24 +81,28 @@ runCase('compact modes tighten visible row budgets for ultra-thin layouts', () =
   }
 })
 
-runCase('resolveMonitorVisibleRows keeps collapsed sections within the row budget while reporting overflow', () => {
-  const rows = resolveMonitorVisibleRows([1, 2, 3, 4], 2, false)
-  assertEqual(rows.visibleCount, 2, 'collapsed rows should respect the presentation row budget')
-  assertEqual(rows.totalCount, 4, 'collapsed rows should preserve the full total count')
-  assertEqual(rows.hiddenCount, 2, 'collapsed rows should report the hidden count')
-  assertEqual(rows.hasOverflow, true, 'collapsed rows should report when overflow exists')
-})
-
-runCase('resolveMonitorVisibleRows returns the full dataset when the section is expanded', () => {
-  const rows = resolveMonitorVisibleRows([1, 2, 3, 4], 2, true)
-  assertEqual(rows.visibleCount, 4, 'expanded rows should reveal the full dataset')
-  assertEqual(rows.hiddenCount, 0, 'expanded rows should not report hidden items')
-  assertEqual(rows.expanded, true, 'expanded rows should preserve the expanded flag')
+runCase('resolveMonitorVisibleRows keeps sections within the row budget while reporting overflow', () => {
+  const rows = resolveMonitorVisibleRows([1, 2, 3, 4], 2)
+  assertEqual(rows.visibleCount, 2, 'rows should respect the presentation row budget')
+  assertEqual(rows.rows.join(','), '1,2', 'the first rows of the section are shown')
+  assertEqual(rows.totalCount, 4, 'rows should preserve the full total count')
+  assertEqual(rows.hasOverflow, true, 'rows should report when overflow exists')
 })
 
 runCase('resolveMonitorVisibleRows avoids false overflow when the dataset already fits', () => {
-  const rows = resolveMonitorVisibleRows([1, 2], 4, false)
+  const rows = resolveMonitorVisibleRows([1, 2], 4)
   assertEqual(rows.visibleCount, 2, 'fitting rows should keep the full dataset visible')
-  assertEqual(rows.hiddenCount, 0, 'fitting rows should not report hidden items')
   assertEqual(rows.hasOverflow, false, 'fitting rows should not report overflow')
+})
+
+runCase('resolveMonitorVisibleRows treats missing data and degenerate budgets safely', () => {
+  const missing = resolveMonitorVisibleRows(null, 3)
+  assertEqual(missing.totalCount, 0, 'missing collections have no rows')
+  assertEqual(missing.hasOverflow, false, 'missing collections never overflow')
+  const zeroBudget = resolveMonitorVisibleRows([1, 2, 3], 0)
+  assertEqual(zeroBudget.visibleCount, 1, 'a budget below one still shows one row')
+  assertEqual(zeroBudget.hasOverflow, true, 'the rest is reachable through the detail view')
+  const nanBudget = resolveMonitorVisibleRows([1, 2, 3], Number.NaN)
+  assertEqual(nanBudget.visibleCount, 3, 'an invalid budget shows the whole section')
+  assertEqual(nanBudget.hasOverflow, false, 'an invalid budget does not report overflow')
 })

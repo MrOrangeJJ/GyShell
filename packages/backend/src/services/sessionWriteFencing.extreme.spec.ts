@@ -597,7 +597,13 @@ const run = async (): Promise<void> => {
       try {
         store.saveChatSession(record("s", ["a"]));
         store.mergeChatSessionTranscript(record("s", ["a", "b"]));
+        const updatedAtBeforeRename = store.loadChatSessionHeader("s")?.updatedAt;
         store.renameChatSession("s", "Renamed", 10);
+        assert.equal(
+          store.loadChatSessionHeader("s")?.updatedAt,
+          updatedAtBeforeRename,
+          "a rename is not chat activity: the session keeps its time",
+        );
         const [first] = store.loadChatSession("s")?.messages ?? [];
         assert.equal(
           store.updateChatMessage("s", { ...first, data: { ...first.data, edited: true } }, 11),

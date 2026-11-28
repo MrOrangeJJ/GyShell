@@ -1,7 +1,7 @@
 import React from "react";
 import { observer } from "mobx-react-lite";
 import { Check, Copy, CornerUpLeft, GitBranch } from "lucide-react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { AppStore } from "../../stores/AppStore";
 import type { ChatMessage } from "../../stores/ChatStore";
@@ -18,8 +18,10 @@ import {
   SeamlessToolGroupBanner,
 } from "./ChatBanner";
 import type { ChatBannerUiState } from "./chatBannerUiState";
-import { useCopyFeedback } from "../Common/useCopyFeedback";
-import { isSeamlessGroupRunning } from "./seamlessToolPresentation";
+import {
+  copyTextToClipboard,
+  useCopyFeedback,
+} from "../Common/useCopyFeedback";
 
 interface MessageRowProps {
   store: AppStore;
@@ -35,6 +37,7 @@ interface MessageRowProps {
   showAssistantGroupCopy?: boolean;
   assistantGroupMessageIds?: string[];
   assistantGroupBranchMessageId?: string | null;
+  assistantGroupBranchBlockedByRunningCommand?: boolean;
   // Seamless mode: when set, render a grouped tool-activity banner
   seamlessGroupMessageIds?: string[];
   bannerUiState?: ChatBannerUiState;
@@ -58,6 +61,58 @@ const isCompletedWhitespaceAssistantText = (message: ChatMessage): boolean =>
   message.streaming !== true &&
   !/\S/.test(String(message.content || ""));
 
+const CodeCopyLabelContext = React.createContext("Copy code");
+
+/**
+ * A fenced code block with its copy button. Defined once at module level so
+ * every markdown re-render while a reply streams reuses the same component
+ * type: the block and its button keep their DOM nodes (hover state, a press
+ * in progress) instead of being remounted on each appended token. The copy
+ * reads the block's text when clicked, so it copies what is shown then.
+ */
+const MarkdownCodeBlock: React.FC<
+  React.ComponentPropsWithoutRef<"pre"> & ExtraProps
+> = ({ node: _node, children, ...props }) => {
+  const label = React.useContext(CodeCopyLabelContext);
+  const { copiedKey, markCopied } = useCopyFeedback();
+  const copyCode = async () => {
+    const payload = extractNodeText(children).replace(/\n$/, "");
+    if (await copyTextToClipboard(payload)) markCopied("code");
+  };
+  return (
+    <div className="markdown-pre-wrap">
+      <div className="markdown-pre-toolbar">
+        <button
+          type="button"
+          className="message-copy-btn markdown-pre-copy-btn"
+          title={label}
+          aria-label={label}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void copyCode();
+          }}
+        >
+          {copiedKey === "code" ? <Check size={12} /> : <Copy size={12} />}
+        </button>
+      </div>
+      <pre {...props}>{children}</pre>
+    </div>
+  );
+};
+
+const MarkdownLink: React.FC<
+  React.ComponentPropsWithoutRef<"a"> & ExtraProps
+> = ({ node: _node, ...props }) => (
+  <a {...props} target="_blank" rel="noopener noreferrer" />
+);
+
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
+const MARKDOWN_COMPONENTS: Components = {
+  pre: MarkdownCodeBlock,
+  a: MarkdownLink,
+};
+
 export const MessageRow: React.FC<MessageRowProps> = observer(
   ({
     store,
@@ -73,6 +128,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     showAssistantGroupCopy = false,
     assistantGroupMessageIds = [],
     assistantGroupBranchMessageId = null,
+    assistantGroupBranchBlockedByRunningCommand = false,
     seamlessGroupMessageIds,
     bannerUiState,
     onBannerUiStateChange,
@@ -91,16 +147,10 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       normalizedAssistantGroupMessageIds.length > 0
         ? `assistant-group:${normalizedAssistantGroupMessageIds.join(":")}`
         : "";
-    const assistantGroupIsRunning = isSeamlessGroupRunning(
-      normalizedAssistantGroupMessageIds.flatMap((id) => {
-        const message = session?.messagesById.get(id);
-        return message ? [message] : [];
-      }),
-    );
+    // The render model decides when a turn's output has ended; row-level
+    // streaming flags never hide the controls of a finished turn.
     const shouldShowGroupCopy =
-      showAssistantGroupCopy &&
-      normalizedAssistantGroupMessageIds.length > 0 &&
-      !assistantGroupIsRunning;
+      showAssistantGroupCopy && normalizedAssistantGroupMessageIds.length > 0;
     const deferredAutoLoadIds = (() => {
       if (!session || session.geometryLoaded) return [];
       if (seamlessGroupMessageIds && seamlessGroupMessageIds.length > 0) {
@@ -143,18 +193,8 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       shouldShowGroupCopy,
     ]);
 
-    const copyCodeBlock = React.useCallback(
-      async (rawCode: string) => {
-        const payload = String(rawCode || "").replace(/\n$/, "");
-        if (!payload) return;
-        const feedbackKey = `code:${payload.length}:${payload.slice(0, 32)}`;
-        await navigator.clipboard.writeText(payload);
-        markCopied(feedbackKey);
-      },
-      [markCopied],
-    );
-
     if (!session) return null;
+    const turnActionLabels = store.i18n.t.chat.turnActions;
     // Historical rows may start from a bounded projection. Render that
     // projection immediately; the store hydrates deferred fields in the
     // background so a long history never turns into a blank-row/reflow loop.
@@ -162,49 +202,57 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     const assistantGroupBranchMessage = assistantGroupBranchMessageId
       ? session.messagesById.get(assistantGroupBranchMessageId)
       : null;
-    const canBranchAssistantGroup =
+    const branchMessage =
       shouldShowGroupCopy &&
-      !!assistantGroupBranchMessage &&
-      assistantGroupBranchMessage?.role !== "system" &&
-      !!assistantGroupBranchMessage.backendMessageId &&
-      !assistantGroupBranchMessage.streaming &&
-      !isThinking;
+      assistantGroupBranchMessage &&
+      assistantGroupBranchMessage.role !== "system" &&
+      assistantGroupBranchMessage.backendMessageId
+        ? assistantGroupBranchMessage
+        : null;
+    // The backend branches only an idle chat, through a prefix without a
+    // running command. Otherwise the button stays in place, focusable
+    // (aria-disabled, not disabled), keeps its name and explains why it is
+    // unavailable.
+    const branchUnavailableReason = isThinking
+      ? turnActionLabels.branchWhileRunning
+      : assistantGroupBranchBlockedByRunningCommand
+        ? turnActionLabels.branchWhileCommandRuns
+        : null;
+    const branchUnavailable = branchUnavailableReason !== null;
 
     // Shared copy/branch controls rendered at the tail of an assistant turn.
     // Kept as a single element so both classic rows and seamless tool groups
     // surface identical actions.
-    const assistantGroupActions =
-      shouldShowGroupCopy || canBranchAssistantGroup ? (
-        <div className="message-assistant-group-actions">
-          {shouldShowGroupCopy && (
-            <button
-              className="message-copy-btn message-assistant-copy-btn"
-              title="Copy assistant message group"
-              aria-label="Copy assistant message group"
-              onClick={() => {
-                void copyConnectedAssistantRun();
-              }}
-            >
-              {copiedKey === groupCopyKey ? (
-                <Check size={12} />
-              ) : (
-                <Copy size={12} />
-              )}
-            </button>
-          )}
-          {canBranchAssistantGroup && assistantGroupBranchMessage && (
-            <button
-              type="button"
-              className="message-copy-btn message-assistant-branch-btn"
-              title="Branch from here"
-              aria-label="Branch from here"
-              onClick={() => onBranch(assistantGroupBranchMessage)}
-            >
-              <GitBranch size={12} />
-            </button>
-          )}
-        </div>
-      ) : null;
+    const assistantGroupActions = shouldShowGroupCopy ? (
+      <div className="message-assistant-group-actions">
+        <button
+          type="button"
+          className="message-copy-btn message-assistant-copy-btn"
+          title={turnActionLabels.copy}
+          aria-label={turnActionLabels.copy}
+          onClick={() => {
+            void copyConnectedAssistantRun();
+          }}
+        >
+          {copiedKey === groupCopyKey ? <Check size={12} /> : <Copy size={12} />}
+        </button>
+        {branchMessage && (
+          <button
+            type="button"
+            className="message-copy-btn message-assistant-branch-btn"
+            title={branchUnavailableReason ?? turnActionLabels.branch}
+            aria-label={turnActionLabels.branch}
+            aria-description={branchUnavailableReason ?? undefined}
+            aria-disabled={branchUnavailable || undefined}
+            onClick={() => {
+              if (!branchUnavailable) onBranch(branchMessage);
+            }}
+          >
+            <GitBranch size={12} />
+          </button>
+        )}
+      </div>
+    ) : null;
 
     // Seamless mode: render a grouped tool-activity banner for multiple messages
     if (seamlessGroupMessageIds && seamlessGroupMessageIds.length > 0) {
@@ -433,41 +481,14 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
             }
           >
             {msg.role === "assistant" ? (
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                components={{
-                  pre: ({ children, ...props }) => {
-                    const codeText = extractNodeText(children);
-                    const feedbackKey = `code:${codeText.length}:${codeText.slice(0, 32)}`;
-                    return (
-                      <div className="markdown-pre-wrap">
-                        <pre {...props}>{children}</pre>
-                        <button
-                          className="message-copy-btn markdown-pre-copy-btn"
-                          title="Copy code"
-                          aria-label="Copy code"
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            void copyCodeBlock(codeText);
-                          }}
-                        >
-                          {copiedKey === feedbackKey ? (
-                            <Check size={12} />
-                          ) : (
-                            <Copy size={12} />
-                          )}
-                        </button>
-                      </div>
-                    );
-                  },
-                  a: ({ node, ...props }) => (
-                    <a {...props} target="_blank" rel="noopener noreferrer" />
-                  ),
-                }}
-              >
-                {msg.content}
-              </ReactMarkdown>
+              <CodeCopyLabelContext.Provider value={turnActionLabels.copyCode}>
+                <ReactMarkdown
+                  remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+                  components={MARKDOWN_COMPONENTS}
+                >
+                  {msg.content}
+                </ReactMarkdown>
+              </CodeCopyLabelContext.Provider>
             ) : (
               msg.content
             )}

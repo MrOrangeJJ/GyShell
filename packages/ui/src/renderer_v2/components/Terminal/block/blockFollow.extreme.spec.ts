@@ -36,11 +36,12 @@ for (const event of [
   assert.equal(unseenBlockLineCount(paused, 17), 7);
 }
 
-// Every way back to the latest output resumes following.
+// Every way back to the latest output resumes following, including showing
+// the view again (its rebuilt stream opens at the latest output).
 for (const event of [
   { type: "user-scroll", atBottom: true },
   { type: "jump-to-latest" },
-  { type: "typed" },
+  { type: "show" },
 ] as BlockFollowEvent[]) {
   const resumed = run([
     [{ type: "scroll-up-intent" }, 3],
@@ -77,11 +78,25 @@ for (const event of [
   assert.equal(unseenBlockLineCount(state, 175), 75);
 }
 
-// Resuming when already following returns the same object.
+// Resuming when already following returns the same object (showing an
+// already-following view re-renders nothing).
 assert.equal(
-  reduceBlockFollow(INITIAL_BLOCK_FOLLOW_STATE, { type: "typed" }, 99),
+  reduceBlockFollow(INITIAL_BLOCK_FOLLOW_STATE, { type: "show" }, 99),
   INITIAL_BLOCK_FOLLOW_STATE,
 );
+
+// A jump from Classic shows the view and then navigates to an older block in
+// the same commit: shown first (resume), the jump's pause wins and counts
+// from that moment.
+{
+  const state = run([
+    [{ type: "scroll-up-intent" }, 5],
+    [{ type: "show" }, 40],
+    [{ type: "navigate", toLatest: false }, 40],
+  ]);
+  assert.deepEqual(state, { following: false, pausedAtLineFeed: 40 });
+  assert.equal(unseenBlockLineCount(state, 46), 6);
+}
 
 // The unseen count never goes negative (e.g. after a terminal reset).
 assert.equal(
@@ -176,7 +191,7 @@ for (const key of ["a", " ", "Enter", "Escape", "Tab"])
     { type: "navigate", toLatest: true },
     { type: "select-text" },
     { type: "jump-to-latest" },
-    { type: "typed" },
+    { type: "show" },
   ];
   let state = INITIAL_BLOCK_FOLLOW_STATE;
   let following = true;
@@ -188,7 +203,7 @@ for (const key of ["a", " ", "Enter", "Escape", "Tab"])
     state = reduceBlockFollow(state, event, lineFeeds);
     const resumes =
       event.type === "jump-to-latest" ||
-      event.type === "typed" ||
+      event.type === "show" ||
       (event.type === "user-scroll" && event.atBottom);
     const keeps = event.type === "navigate" && event.toLatest;
     if (resumes) {

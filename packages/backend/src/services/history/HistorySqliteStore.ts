@@ -2246,20 +2246,21 @@ export class HistorySqliteStore {
   }
 
   /**
-   * A rename keeps the revision. A rename of a session without a row creates it, at its pending claim's revision
-   * (its first run keeps writing) or at a new epoch.
+   * A rename keeps the revision and the session's `updatedAt` (a rename is not chat activity). A rename of a session
+   * without a row creates it, at `createdAt`, at its pending claim's revision (its first run keeps writing) or at a
+   * new epoch.
    */
   renameChatSession(
     sessionId: string,
     newTitle: string,
-    updatedAt: number,
+    createdAt: number,
   ): void {
     sessionId = requireHistorySessionId(sessionId);
     this.db
       .transaction(() => {
         const renamed = this.db
-          .prepare("UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?")
-          .run(newTitle, updatedAt, sessionId);
+          .prepare("UPDATE chat_sessions SET title = ? WHERE id = ?")
+          .run(newTitle, sessionId);
         if (renamed.changes > 0) return;
         this.db
           .prepare(
@@ -2267,7 +2268,7 @@ export class HistorySqliteStore {
                id, title, last_checkpoint_offset, last_profile_max_tokens, created_at, updated_at, revision
              ) VALUES (?, ?, 0, NULL, ?, ?, ?)`,
           )
-          .run(sessionId, newTitle, updatedAt, updatedAt, this.takeNewRowRevision(sessionId));
+          .run(sessionId, newTitle, createdAt, createdAt, this.takeNewRowRevision(sessionId));
       })
       .immediate();
   }
@@ -2617,76 +2618,30 @@ export class HistorySqliteStore {
     };
   }
 
-  /** False when the session has no such message (nothing was written). */
-  deleteUiMessage(
-    sessionId: string,
-    messageId: string,
-    updatedAt: number,
-  ): boolean {
-    return this.db.transaction((): boolean => {
-      const row = this.db
-        .prepare(
-          `SELECT position
-           FROM ui_session_messages
-           WHERE session_id = ? AND ui_message_id = ?`,
-        )
-        .get(sessionId, messageId) as { position: number } | undefined;
-      if (!row) return false;
-      this.db
-        .prepare(
-          `DELETE FROM ui_session_messages
-           WHERE session_id = ? AND ui_message_id = ?`,
-        )
-        .run(sessionId, messageId);
-      this.db
-        .prepare(
-          `UPDATE ui_session_messages
-           SET position = position - 1
-           WHERE session_id = ? AND position > ?`,
-        )
-        .run(sessionId, row.position);
-      this.db
-        .prepare(
-          `UPDATE ui_sessions
-           SET updated_at = ?, messages_count = MAX(0, messages_count - 1)
-           WHERE id = ?`,
-        )
-        .run(updatedAt, sessionId);
-      return true;
-    }).immediate();
-  }
-
-  /** False when the session has no such message (nothing was written). */
-  updateUiMessage(
-    sessionId: string,
-    message: ChatMessage,
-    updatedAt: number,
-  ): boolean {
-    return this.db.transaction((): boolean => {
-      const result = this.db
-        .prepare(
-          `UPDATE ui_session_messages
-           SET backend_message_id = ?, role = ?, message_type = ?, content = ?,
-               metadata_json = ?, timestamp = ?, streaming = ?
-           WHERE session_id = ? AND ui_message_id = ?`,
-        )
-        .run(
-          message.backendMessageId ?? null,
-          message.role,
-          message.type,
-          message.content,
-          serializeUiMessageMetadata(message),
-          message.timestamp,
-          message.streaming ? 1 : 0,
-          sessionId,
-          message.id,
-        );
-      if (result.changes === 0) return false;
-      this.db
-        .prepare("UPDATE ui_sessions SET updated_at = ? WHERE id = ?")
-        .run(updatedAt, sessionId);
-      return true;
-    }).immediate();
+  /**
+   * False when the session has no such message (nothing was written). Editing
+   * a stored message keeps the session's `updatedAt` (its activity time).
+   */
+  updateUiMessage(sessionId: string, message: ChatMessage): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE ui_session_messages
+         SET backend_message_id = ?, role = ?, message_type = ?, content = ?,
+             metadata_json = ?, timestamp = ?, streaming = ?
+         WHERE session_id = ? AND ui_message_id = ?`,
+      )
+      .run(
+        message.backendMessageId ?? null,
+        message.role,
+        message.type,
+        message.content,
+        serializeUiMessageMetadata(message),
+        message.timestamp,
+        message.streaming ? 1 : 0,
+        sessionId,
+        message.id,
+      );
+    return result.changes > 0;
   }
 
   findUiMessageByFeedbackId(
@@ -3236,18 +3191,15 @@ export class HistorySqliteStore {
     })();
   }
 
-  renameUiSession(
-    sessionId: string,
-    newTitle: string,
-    updatedAt: number,
-  ): void {
+  /** A rename keeps the session's `updatedAt` (its activity time). */
+  renameUiSession(sessionId: string, newTitle: string): void {
     sessionId = requireHistorySessionId(sessionId);
     this.db
       .prepare(
         `UPDATE ui_sessions
-         SET title = ?, updated_at = ?
+         SET title = ?
          WHERE id = ?`,
       )
-      .run(newTitle, updatedAt, sessionId);
+      .run(newTitle, sessionId);
   }
 }

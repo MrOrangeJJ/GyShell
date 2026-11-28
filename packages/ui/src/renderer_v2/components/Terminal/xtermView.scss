@@ -5,38 +5,29 @@
 }
 
 .xterm-host {
-  height: 100%;
   width: 100%;
-  padding: 0 10px;
+  /* Both views have a footer of this height (--terminal-footer-height is set
+     on .xterm-shell, terminalViewChrome.ts), so the xterm keeps one size and
+     the PTY its dimensions whichever view is shown. */
+  height: calc(100% - var(--terminal-footer-height));
+  /* Left: the command-mark gutter. Right: nothing; the scrollbar slot xterm
+     reserves beside the text is the margin, so the scrollbar sits at the
+     panel edge like every other scrollbar in the app. */
+  padding: 0 0 0 10px;
   box-sizing: border-box;
   background: var(--app-bg);
   overflow: hidden;
 }
 
-/* --terminal-footer-height is set on .xterm-shell (terminalViewChrome.ts). */
-.xterm-shell:has(.xterm-classic-toolbar) .xterm-host {
-  height: calc(100% - var(--terminal-footer-height));
+/* Without scrollback xterm reserves no scrollbar slot: keep a text margin. */
+.xterm-host.is-scrollback-disabled {
+  padding-right: 10px;
 }
 
-.xterm-shell.is-block-mode .xterm-host {
-  /* The Block view is a projection over the same terminal. Keep PTY
-     dimensions stable while switching views; the dock aperture clips it
-     without resizing the underlying xterm. */
-  position: absolute;
-  inset: 0;
-  height: 100%;
-  z-index: 1;
-}
-
-.xterm-shell.is-block-mode:not(.is-block-native):not(.is-block-input) .xterm-host {
+/* The Block view above is read-only: the xterm under it keeps its size but is
+   inert (XTermView). Only an alternate-screen app shows through. */
+.xterm-shell.is-block-mode:not(.is-block-native) .xterm-host {
   opacity: 0;
-  pointer-events: none;
-}
-
-.xterm-shell.is-block-mode.is-block-input .xterm-host {
-  z-index: 6;
-  opacity: 1;
-  pointer-events: auto;
 }
 
 .xterm-shell.is-block-mode:not(.is-block-native) .xterm-command-draft-status {
@@ -48,7 +39,13 @@
   background: var(--app-bg) !important;
 }
 
-.xterm-host .xterm-viewport {
+/* xterm 6 scrolls through its own scrollable element; the viewport element is
+   only a background layer. xterm.css still gives it `overflow-y: scroll`,
+   which paints an empty native scrollbar track over the terminal's right edge
+   wherever scrollbars are not overlays (Windows, Linux, macOS set to always
+   show scroll bars). */
+.xterm-host .xterm .xterm-viewport {
+  overflow: hidden;
   background-color: var(--app-bg) !important;
 }
 
@@ -56,16 +53,34 @@
   background-color: var(--app-bg) !important;
 }
 
-/* Scrollbar styles - hidden by default, visible when scrolling */
-.xterm-host .xterm-scrollable-element > .scrollbar {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 200ms linear;
-}
+/* The scrollbar is xterm's own (it scrolls a virtual viewport, so it cannot
+   be native) and wears the app's scrollbar tokens (styles/components/
+   scrollbar.scss) on every platform: the shared thumb at the panel edge,
+   inside xterm's wider slot, which stays the hit target. xterm shows it while
+   the pointer is over the terminal and while scrolling or dragging, then
+   fades it out; there is none while there is nothing to scroll.
+   Selectors outrank the slider colours xterm injects from its theme. */
+.xterm-host .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  background: transparent;
 
-.xterm-host.is-scrollbar-visible .xterm-scrollable-element > .scrollbar {
-  opacity: 1;
-  pointer-events: auto;
+  &::before {
+    content: "";
+    position: absolute;
+    top: var(--scrollbar-thumb-inset);
+    right: var(--scrollbar-thumb-inset);
+    bottom: var(--scrollbar-thumb-inset);
+    width: calc(var(--scrollbar-size) - 2 * var(--scrollbar-thumb-inset));
+    border-radius: calc(var(--scrollbar-size) / 2);
+    background: var(--scrollbar-thumb);
+  }
+
+  &:hover::before {
+    background: var(--scrollbar-thumb-hover);
+  }
+
+  &.active::before {
+    background: var(--scrollbar-thumb-active);
+  }
 }
 
 .xterm-command-draft-status {

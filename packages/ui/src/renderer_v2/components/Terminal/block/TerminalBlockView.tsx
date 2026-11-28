@@ -1,5 +1,10 @@
 import React from "react";
-import { ArrowDown, SquareTerminal, Terminal as TerminalIcon } from "lucide-react";
+import {
+  ArrowDown,
+  Keyboard,
+  SquareTerminal,
+  Terminal as TerminalIcon,
+} from "lucide-react";
 import type { ITheme, Terminal } from "@xterm/xterm";
 import type { TerminalViewMode } from "../../../lib/ipcTypes";
 import {
@@ -7,6 +12,7 @@ import {
   normalizeTerminalSessionTitle,
 } from "../../../lib/sessionTitleDisplay";
 import { copyTextToClipboard } from "../../Common/useCopyFeedback";
+import { isLinux, isWindows } from "../../../platform/platform";
 import { getNavigableTerminalAnnotations } from "../terminalCommandNavigation";
 import {
   useTerminalRowHeight,
@@ -24,6 +30,20 @@ import {
 import type { TerminalBlockLabels } from "./blockLabels";
 import { isBlockScrollKey, isBlockScrollUpKey } from "./blockFollow";
 import {
+  INITIAL_READ_ONLY_ANNOUNCEMENT,
+  READ_ONLY_ANNOUNCEMENT_CLEAR_MS,
+  headerFocusInspects,
+  initialBlockKeyboardState,
+  isEditableTarget,
+  isTerminalInputKey,
+  locateKeyboardFocus,
+  type KeyboardPlatform,
+  noteBlockKeyboardFocus,
+  reduceReadOnlyAnnouncement,
+  resolveBlockKeyboardHandoff,
+  streamFocusReleasesBlock,
+} from "./blockKeyboard";
+import {
   moveRovingId,
   reduceBlockFocus,
   resolveBlockDetailsPlacement,
@@ -33,31 +53,33 @@ import {
 import { resolveBlockRange, type BlockRange } from "./blockRange";
 import { BlockDetails } from "./BlockDetails";
 import { BlockItem } from "./BlockItem";
+import { BlockLatestOutput } from "./BlockLatestOutput";
+import { resolvePendingTail } from "./blockPendingTail";
 import {
   getTerminalBlockLineCount,
   type TerminalCommandAnnotation,
 } from "./terminalBlockModel";
 import { useBlockStreamFollow } from "./useBlockStreamFollow";
 import { useTerminalBlockRevision } from "./useTerminalBlockRevision";
-import type { TerminalDockSource } from "./useTerminalBlockDock";
-import {
-  EMPTY_TERMINAL_DOCK_STATE,
-  resolveListedBlockEnd,
-} from "./terminalDockModel";
 import "./terminalBlock.scss";
 
 /**
- * Block view: one vertical stream of command blocks above the docked prompt
- * (the real xterm, see useTerminalBlockDock), newest at the bottom.
+ * Block view: a read-only stream of command blocks, newest at the bottom.
  *
- * Output is plain text in the terminal's own font, row pitch and colours, so a
- * block reads exactly like the prompt below it. Selection is state, not DOM
- * focus, so the prompt keeps the keyboard; printable keys typed while the
- * view has focus go to the prompt. Jumps between views land with context and
- * a one-off accent flash: Terminal -> Block selects the block, places it a
- * little below the top and flashes it; "View in Terminal" lands the command
- * row near the top (terminalReveal.ts). Alternate-screen apps fall back to
- * the native xterm with a badge.
+ * It is a reading surface over the one xterm runtime, which stays mounted
+ * underneath at the same size but inert (XTermView). Input happens in the
+ * Classic view: the footer says so next to the view switch, and typing here
+ * draws attention to that hint instead of reaching a shell the user cannot
+ * see.
+ *
+ * Output is plain text in the terminal's own font, row pitch and colours, so
+ * a block reads exactly like the terminal. The newest (or a running) block
+ * shows its live tail, and the stream follows it until the user looks
+ * elsewhere (useBlockStreamFollow). Jumps between views land with context
+ * and a one-off accent flash: Terminal -> Block selects the block, places it
+ * a little below the top and flashes it; "View in Terminal" lands the
+ * command row near the top (terminalReveal.ts). Alternate-screen apps show
+ * through read-only, with a badge.
  */
 
 interface Props {
@@ -70,11 +92,14 @@ interface Props {
   isActive: boolean;
   visible: boolean;
   focusRequest?: { activityId: string; revision: number };
+  /**
+   * Bumped when this panel's own control showed the view: it then takes the
+   * keyboard. Other panels sharing the (global) view mode leave focus alone.
+   */
+  keyboardRequest: number;
   onNativeModeChange: (native: boolean) => void;
   onSelectionChange?: (text: string) => void;
   copyOnSelect?: boolean;
-  /** Right-click without a selection pastes into the prompt. */
-  rightClickToPaste?: boolean;
   onViewModeChange?: (mode: TerminalViewMode) => void;
   /** Replaces the command count while the session is connecting or has ended. */
   footerStatus?: React.ReactNode;
@@ -82,15 +107,9 @@ interface Props {
   sessionState?: "connecting" | "disconnected";
   sessionTitleLookup?: (sessionId: string) => string | undefined;
   commandSessionTitleLookup?: (sessionId: string) => string | undefined;
-  /** The docked prompt (real xterm) below the stream: its height, first line
-   *  and wheel. Absent: no dock. */
-  dock?: TerminalDockSource;
   onRevealInTerminal?: (activityId: string) => void;
   onSelectActivity?: (activityId: string) => void;
 }
-
-/** A jump's selection survives the dock focusing itself for this long. */
-const JUMP_FOCUS_GUARD_MS = 600;
 
 const prefersReducedMotion = (): boolean =>
   typeof window !== "undefined" &&
@@ -100,20 +119,10 @@ const prefersReducedMotion = (): boolean =>
 const transitionDelay = (extra: number): number =>
   prefersReducedMotion() ? 0 : TERMINAL_VIEW_TRANSITION_MS + extra;
 
-const subscribeToNothing = () => () => undefined;
-const getEmptyDockState = () => EMPTY_TERMINAL_DOCK_STATE;
-
-const isEditableTarget = (target: EventTarget | null): boolean =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable ||
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement);
-
-const hasTextSelection = (): boolean => {
-  const selection = window.getSelection();
-  return Boolean(selection && !selection.isCollapsed);
-};
+/** Modifier conventions for typing keys, from the app's platform detection
+ *  (platform/platform.ts); macOS unless Windows or Linux is detected. */
+const resolveKeyboardPlatform = (): KeyboardPlatform =>
+  isWindows() ? "windows" : isLinux() ? "linux" : "macos";
 
 /** Scrolls `element` into the stream viewport without touching ancestors. */
 const revealInScroller = (
@@ -143,14 +152,13 @@ export const TerminalBlockView: React.FC<Props> = ({
   isActive,
   visible,
   focusRequest,
+  keyboardRequest,
   onNativeModeChange,
   onSelectionChange,
   copyOnSelect = false,
-  rightClickToPaste = false,
   onViewModeChange,
   sessionTitleLookup,
   commandSessionTitleLookup,
-  dock,
   onRevealInTerminal,
   onSelectActivity,
   footerStatus,
@@ -169,10 +177,36 @@ export const TerminalBlockView: React.FC<Props> = ({
   const blockElements = React.useRef(new Map<string, HTMLLIElement>());
   const headerElements = React.useRef(new Map<string, HTMLDivElement>());
   const lastHandledFocusRevision = React.useRef<number>(-1);
-  /** Until then, the dock taking focus does not close a jump's selection. */
-  const jumpFocusGuardUntil = React.useRef(0);
   const pressInBlock = React.useRef(false);
+  /** Set while code moves focus: not a press on the stream or a header. */
+  const focusingByCode = React.useRef(false);
+  /** Keyboard handoff state (blockKeyboard.ts). */
+  const keyboard = React.useRef(
+    initialBlockKeyboardState(keyboardRequest, native),
+  );
   const [targetedId, setTargetedId] = React.useState<string>();
+  /** Bumped by typing here: the read-only hint draws attention to itself. */
+  const [typingNudge, setTypingNudge] = React.useState(0);
+  /** Screen-reader copy of the hint, throttled (blockKeyboard.ts). */
+  const [announcement, dispatchAnnouncement] = React.useReducer(
+    reduceReadOnlyAnnouncement,
+    INITIAL_READ_ONLY_ANNOUNCEMENT,
+  );
+  // A nudge cut short by leaving the view is not replayed on return.
+  React.useEffect(() => {
+    if (!visible) setTypingNudge(0);
+  }, [visible]);
+  // Each announcement is cleared again by its own timer, so the next one is
+  // a fresh addition to the live region.
+  React.useEffect(() => {
+    if (!announcement.shown) return undefined;
+    const { id } = announcement;
+    const timer = window.setTimeout(
+      () => dispatchAnnouncement({ type: "cleared", id }),
+      READ_ONLY_ANNOUNCEMENT_CLEAR_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [announcement]);
   // Read at request time; parents may pass a new callback every render.
   const onSelectActivityRef = React.useRef(onSelectActivity);
   onSelectActivityRef.current = onSelectActivity;
@@ -189,47 +223,18 @@ export const TerminalBlockView: React.FC<Props> = ({
     noteScrollUpIntent,
     setPointerHeld,
     handleStreamScroll,
-    scrollByWheel,
   } = useBlockStreamFollow({
     terminal,
     streamRef,
     enabled: listening,
-    visible,
-    rowHeight,
+    // The stream is rebuilt when the view or the normal screen comes back.
+    visible: visible && !native,
   });
-  // Same frame as the aperture moves, so the stream/dock seam never lags.
-  const dockState = React.useSyncExternalStore(
-    dock?.subscribe ?? subscribeToNothing,
-    dock?.getSnapshot ?? getEmptyDockState,
-  );
-  const dockHeight = Math.max(0, dockState.height);
-
-  // A wheel over the dock scrolls the stream: one scroll surface.
-  const scrollByWheelRef = React.useRef(scrollByWheel);
-  scrollByWheelRef.current = scrollByWheel;
-  React.useEffect(() => {
-    if (!dock || !listening) return undefined;
-    dock.setWheelHandler((event) => scrollByWheelRef.current(event));
-    return () => dock.setWheelHandler(undefined);
-  }, [dock, listening]);
 
   React.useEffect(
     () => onNativeModeChange(native),
     [native, onNativeModeChange],
   );
-
-  // Clicking into the prompt closes details. The dock also focuses itself
-  // when the view opens; that must not undo a jump's selection.
-  React.useEffect(() => {
-    const textarea = terminal.textarea;
-    if (!listening || !textarea) return undefined;
-    const release = () => {
-      if (performance.now() < jumpFocusGuardUntil.current) return;
-      dispatchFocus({ type: "release" });
-    };
-    textarea.addEventListener("focus", release);
-    return () => textarea.removeEventListener("focus", release);
-  }, [listening, terminal]);
 
   const blocks = React.useMemo(
     () => getNavigableTerminalAnnotations(annotations),
@@ -269,12 +274,14 @@ export const TerminalBlockView: React.FC<Props> = ({
     [recordProgrammaticScroll],
   );
 
-  // Size changes between renders (expand/details transitions, dock growth).
-  React.useEffect(() => {
+  // Size changes between renders (expand/details transitions, panel resizes).
+  // Measured once before the first paint as well: the layout (split pane or
+  // in place) must be right as soon as the view is shown.
+  React.useLayoutEffect(() => {
     const board = boardRef.current;
     const stream = streamRef.current;
     if (!board || !stream) return undefined;
-    const observer = new ResizeObserver(() => {
+    const measure = () =>
       setSize((current) => {
         const next = {
           width: board.clientWidth,
@@ -285,6 +292,9 @@ export const TerminalBlockView: React.FC<Props> = ({
           ? current
           : next;
       });
+    measure();
+    const observer = new ResizeObserver(() => {
+      measure();
       stickToBottom();
     });
     observer.observe(board);
@@ -311,7 +321,46 @@ export const TerminalBlockView: React.FC<Props> = ({
   const afterTransition = (callback: () => void) =>
     window.setTimeout(callback, transitionDelay(20));
 
-  const focusStream = () => streamRef.current?.focus({ preventScroll: true });
+  /** Moves focus by code; the element's own focus handling stays out. */
+  const focusByCode = (element: HTMLElement | null | undefined) => {
+    focusingByCode.current = true;
+    element?.focus({ preventScroll: true });
+    focusingByCode.current = false;
+  };
+
+  /** Keeps an open block open (not a press on empty stream space). */
+  const focusStream = () => focusByCode(streamRef.current);
+
+  // Keys, Tab and the read-only hint work as soon as this panel's own
+  // control shows the view, and the keyboard follows the alternate screen in
+  // and out; focus elsewhere is never taken (resolveBlockKeyboardHandoff).
+  React.useLayoutEffect(() => {
+    const { state, target } = resolveBlockKeyboardHandoff(keyboard.current, {
+      listening,
+      keyboardRequest,
+      native,
+      focus: locateKeyboardFocus<Node>(
+        document.activeElement,
+        document.body,
+        boardRef.current,
+      ),
+    });
+    keyboard.current = state;
+    if (target === "view") focusByCode(boardRef.current);
+    else if (target === "stream") focusStream();
+  }, [keyboardRequest, listening, native]);
+
+  const trackKeyboard = {
+    onFocus: () => {
+      keyboard.current = noteBlockKeyboardFocus(keyboard.current, true);
+    },
+    onBlur: (event: React.FocusEvent) => {
+      keyboard.current = noteBlockKeyboardFocus(
+        keyboard.current,
+        event.currentTarget.contains(event.relatedTarget as Node | null),
+      );
+    },
+  };
 
   const releaseFocus = () => {
     dispatchFocus({ type: "release" });
@@ -319,6 +368,7 @@ export const TerminalBlockView: React.FC<Props> = ({
   };
 
   const handleHeaderFocus = (id: string) => {
+    if (!headerFocusInspects({ byCode: focusingByCode.current })) return;
     // No room for the split pane: the block opens in place instead.
     dispatchFocus({ type: "focus-header", id, expand: placement === "inline" });
     dispatchFollow({ type: "navigate", toLatest: id === latestId });
@@ -402,7 +452,6 @@ export const TerminalBlockView: React.FC<Props> = ({
     }
     lastHandledFocusRevision.current = focusRequest.revision;
     const { activityId } = focusRequest;
-    jumpFocusGuardUntil.current = performance.now() + JUMP_FOCUS_GUARD_MS;
     const inline =
       resolveBlockDetailsPlacement(boardRef.current?.clientWidth ?? 0) ===
       "inline";
@@ -412,6 +461,9 @@ export const TerminalBlockView: React.FC<Props> = ({
       toLatest: activityId === latestIdRef.current,
     });
     onSelectActivityRef.current?.(activityId);
+    // Jumps start in this panel's terminal: the block's header takes the
+    // keyboard (arrows move between blocks, Enter or Escape closes it).
+    focusByCode(headerElements.current.get(activityId));
     setTargetedId(undefined);
     let inner = 0;
     const outer = requestAnimationFrame(() => {
@@ -450,20 +502,20 @@ export const TerminalBlockView: React.FC<Props> = ({
       if (isBlockScrollUpKey(event.key)) noteScrollUpIntent();
       return;
     }
-    // Printable keys go to the docked prompt.
+    // Nothing here takes input. Instead of switching views under the user
+    // (or forwarding keys to a shell they cannot see), point at the hint
+    // next to the view switch, and say it to screen readers (throttled).
+    // The key is not consumed: Ctrl+C on a selection still copies.
+    const target = event.target as HTMLElement | null;
     if (
-      event.key.length !== 1 ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.altKey ||
-      event.nativeEvent.isComposing ||
-      hasTextSelection()
-    ) {
+      !isTerminalInputKey(event.nativeEvent, resolveKeyboardPlatform(), {
+        hasSelection: Boolean(window.getSelection()?.toString()),
+        onControl: Boolean(target?.closest?.("button, a[href], [role='button']")),
+      })
+    )
       return;
-    }
-    event.preventDefault();
-    terminal.focus();
-    terminal.input(event.key, true);
+    setTypingNudge((count) => count + 1);
+    dispatchAnnouncement({ type: "typed", now: performance.now() });
   };
 
   const handleStreamMouseUp = () => {
@@ -473,39 +525,72 @@ export const TerminalBlockView: React.FC<Props> = ({
     if (copyOnSelect) void copyTextToClipboard(text);
   };
 
-  // Like the terminal's own right-click paste; with a selection the native
-  // menu stays available for copying it.
-  const handleStreamContextMenu = (event: React.MouseEvent) => {
-    if (!rightClickToPaste || hasTextSelection()) return;
-    event.preventDefault();
-    terminal.focus();
-    navigator.clipboard
-      .readText()
-      .then((text) => {
-        if (text) terminal.paste(text);
-      })
-      .catch(() => {
-        // Clipboard access refused: nothing to paste.
-      });
-  };
-
+  // The pill goes away once following resumes; the stream keeps the keyboard.
   const jumpToLatest = () => {
     dispatchFollow({ type: "jump-to-latest" });
-    dispatchFocus({ type: "release" });
-    terminal.focus();
+    releaseFocus();
   };
 
   if (!visible) return null;
+
+  const footer = (
+    <footer className="terminal-view-toolbar terminal-block-footer">
+      {footerStatus ?? (
+        <span className="terminal-block-footer-count">
+          <span className="terminal-block-footer-dot" aria-hidden="true" />
+          <span>
+            {labels.title} · {blocks.length}
+          </span>
+        </span>
+      )}
+      <span
+        // Remounted per nudge so its highlight replays; settles afterwards,
+        // so showing the footer again does not replay it.
+        key={typingNudge}
+        className={`terminal-block-footer-hint${typingNudge > 0 ? " is-nudged" : ""}`}
+        title={labels.readOnlyHint}
+        onAnimationEnd={() => setTypingNudge(0)}
+      >
+        <Keyboard size={12} aria-hidden="true" />
+        <span>{labels.readOnlyHint}</span>
+      </span>
+      {/* Present before it is filled, so assistive tech reads the change;
+          keyed per announcement, so a repeat is a new addition. */}
+      <span className="terminal-block-announcer" role="status" aria-live="polite">
+        {announcement.shown ? (
+          <span key={announcement.id}>{labels.readOnlyHint}</span>
+        ) : null}
+      </span>
+      {onViewModeChange ? (
+        <TerminalViewSwitch
+          value="block"
+          labels={viewModeLabels}
+          onChange={onViewModeChange}
+        />
+      ) : null}
+    </footer>
+  );
+
+  // Alternate screen: the full-screen app shows through (read-only). The
+  // view itself holds the keyboard here, so typing still meets the hint.
   if (native)
     return (
       <div
-        className="terminal-block-view terminal-block-native"
-        aria-live="polite"
+        ref={boardRef}
+        className="terminal-block-view is-native"
+        tabIndex={-1}
+        role="group"
+        aria-label={labels.alternate}
+        onKeyDown={handleBoardKeyDown}
+        {...trackKeyboard}
       >
-        <span>
-          <SquareTerminal size={13} aria-hidden="true" />
-          {labels.alternate}
-        </span>
+        <div className="terminal-block-native" aria-live="polite">
+          <span>
+            <SquareTerminal size={13} aria-hidden="true" />
+            {labels.alternate}
+          </span>
+        </div>
+        {footer}
       </div>
     );
 
@@ -539,6 +624,39 @@ export const TerminalBlockView: React.FC<Props> = ({
   const detailsRange = detailsAnnotation
     ? ranges.get(detailsAnnotation.id)
     : undefined;
+
+  // Rows outside any block: before the first command, or output besides the
+  // bare prompt after the last finished one (blockPendingTail.ts).
+  const lastBlock = blocks[blocks.length - 1];
+  const lastRange = lastBlock ? ranges.get(lastBlock.id) : undefined;
+  const previousBlock = blocks[blocks.length - 2];
+  const pendingTail = resolvePendingTail({
+    readRow: (line) => {
+      const row = terminal.buffer.normal.getLine(line);
+      if (!row) return undefined;
+      const text = row.translateToString(true);
+      return { blank: !text.trim(), wrapped: row.isWrapped, text };
+    },
+    lineCount,
+    viewportTop: terminal.buffer.normal.baseY,
+    cursorLine: terminal.buffer.normal.baseY + terminal.buffer.normal.cursorY,
+    last:
+      lastBlock && lastRange
+        ? {
+            startLine: lastBlock.startLine,
+            end: lastRange.end,
+            running: lastBlock.activity.status === "running",
+            endSharesNextRow: lastBlock.endSharesNextRow === true,
+          }
+        : undefined,
+    previousEnd: previousBlock ? ranges.get(previousBlock.id)?.end : undefined,
+  });
+  // The same switch as the footer's: this panel's prompt takes the keyboard.
+  const answerInClassic =
+    onViewModeChange && sessionState !== "disconnected"
+      ? () => onViewModeChange("classic")
+      : undefined;
+
   const details =
     detailsAnnotation && detailsRange && placement === "side" ? (
       <BlockDetails
@@ -568,15 +686,13 @@ export const TerminalBlockView: React.FC<Props> = ({
           "--terminal-block-font-weight": String(font.fontWeight),
           "--terminal-block-font-weight-bold": String(font.fontWeightBold),
           "--terminal-block-row-height": `${rowHeight}px`,
-          "--terminal-block-dock-height": `${Math.max(0, dockHeight)}px`,
           "--terminal-block-details-width": `${detailsWidth}px`,
         } as React.CSSProperties
       }
       onKeyDown={handleBoardKeyDown}
+      {...trackKeyboard}
     >
-      <div
-        className={`terminal-block-main${dockHeight > 0 ? " has-dock" : ""}`}
-      >
+      <div className="terminal-block-main">
         <div className="terminal-block-stream-column">
           <div
             ref={streamRef}
@@ -586,7 +702,13 @@ export const TerminalBlockView: React.FC<Props> = ({
             onFocus={(event) => {
               // Pressing empty stream space closes details; a press inside
               // a block (reading or selecting its output) does not.
-              if (event.target === event.currentTarget && !pressInBlock.current)
+              if (
+                streamFocusReleasesBlock({
+                  onStreamItself: event.target === event.currentTarget,
+                  pressInBlock: pressInBlock.current,
+                  byCode: focusingByCode.current,
+                })
+              )
                 dispatchFocus({ type: "release" });
             }}
             onScroll={handleStreamScroll}
@@ -598,8 +720,10 @@ export const TerminalBlockView: React.FC<Props> = ({
             onTouchMove={noteUserIntent}
             onPointerDown={(event) => {
               setPointerHeld(true);
+              // Reading or selecting rows (a block's or the latest output)
+              // is not a press on empty stream space.
               pressInBlock.current = !!(event.target as HTMLElement).closest(
-                ".terminal-block",
+                ".terminal-block, .terminal-block-latest",
               );
               noteUserIntent();
             }}
@@ -609,7 +733,6 @@ export const TerminalBlockView: React.FC<Props> = ({
             }}
             onPointerCancel={() => setPointerHeld(false)}
             onMouseUp={handleStreamMouseUp}
-            onContextMenu={handleStreamContextMenu}
           >
             {blocks.length > 0 ? (
               <ol ref={listRef} className="terminal-block-list">
@@ -636,12 +759,6 @@ export const TerminalBlockView: React.FC<Props> = ({
                       sessionTitle={sessionTitle}
                       roving={annotation.id === rovingId}
                       live={live}
-                      listedEnd={resolveListedBlockEnd({
-                        outputStart: range.outputStart,
-                        end: range.end,
-                        running,
-                        dockTopLine: dockState.topLine,
-                      })}
                       version={live ? revision : 0}
                       expanded={annotation.id === focus.expandedId}
                       inspected={annotation.id === focus.inspectedId}
@@ -678,8 +795,26 @@ export const TerminalBlockView: React.FC<Props> = ({
                       ? labels.emptyConnecting
                       : labels.emptyDescription}
                 </span>
+                <BlockLatestOutput
+                  terminal={terminal}
+                  tail={pendingTail}
+                  theme={theme}
+                  version={revision}
+                  labels={labels}
+                  onAnswer={answerInClassic}
+                />
               </div>
             )}
+            {blocks.length > 0 && pendingTail ? (
+              <BlockLatestOutput
+                terminal={terminal}
+                tail={pendingTail}
+                theme={theme}
+                version={revision}
+                labels={labels}
+                onAnswer={answerInClassic}
+              />
+            ) : null}
           </div>
           {!follow.following && unseen > 0 && contentBelow ? (
             <button
@@ -705,24 +840,7 @@ export const TerminalBlockView: React.FC<Props> = ({
           </aside>
         ) : null}
       </div>
-
-      <footer className="terminal-view-toolbar terminal-block-footer">
-        {footerStatus ?? (
-          <span className="terminal-block-footer-count">
-            <span className="terminal-block-footer-dot" aria-hidden="true" />
-            <span>
-              {labels.title} · {blocks.length}
-            </span>
-          </span>
-        )}
-        {onViewModeChange ? (
-          <TerminalViewSwitch
-            value="block"
-            labels={viewModeLabels}
-            onChange={onViewModeChange}
-          />
-        ) : null}
-      </footer>
+      {footer}
     </div>
   );
 };

@@ -59,12 +59,15 @@ import {
   type PanelKind,
 } from "../layout";
 import {
+  abandonDetachedWindow,
   buildDetachedLayoutTree,
   WINDOW_CONTEXT,
   normalizeWindowingTerminalTabSnapshot,
   openDetachedWindowState,
+  purgeLegacyDetachedWindowStateStorage,
   readDetachedWindowState,
   type DetachedWindowState,
+  type WindowingTabOwnership,
   type WindowingTerminalTabSnapshot,
 } from "../lib/windowing";
 import type { FileEditorSnapshot } from "../lib/fileEditorSnapshot";
@@ -576,6 +579,7 @@ export class AppStore {
       showMacOSFullDiskAccessPrompt: observable,
       historyMigrationState: observable.ref,
       isDetachedWindow: computed,
+      canPublishDetachedWindowState: computed,
       isSettings: computed,
       isConnections: computed,
       activeTerminal: computed,
@@ -1000,6 +1004,69 @@ export class AppStore {
 
   get isDetachedWindow(): boolean {
     return this.windowRole === "detached";
+  }
+
+  /**
+   * A detached window publishes its tabs (to the main process) and its layout
+   * snapshot (for reloads) only once it has booted from the state handed to
+   * it. Before that its layout is the empty default tree: publishing it would
+   * wipe the ownership the main process registered for the window, and storing
+   * it as the window's snapshot would make the window boot the default (main)
+   * workspace on reload.
+   */
+  get canPublishDetachedWindowState(): boolean {
+    return this.isDetachedWindow && this.isBootstrapped && this.layout.isReady;
+  }
+
+  /**
+   * Shows again the tabs this main window handed to a detached window that
+   * closed (they were hidden while it showed them). Other windows ignore it.
+   */
+  reclaimDetachedTabs(
+    sourceClientId: string,
+    tabsByKind: WindowingTabOwnership | undefined,
+  ): void {
+    if (this.windowRole !== "main" || sourceClientId !== this.windowClientId) {
+      return;
+    }
+    const tabs = tabsByKind || {};
+    const chatTabIds = this.materializeTransferredTabs("chat", tabs.chat || []);
+    this.unsuppressTabs("chat", chatTabIds);
+    this.hydrateTransferredTabs("chat", chatTabIds);
+    this.unsuppressTabs("terminal", tabs.terminal || []);
+    this.unsuppressTabs("filesystem", tabs.filesystem || []);
+    this.unsuppressTabs("monitor", tabs.monitor || []);
+  }
+
+  /**
+   * The tabs this window owns: the ones its layout shows, less the ones it
+   * handed to another window (hidden here, possibly still in a panel that is
+   * about to go).
+   */
+  collectOwnedTabsByKind(): WindowingTabOwnership {
+    const assigned = this.collectAssignedTabsByKind();
+    const owned: WindowingTabOwnership = {};
+    (["chat", "terminal", "filesystem", "monitor"] as const).forEach((kind) => {
+      const suppressed = this.suppressedTabIdsByKind[kind];
+      owned[kind] = (assigned[kind] || []).filter((tabId) => !suppressed.has(tabId));
+    });
+    return owned;
+  }
+
+  /**
+   * Reports this detached window's tabs to the main process (see
+   * canPublishDetachedWindowState), which returns them to their source window
+   * when this window closes. Settles once the main process has them.
+   */
+  async publishDetachedTabOwnership(): Promise<void> {
+    if (!this.canPublishDetachedWindowState) return;
+    try {
+      await window.gyshell.windowing.updateTabOwnership(
+        this.collectOwnedTabsByKind(),
+      );
+    } catch {
+      // Unreported: the main process returns the tabs it last knew of.
+    }
   }
 
   shouldPersistLayout(): boolean {
@@ -2779,6 +2846,10 @@ export class AppStore {
       });
 
       if (settledHistoryMigrationState.status === "error") {
+        // The main window shows the error; a detached window has nothing to show.
+        if (this.isDetachedWindow) {
+          abandonDetachedWindow();
+        }
         return;
       }
 
@@ -2792,10 +2863,25 @@ export class AppStore {
         ...backendSettings,
         ...uiSettings,
       };
-      const detachedWindowState: DetachedWindowState | null =
-        this.windowRole === "detached" && WINDOW_CONTEXT.detachedStateToken
-          ? readDetachedWindowState(WINDOW_CONTEXT.detachedStateToken)
-          : null;
+      let detachedWindowState: DetachedWindowState | null = null;
+      if (this.isDetachedWindow) {
+        const bootstrap = WINDOW_CONTEXT.detachedStateToken
+          ? await readDetachedWindowState(WINDOW_CONTEXT.detachedStateToken)
+          : ({ status: "unavailable" } as const);
+        if (bootstrap.status !== "ready") {
+          // A detached window shows only the panels handed to it. Without them it
+          // would boot the main workspace's layout as a duplicate window.
+          console.error(
+            "[AppStore] Detached window state is unavailable; closing the window.",
+          );
+          abandonDetachedWindow();
+          return;
+        }
+        detachedWindowState = bootstrap.state;
+      }
+      if (!this.isDetachedWindow) {
+        purgeLegacyDetachedWindowStateStorage();
+      }
       const detachedTerminalSnapshots = Array.from(
         new Map(
           (detachedWindowState?.terminalTabs || [])
@@ -3056,6 +3142,13 @@ export class AppStore {
       void this.loadMobileWebStatus();
       void this.checkVersion({ showPopupOnVersionChange: true });
     } catch (err) {
+      if (this.isDetachedWindow && !this.canPublishDetachedWindowState) {
+        // The fallback below boots a default workspace with a new local tab:
+        // in a detached window that is a duplicate of the main workspace.
+        console.error("[AppStore] Detached window failed to boot; closing the window.", err);
+        abandonDetachedWindow();
+        return;
+      }
       runInAction(() => {
         if (
           this.historyMigrationState &&
@@ -3074,12 +3167,17 @@ export class AppStore {
         }
       });
       console.error("Failed to bootstrap settings", err);
-      runInAction(() => {
-        this.isBootstrapped = true;
-        this.chat.hydrateSessionInventoryFromLayout([]);
-      });
-      if (this.terminalTabs.length === 0) {
-        this.createLocalTab(undefined, { ensurePanel: true });
+      // A detached window that booted from its state keeps the panels it
+      // shows; the empty inventory and new local tab are the main window's
+      // fallback.
+      if (!this.isDetachedWindow) {
+        runInAction(() => {
+          this.isBootstrapped = true;
+          this.chat.hydrateSessionInventoryFromLayout([]);
+        });
+        if (this.terminalTabs.length === 0) {
+          this.createLocalTab(undefined, { ensurePanel: true });
+        }
       }
       void this.loadTools();
       void this.loadSkills();

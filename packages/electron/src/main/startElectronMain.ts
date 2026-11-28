@@ -58,6 +58,7 @@ import { ResourceMonitorService } from "../../../backend/src/services/ResourceMo
 import { MonitorWindowRegistry } from "./MonitorWindowRegistry";
 import {
   DetachedWindowRegistry,
+  normalizeDetachedWindowInitialState,
   normalizeDetachedWindowOpenOptions,
   normalizeDetachedWindowTabOwnership,
   type DetachedWindowOpenOptions,
@@ -379,6 +380,7 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
     !detachedWindowRegistry.register(
       windowInstance,
       normalizedOptions.tabOwnership,
+      normalizedOptions.sourceClientId,
     )
   ) {
     windowInstance.destroy();
@@ -444,12 +446,10 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
       const detachedWindows = BrowserWindow.getAllWindows().filter(
         (win) => win !== windowInstance && !win.isDestroyed(),
       );
-      // Tell detached renderers this is a cascade shutdown so they skip
-      // detached-closing rollback broadcasts back into the main workspace.
+      // A cascade shutdown: nothing is handed back into the closing main
+      // workspace.
       detachedWindows.forEach((win) => {
-        if (!win.webContents.isDestroyed()) {
-          win.webContents.send("windowing:detachedWindowCascadeClosing");
-        }
+        detachedWindowRegistry.markOwnershipReclaimed(win);
       });
       detachedWindows.forEach((win) => {
         setTimeout(() => {
@@ -464,9 +464,21 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
   windowInstance.on("closed", () => {
     if (isMainWindow) {
       mainWindow = null;
-    } else {
-      detachedWindowRegistry.unregister(windowInstance);
+      return;
     }
+    // A detached window's tabs go back to the window that handed them over
+    // (which hid them meanwhile) when it really closes, never on a reload:
+    // the ones it was handed, or the ones its renderer last reported. This
+    // holds however it closed, booted or not, crashed or not.
+    const handback =
+      detachedWindowRegistry.takeOwnershipToReturn(windowInstance);
+    detachedWindowRegistry.unregister(windowInstance);
+    if (!handback || quitting) return;
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send("windowing:reclaimDetachedTabs", handback);
+      }
+    });
   });
 
   // Open external links in the default browser
@@ -1288,6 +1300,7 @@ export async function startElectronMain(): Promise<void> {
             event: any,
             detachedStateToken: string,
             sourceClientId: string,
+            initialState: string,
             options?: DetachedWindowOpenOptions,
           ) => {
             const token =
@@ -1343,13 +1356,66 @@ export async function startElectronMain(): Promise<void> {
             if (quitting) {
               throw new Error("GyShell is quitting.");
             }
-            createWindow({
+            // Only a new window boots from the state: a reused one keeps its own.
+            const normalizedInitialState =
+              normalizeDetachedWindowInitialState(initialState);
+            if (!normalizedInitialState) {
+              throw new Error("Invalid detached window state.");
+            }
+            const detachedWindow = createWindow({
               role: "detached",
               detachedStateToken: token,
               sourceClientId: normalizedSourceClientId,
               tabOwnership: normalizedOptions.tabOwnership,
             });
+            // Same turn as the creation: the new renderer cannot ask for its
+            // state before it is attached.
+            if (
+              !detachedWindowRegistry.attachInitialState(
+                detachedWindow,
+                token,
+                normalizedInitialState,
+              )
+            ) {
+              detachedWindow.destroy();
+              throw new Error("Failed to hand off the detached window state.");
+            }
             return { ok: true, reused: false };
+          },
+        );
+
+        ipcMain.handle(
+          "windowing:replaceStoredState",
+          async (event: any, detachedStateToken: string, state: string) => {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (!senderWindow || senderWindow.isDestroyed()) {
+              return { ok: false };
+            }
+            return {
+              ok: detachedWindowRegistry.replaceStoredState(
+                senderWindow,
+                typeof detachedStateToken === "string"
+                  ? detachedStateToken.trim()
+                  : "",
+                state,
+              ),
+            };
+          },
+        );
+
+        ipcMain.handle(
+          "windowing:getInitialState",
+          async (event: any, detachedStateToken: string) => {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (!senderWindow || senderWindow.isDestroyed()) {
+              return null;
+            }
+            return detachedWindowRegistry.getInitialState(
+              senderWindow,
+              typeof detachedStateToken === "string"
+                ? detachedStateToken.trim()
+                : "",
+            );
           },
         );
 
@@ -1395,11 +1461,8 @@ export async function startElectronMain(): Promise<void> {
             const detachedWindows = detachedWindowRegistry.getWindows();
             const tabsByKind = detachedWindowRegistry.collectOwnership();
             detachedWindows.forEach((window) => {
-              if (!window.webContents.isDestroyed()) {
-                window.webContents.send(
-                  "windowing:detachedWindowCascadeClosing",
-                );
-              }
+              // reclaimed centrally: the caller adopts tabsByKind
+              detachedWindowRegistry.markOwnershipReclaimed(window);
             });
             await Promise.all(
               detachedWindows.map(

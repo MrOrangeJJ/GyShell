@@ -123,6 +123,83 @@ runCase('stale UI updates cannot change chat-directory recency', () => {
   )
 })
 
+runCase('chat-directory recency follows only user messages and rollbacks', () => {
+  const store = new ChatStore()
+  const session = getActiveSessionOrThrow(store)
+  session.updatedAt = 100
+
+  const assistantUpdates = [
+    {
+      type: 'ADD_MESSAGE',
+      message: createAssistantMessage('assistant-1', {
+        content: 'a',
+        timestamp: 5_000,
+      }),
+    },
+    { type: 'APPEND_CONTENT', messageId: 'assistant-1', content: 'bc' },
+    {
+      type: 'UPDATE_MESSAGE',
+      messageId: 'assistant-1',
+      patch: { streaming: false },
+    },
+    {
+      type: 'INSERT_MESSAGE',
+      message: {
+        id: 'boundary-1',
+        role: 'system',
+        type: 'compaction_boundary',
+        content: '',
+        timestamp: 6_000,
+      },
+      anchorMessageId: 'assistant-1',
+      placement: 'after',
+    },
+    { type: 'REMOVE_MESSAGE', messageId: 'boundary-1' },
+    { type: 'SESSION_RENAMED', title: 'Renamed' },
+    { type: 'DONE' },
+    { type: 'SESSION_READY' },
+  ]
+  for (const update of assistantUpdates) {
+    store.handleUiUpdate({ ...update, sessionId: session.id })
+  }
+  assertEqual(
+    session.updatedAt,
+    100,
+    'assistant output, renames and run lifecycle updates must not reorder chats',
+  )
+
+  store.handleUiUpdate({
+    type: 'ADD_MESSAGE',
+    sessionId: session.id,
+    message: {
+      id: 'user-1',
+      role: 'user',
+      type: 'text',
+      content: 'next question',
+      timestamp: 7_000,
+      backendMessageId: 'backend-user-1',
+    },
+  })
+  assertEqual(session.updatedAt, 7_000, 'a user message is chat activity')
+
+  // The backend sends ROLLBACK only once it cut the conversation.
+  const beforeRollback = Date.now()
+  store.handleUiUpdate({
+    type: 'ROLLBACK',
+    sessionId: session.id,
+    messageId: 'backend-user-1',
+  })
+  assertEqual(
+    session.messageIds.includes('user-1'),
+    false,
+    'the rollback cut the user message',
+  )
+  assertCondition(
+    (session.updatedAt || 0) >= beforeRollback,
+    'a rollback is chat activity',
+  )
+})
+
 runCase('ADD_MESSAGE increments renderListVersion for the active session', () => {
   const store = new ChatStore()
   const session = getActiveSessionOrThrow(store)

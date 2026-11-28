@@ -593,11 +593,23 @@ export interface GyShellAPI {
     ) => () => void;
   };
   windowing: {
+    /** `initialState` is the new window's serialized detached state; a reused window ignores it. */
     openDetached: (
       detachedStateToken: string,
       sourceClientId: string,
+      initialState: string,
       options?: OpenDetachedWindowOptions,
     ) => Promise<{ ok: boolean; reused?: boolean }>;
+    /**
+     * The serialized state this detached window boots from. Null in any other window or for a token it was not
+     * opened under.
+     */
+    getInitialState: (detachedStateToken: string) => Promise<string | null>;
+    /** Hands this detached window's latest serialized state to the main process, to boot from on a reload. */
+    replaceStoredState: (
+      detachedStateToken: string,
+      state: string,
+    ) => Promise<{ ok: boolean }>;
     updateTabOwnership: (
       ownership: WindowingTabOwnership,
     ) => Promise<{ ok: boolean; registered: boolean }>;
@@ -609,7 +621,13 @@ export interface GyShellAPI {
     onActivateTab: (
       callback: (target: WindowingTabTarget) => void,
     ) => () => void;
-    onDetachedWindowCascadeClosing: (callback: () => void) => () => void;
+    /** Tabs of a detached window that closed, for the window that handed them over. */
+    onReclaimDetachedTabs: (
+      callback: (payload: {
+        sourceClientId: string;
+        tabsByKind: WindowingTabOwnership;
+      }) => void,
+    ) => () => void;
   };
   // Settings
   settings: {
@@ -1081,12 +1099,21 @@ const api: GyShellAPI = {
     },
   },
   windowing: {
-    openDetached: (detachedStateToken, sourceClientId, options) =>
+    openDetached: (detachedStateToken, sourceClientId, initialState, options) =>
       ipcRenderer.invoke(
         "windowing:openDetached",
         detachedStateToken,
         sourceClientId,
+        initialState,
         options,
+      ),
+    getInitialState: (detachedStateToken) =>
+      ipcRenderer.invoke("windowing:getInitialState", detachedStateToken),
+    replaceStoredState: (detachedStateToken, state) =>
+      ipcRenderer.invoke(
+        "windowing:replaceStoredState",
+        detachedStateToken,
+        state,
       ),
     updateTabOwnership: (ownership) =>
       ipcRenderer.invoke("windowing:updateTabOwnership", ownership),
@@ -1098,11 +1125,13 @@ const api: GyShellAPI = {
       ipcRenderer.on("windowing:activateTab", handler);
       return () => ipcRenderer.off("windowing:activateTab", handler);
     },
-    onDetachedWindowCascadeClosing: (callback) => {
-      const handler = () => callback();
-      ipcRenderer.on("windowing:detachedWindowCascadeClosing", handler);
-      return () =>
-        ipcRenderer.off("windowing:detachedWindowCascadeClosing", handler);
+    onReclaimDetachedTabs: (callback) => {
+      const handler = (
+        _: IpcRendererEvent,
+        payload: { sourceClientId: string; tabsByKind: WindowingTabOwnership },
+      ) => callback(payload);
+      ipcRenderer.on("windowing:reclaimDetachedTabs", handler);
+      return () => ipcRenderer.off("windowing:reclaimDetachedTabs", handler);
     },
   },
   windowControls: {

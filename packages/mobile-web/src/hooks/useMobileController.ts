@@ -1,5 +1,9 @@
 import React from "react";
-import type { ProfileSummary, ReasoningEffort } from "@gyshell/shared";
+import {
+  resolveChatSessionActivityTime,
+  type ProfileSummary,
+  type ReasoningEffort,
+} from "@gyshell/shared";
 import { GatewayClient } from "../gateway-client";
 import {
   loadGatewayAccessTokenFromStorage,
@@ -478,12 +482,7 @@ export function useMobileController(): {
         const currentMeta = sessionMeta[sessionId];
         const nextMeta = currentMeta ? { ...currentMeta } : undefined;
         if (
-          applyRenameToUnloadedSession(
-            nextSession,
-            nextMeta,
-            update.title,
-            Date.now(),
-          )
+          applyRenameToUnloadedSession(nextSession, nextMeta, update.title)
         ) {
           if (nextSession) {
             sessions[sessionId] = nextSession;
@@ -576,15 +575,17 @@ export function useMobileController(): {
         sessionOrder.unshift(sessionId);
       }
 
-      const prevMeta = sessionMeta[sessionId];
-      sessionMeta[sessionId] = buildSessionMeta(nextSession, prevMeta, {
+      sessionMeta[sessionId] = buildSessionMeta(nextSession, currentMeta, {
         loaded: true,
-        updatedAt: Date.now(),
+        // Streamed output of chats running side by side must not reorder them.
+        updatedAt:
+          resolveChatSessionActivityTime(update, currentMeta.updatedAt, Date.now()) ??
+          currentMeta.updatedAt,
         uiRevision:
           typeof update.uiRevision === "number" &&
           Number.isFinite(update.uiRevision)
             ? update.uiRevision
-            : prevMeta?.uiRevision,
+            : currentMeta.uiRevision,
       });
 
       return {

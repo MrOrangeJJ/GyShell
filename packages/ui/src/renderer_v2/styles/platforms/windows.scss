@@ -48,42 +48,11 @@
     }
   }
 
-  // 2. Beautiful Scrollbars (Webkit)
-  // ... (keep existing scrollbar styles)
-  ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+  // Themed scrollbars (components/scrollbar.scss).
+  * {
+    @include themed-scrollbar;
   }
 
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-
-  ::-webkit-scrollbar-thumb {
-    background: color-mix(in srgb, var(--fg) 12%, transparent);
-    border-radius: 5px;
-    border: 2px solid var(--app-bg); // Creates a padding effect
-    background-clip: content-box;
-
-    &:hover {
-      background: color-mix(in srgb, var(--fg) 22%, transparent);
-      border: 2px solid var(--app-bg);
-      background-clip: content-box;
-    }
-  }
-
-  ::-webkit-scrollbar-corner {
-    background: transparent;
-  }
-
-  // 4. Terminal Specific Scrollbar Adjustments
-  // Ensure the terminal's viewport scrollbar matches the app theme
-  .xterm-viewport::-webkit-scrollbar-thumb {
-    background: color-mix(in srgb, var(--fg) 16%, transparent) !important;
-    border: none; // xterm scrollbar often looks better without the border padding trick
-    border-radius: 4px;
-  }
-  
   // Specific fix for the top-bar title region if it exists
   .top-bar {
     padding-left: 12px !important;
