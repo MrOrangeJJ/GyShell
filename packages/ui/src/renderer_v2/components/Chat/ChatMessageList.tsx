@@ -3,6 +3,8 @@ import { observer } from "mobx-react-lite";
 import type { AppStore } from "../../stores/AppStore";
 import type { ChatMessage } from "../../stores/ChatStore";
 import { MessageRow } from "./MessageRow";
+import type { ChatSearchHit } from "@gyshell/shared";
+import { revealChatRange } from "./chatFindRanges";
 import { buildChatRenderItems, type ChatRenderItem } from "./chatRenderModel";
 import {
   type ChatBannerUiState,
@@ -44,9 +46,10 @@ interface ChatMessageListProps {
   onAskDecision: (messageId: string, decision: "allow" | "deny") => void;
   onRollback: (message: ChatMessage) => void;
   onBranch: (message: ChatMessage) => void;
-  searchTargetMessageId?: string | null;
-  searchTargetVersion?: number;
-  searchMatchedMessageIds?: ReadonlySet<string>;
+  searchQuery?: string;
+  searchTarget?: ChatSearchHit | null;
+  searchNavigation?: number;
+  searchCountByMessage?: ReadonlyMap<string, number>;
 }
 
 interface ObservedChatRowProps {
@@ -110,11 +113,31 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
     onAskDecision,
     onRollback,
     onBranch,
-    searchTargetMessageId = null,
-    searchTargetVersion = -1,
-    searchMatchedMessageIds,
+    searchQuery = "",
+    searchTarget = null,
+    searchNavigation = 0,
+    searchCountByMessage,
   }) => {
     const scrollRef = React.useRef<HTMLDivElement | null>(null);
+    const activeRange = React.useRef<Range | null>(null);
+    const pendingReveal = React.useRef(false);
+    const revealRange = React.useCallback(() => {
+      if (
+        pendingReveal.current &&
+        scrollRef.current &&
+        activeRange.current &&
+        revealChatRange(scrollRef.current, activeRange.current)
+      )
+        pendingReveal.current = false;
+    }, []);
+    const reportActiveRange = React.useCallback(
+      (range: Range | null) => {
+        activeRange.current = range;
+        if (range) revealRange(); // Includes a deferred body arriving after the initial jump.
+      },
+      [revealRange],
+    );
+
     const viewportWidthRef = React.useRef<number | null>(null);
     const rowHeightsRef = React.useRef<Map<string, number>>(new Map());
     const scrollFrameRef = React.useRef<number | null>(null);
@@ -766,7 +789,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
 
     React.useLayoutEffect(() => {
       const element = scrollRef.current;
-      if (!element || session?.isLoadingInitialHistory) return;
+      if (!element || session?.isLoadingInitialHistory || searchTarget) return;
 
       const decision = resolveChatAutoScrollOnRender({
         lastMessageId,
@@ -801,37 +824,45 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
       messageCount,
       renderedTotalHeight,
       scheduleScrollMetricSync,
+      searchTarget,
       session?.isLoadingInitialHistory,
       sessionId,
     ]);
 
     React.useLayoutEffect(() => {
-      if (!searchTargetMessageId) {
-        return;
-      }
+      pendingReveal.current = !!searchTarget;
+    }, [
+      searchTarget?.messageId,
+      searchTarget?.occurrence,
+      searchQuery,
+      searchNavigation,
+    ]);
+
+    React.useLayoutEffect(() => {
       const element = scrollRef.current;
-      if (!element) {
-        return;
+      if (!element || !pendingReveal.current || !searchTarget) return;
+      if (activeRange.current) {
+        revealRange();
+      } else {
+        // Bootstrap an unmounted target using the virtual geometry. Once the
+        // actual body is mounted/hydrated, reveal its range, not the row top.
+        const index = renderItemIndexById.get(searchTarget.messageId);
+        if (index === undefined) return;
+        element.scrollTop = Math.max(
+          0,
+          virtualLayout.offsets[index] -
+            Math.max(0, (element.clientHeight - virtualLayout.heights[index]) / 2),
+        );
       }
-      const targetIndex = renderItemIndexById.get(searchTargetMessageId);
-      if (typeof targetIndex !== "number") {
-        return;
-      }
-      const targetTop = virtualLayout.offsets[targetIndex] || 0;
-      const targetHeight = virtualLayout.heights[targetIndex] || 120;
-      const nextScrollTop = Math.max(
-        0,
-        targetTop - Math.max(0, (element.clientHeight - targetHeight) / 2),
-      );
-      element.scrollTop = nextScrollTop;
       scheduleScrollMetricSync();
     }, [
       renderItemIndexById,
+      revealRange,
       scheduleScrollMetricSync,
-      searchTargetMessageId,
-      searchTargetVersion,
-      virtualLayout.heights,
-      virtualLayout.offsets,
+      searchQuery,
+      searchTarget,
+      searchNavigation,
+      virtualLayout,
     ]);
 
     const visibleItems = renderItems.slice(
@@ -1019,10 +1050,10 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
                     onBannerUiStateChange={(patch) =>
                       handleBannerUiStateChange(item.id, patch)
                     }
-                    isSearchMatch={
-                      searchMatchedMessageIds?.has(item.id) === true
-                    }
-                    isActiveSearchMatch={searchTargetMessageId === item.id}
+                    searchQuery={searchQuery}
+                    searchCount={searchCountByMessage?.get(item.id)}
+                    activeOccurrence={searchTarget?.messageId === item.id ? searchTarget.occurrence : -1}
+                    onActiveRange={reportActiveRange}
                   />
                 </ObservedChatRow>
               );

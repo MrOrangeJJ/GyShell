@@ -31,6 +31,10 @@ const entrySource = [
   `import { flushSync } from "react-dom";`,
   `import { action, makeObservable, observable } from "mobx";`,
   `import { ChatMarkdown } from "./ChatMarkdown";`,
+  `import { findChatRanges, revealChatRange } from "./chatFindRanges";`,
+  `import { useChatFindHighlights } from "./useChatFindHighlights";`,
+  `import { getChatSearchBlocks } from "@gyshell/shared/chatSearchProjection";`,
+  `Object.assign(globalThis, { findChatRanges, revealChatRange, useChatFindHighlights, getChatSearchBlocks });`,
   `import { ChatImageLightboxHost } from "./ChatImageLightbox";`,
   `import { I18nStore } from "../../stores/I18nStore";`,
   `import { ChatMediaStore } from "../../stores/ChatMediaStore";`,
@@ -369,6 +373,60 @@ window.__cases = {
     await wait();
     return { openTarget: calls.openTarget.length, openExternal: calls.openExternal.length };
   },
+  async findRanges() {
+    const tick = String.fromCharCode(96);
+    const source = [
+      'bra**ided**! BRAIDED [braided](https://hidden.invalid)  two   words',
+      '', 'left ![hidden alt](https://img.test/a.png) right',
+      '', 'two', 'soft lines', '', 'hard  ', 'break',
+      '', tick.repeat(3), '   code   braided', tick.repeat(3), '',
+      '|cell1|cell2|', '|---|---|', '|one|two|',
+    ].join('\n');
+    render(false, source);
+    const body = container.querySelector('.markdown-body');
+    const queries = ['braided', 'hidden.invalid', 'hidden alt', 'two words', 'two soft lines', 'hard break', 'code   braided', 'cell1cell2', 'left right'];
+    const blocks = getChatSearchBlocks('assistant', source);
+    const actual = queries.map(q => findChatRanges(body, q, 100).length);
+    const indexed = queries.map(q => blocks.reduce((n, b) => n + b.toLowerCase().split(q).length - 1, 0));
+    const hits = findChatRanges(body, 'braided', 2);
+    return {actual, indexed, raw: hits.map(r => r.toString()), crosses: hits[0].startContainer !== hits[0].endContainer};
+  },
+  async revealGlyph() {
+    const viewport = document.createElement('div');
+    viewport.style.cssText = 'height:90px;width:220px;overflow:auto;position:fixed;inset:0 auto auto 0';
+    const code = document.createElement('pre');
+    code.style.cssText = 'overflow:auto;white-space:pre;margin:600px 0';
+    code.textContent = 'prefix'.repeat(90) + 'needle';
+    viewport.append(code); document.body.append(viewport);
+    const range = findChatRanges(code, 'needle', 1)[0];
+    const revealed = revealChatRange(viewport, range);
+    const glyph = range.getBoundingClientRect();
+    const frame = viewport.getBoundingClientRect();
+    const scrolledBoth = code.scrollLeft > 0 && viewport.scrollTop > 0;
+    const fullyVisible = glyph.left >= frame.left && glyph.right <= frame.left + viewport.clientWidth + 1 &&
+      glyph.top >= frame.top && glyph.bottom <= frame.top + viewport.clientHeight + 1;
+    viewport.remove();
+    return { revealed, scrolledBoth, fullyVisible };
+  },
+  async findRegistration() {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const testRoot = createRoot(host);
+    const report = () => {};
+    function Row({ count, occurrence }) {
+      const ref = useChatFindHighlights('a a', 'a', count, occurrence, report);
+      return React.createElement('div', {ref, className: 'plain-text'}, 'a a');
+    }
+    const mount = (a, b) => flushSync(() => testRoot.render(React.createElement(React.Fragment, null,
+      React.createElement(Row, {count:a, occurrence:1}), React.createElement(Row, {count:b, occurrence:0}))));
+    const counts = () => ['chat-find','chat-find-active'].map(k => CSS.highlights.get(k)?.size ?? 0);
+    mount(2, 2);
+    const both = counts();
+    mount(0, 2);
+    const one = counts();
+    testRoot.unmount(); host.remove();
+    return { both, one, closed: counts() };
+  },
   async streaming() {
     store.chatMedia = new ChatMediaStore();
     render(true);
@@ -513,6 +571,21 @@ check("folderMissingAndClosed", "folders, missing files, and closed terminals", 
   same(value.alerts.length, 2, `both are reported (${JSON.stringify(value.alerts)})`);
   assert(/not found: \/nope\.txt/.test(value.alerts[0]), "the missing file is named");
   assert(/closed/.test(value.alerts[1]), "the closed terminal is reported");
+});
+
+check("findRanges", "each displayed occurrence has a DOM range, matching the history projection", (value) => {
+  same(value.actual, [4, 0, 0, 1, 1, 0, 1, 0, 0], "visible occurrence counts");
+  same(value.actual, value.indexed, "history and Chromium counts agree");
+  same(value.raw, ["braided", "BRAIDED"], "range endpoints and per-row cap");
+  assert(value.crosses, "one occurrence spans regular and bold glyphs");
+});
+
+check("revealGlyph", "reveal an offscreen occurrence inside a wide code block", (value) => {
+  assert(value.revealed && value.scrolledBoth && value.fullyVisible, JSON.stringify(value));
+});
+
+check("findRegistration", "paint and clear only the calling panel's glyphs", (value) => {
+  same(value, { both:[4,2], one:[2,1], closed:[0,0] }, "independent mounted rows/panels");
 });
 
 check("inertLinks", "javascript: links are plain text", (value) => {

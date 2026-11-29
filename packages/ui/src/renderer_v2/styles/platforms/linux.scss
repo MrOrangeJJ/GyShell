@@ -110,9 +110,4 @@
       background: color-mix(in srgb, #e04040 28%, transparent) !important;
     }
   }
-
-  // ─── Themed scrollbars (components/scrollbar.scss, as on Windows) ─────────
-  * {
-    @include themed-scrollbar;
-  }
 }

@@ -87,6 +87,7 @@ import { acquireDataFolderLock, isSameFolder } from "../../../backend/src/servic
 import { createWorkerHistoryUpgradeRunner } from "../../../backend/src/services/history/historyUpgradeWorkerClient";
 // electron-vite builds this module as its own worker chunk and returns a function that starts it
 import createHistoryUpgradeWorker from "../../../backend/src/services/history/historyUpgradeWorker?nodeWorker";
+import createChatSearchWorker from "../../../backend/src/services/history/chatSearchWorker?nodeWorker";
 import { SleepBlockerService } from "./SleepBlockerService";
 import { AgentSettingProfileService } from "../../../backend/src/services/AgentSettingProfileService";
 import { createModelProfileBridge } from "../../../backend/src/services/settings/modelProfileBridge";
@@ -702,6 +703,7 @@ export async function startElectronMain(): Promise<void> {
         // the database the upgrade above brought to the current schema
         historyStore = new HistorySqliteStore({
           filePath: resolveHistoryStoragePaths(storeDir).sqliteDbPath,
+          createChatSearchWorker,
         });
         uiHistoryService = new UIHistoryService({ store: historyStore });
         imageAttachmentService = new ImageAttachmentService(userDataDir);

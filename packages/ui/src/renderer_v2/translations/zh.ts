@@ -33,6 +33,7 @@ export const zh = {
     showLess: "收起",
     ok: "好的",
     findNoResults: "无结果",
+    findLimit: (limit: number) => `可在前 ${limit} 处匹配间切换。`,
     findResults: (current: number, total: number) => `${current}/${total}`,
   },
   settings: {

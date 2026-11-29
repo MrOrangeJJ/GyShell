@@ -23,7 +23,7 @@ import { ChatHistoryPanel } from "./ChatHistoryPanel";
 import { ChatMessageList } from "./ChatMessageList";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
 import { Select } from "../../platform/Select";
-import { reasoningLevelLabel, type ReasoningEffort } from "@gyshell/shared";
+import { reasoningLevelLabel, type ChatSearchHit, type ReasoningEffort } from "@gyshell/shared";
 import {
   profileEffortControl,
   selectProfileEffort,
@@ -204,10 +204,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     >({});
     const [findOpen, setFindOpen] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
-    const [searchResultIndex, setSearchResultIndex] = useState(-1);
-    const [searchMatches, setSearchMatches] = useState<
-      Array<{ messageId: string; position: number; preview: string }>
-    >([]);
+    const [findResult, setFindResult] = useState<{
+      sessionId: string;
+      query: string;
+      hits: ChatSearchHit[];
+      totalMatches: number;
+      index: number;
+      navigation: number;
+    } | null>(null);
     const [exportMenuStyle, setExportMenuStyle] = useState<
       React.CSSProperties | undefined
     >(undefined);
@@ -232,17 +236,21 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const activeHeaderSession =
       activeSession || store.chat.getSessionById(sessionIds[0] || "");
     const normalizedSearchQuery = searchQuery.trim();
-    const searchResultMessageIds = React.useMemo(
-      () => searchMatches.map((match) => match.messageId),
-      [searchMatches],
-    );
-    const activeSearchMatch =
-      searchResultIndex >= 0 ? searchMatches[searchResultIndex] || null : null;
-    const activeSearchMessageId = activeSearchMatch?.messageId || null;
-    const searchResultMessageIdSet = React.useMemo(
-      () => new Set(searchResultMessageIds),
-      [searchResultMessageIds],
-    );
+    // Never navigate with the previous query/session's answer during debounce.
+    const currentFind =
+      findResult?.sessionId === activeSessionId &&
+      findResult?.query === normalizedSearchQuery
+        ? findResult
+        : null;
+    const hitCount = currentFind?.hits.length ?? 0;
+    const activeSearchMatch = currentFind?.hits[currentFind.index] ?? null;
+    const searchCountByMessage = React.useMemo(() => {
+      const counts = new Map<string, number>();
+      for (const hit of currentFind?.hits ?? [])
+        counts.set(hit.messageId, hit.occurrence + 1);
+      return counts;
+    }, [currentFind?.hits]);
+
     const isOverlayOpen = store.view !== "main";
     const isThinking = activeSession?.isThinking || false;
     const isQueueMode = activeSessionId
@@ -709,73 +717,85 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       };
     }, [showExportMenu, computeExportMenuPosition]);
 
+    // Refresh on edits/completed turns, without launching a full history scan
+    // for every streamed token. Keep the selected occurrence when still present.
+    const findRevision =
+      normalizedSearchQuery && !isThinking ? activeSession?.uiRevision : undefined;
     useEffect(() => {
       let cancelled = false;
-      if (!activeSessionId || !normalizedSearchQuery) {
-        setSearchMatches([]);
-        setSearchResultIndex(-1);
-        return () => {
-          cancelled = true;
-        };
-      }
+      if (!activeSessionId || !normalizedSearchQuery) return;
       const timer = window.setTimeout(() => {
         void store.chat
-          .searchMessages(activeSessionId, normalizedSearchQuery, 2_000)
+          .searchMessages(activeSessionId, normalizedSearchQuery)
           .then((result) => {
-            if (cancelled || result === null) return;
-            const matches = Array.isArray(result?.matches)
-              ? result.matches.filter(
-                  (match: any) =>
-                    match && typeof match.messageId === "string" &&
-                    Number.isFinite(Number(match.position)),
-                )
-              : [];
-            setSearchMatches(matches);
-            setSearchResultIndex(matches.length > 0 ? 0 : -1);
+            if (cancelled) return;
+            if (!result) {
+              setFindResult(null);
+              return;
+            }
+            setFindResult((previous) => {
+              const selected =
+                previous?.sessionId === activeSessionId &&
+                previous.query === normalizedSearchQuery
+                  ? previous.hits[previous.index]
+                  : null;
+              const index = selected
+                ? result.matches.findIndex(
+                    (hit) =>
+                      hit.messageId === selected.messageId &&
+                      hit.occurrence === selected.occurrence,
+                  )
+                : 0;
+              return {
+                sessionId: activeSessionId,
+                query: normalizedSearchQuery,
+                hits: result.matches,
+                totalMatches: result.totalMatches,
+                index: Math.max(0, index),
+                navigation: previous?.navigation ?? 0,
+              };
+            });
           })
           .catch((error) => {
             if (cancelled) return;
             console.warn("Failed to search chat history:", error);
-            setSearchMatches([]);
-            setSearchResultIndex(-1);
+            setFindResult(null);
           });
       }, 150);
       return () => {
         cancelled = true;
         window.clearTimeout(timer);
       };
-    }, [activeSessionId, normalizedSearchQuery, store.chat]);
+    }, [activeSessionId, findRevision, normalizedSearchQuery, store.chat]);
 
+    const targetMessage =
+      activeSearchMatch &&
+      activeSession?.messagesById.get(activeSearchMatch.messageId);
+    const targetNeedsBody =
+      targetMessage?.deferredPayload?.fields.includes("content");
     useEffect(() => {
       if (!activeSessionId || !activeSearchMatch) return;
-      if (activeSession?.messagesById.has(activeSearchMatch.messageId)) return;
-      void store.chat
-        .loadMessagesAroundPosition(
-          activeSessionId,
-          activeSearchMatch.position,
-          300,
-        )
-        .catch((error) => {
-          console.warn("Failed to load search target chat page:", error);
-        });
+      const load = !targetMessage
+        ? store.chat.loadMessagesAroundPosition(
+            activeSessionId,
+            activeSearchMatch.position,
+            300,
+          )
+        : targetNeedsBody
+          ? store.chat.loadFullMessages(activeSessionId, [
+              activeSearchMatch.messageId,
+            ])
+          : null;
+      void load?.catch((error) =>
+        console.warn("Failed to load chat find target:", error),
+      );
     }, [
       activeSearchMatch,
-      activeSession,
+      targetMessage,
+      targetNeedsBody,
       activeSessionId,
       store.chat,
     ]);
-
-    useEffect(() => {
-      setSearchResultIndex((current) => {
-        if (!normalizedSearchQuery || searchResultMessageIds.length <= 0) {
-          return -1;
-        }
-        if (current < 0 || current >= searchResultMessageIds.length) {
-          return 0;
-        }
-        return current;
-      });
-    }, [normalizedSearchQuery, searchResultMessageIds.length]);
 
     const focusSearchInput = useCallback(() => {
       requestAnimationFrame(() => {
@@ -792,19 +812,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const closeFind = useCallback(() => {
       setFindOpen(false);
       setSearchQuery("");
-      setSearchResultIndex(-1);
+      setFindResult(null);
     }, []);
 
     const moveSearchResult = useCallback(
       (direction: "next" | "previous") => {
-        if (!normalizedSearchQuery || searchResultMessageIds.length <= 0) {
-          return;
-        }
-        setSearchResultIndex((current) =>
-          cycleSearchIndex(current, searchResultMessageIds.length, direction),
+        if (!hitCount) return;
+        setFindResult(
+          (current) =>
+            current && {
+              ...current,
+              index: cycleSearchIndex(
+                current.index,
+                current.hits.length,
+                direction,
+              ),
+              navigation: current.navigation + 1,
+            },
         );
       },
-      [normalizedSearchQuery, searchResultMessageIds.length],
+      [hitCount],
     );
 
     const handlePanelKeyDownCapture = useCallback(
@@ -1078,20 +1105,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
             value={searchQuery}
             placeholder={t.chat.searchPlaceholder}
             resultLabel={
-              normalizedSearchQuery
-                ? searchResultMessageIds.length > 0
-                  ? t.common.findResults(
-                      Math.max(0, searchResultIndex + 1),
-                      searchResultMessageIds.length,
-                    )
-                  : t.common.findNoResults
-                : ""
+              currentFind ? (hitCount
+                ? t.common.findResults(currentFind.index + 1, currentFind.totalMatches)
+                : t.common.findNoResults) : ""
             }
+            resultTitle={currentFind && currentFind.totalMatches > hitCount ? t.common.findLimit(hitCount) : undefined}
             onChange={setSearchQuery}
             onPrevious={() => moveSearchResult("previous")}
             onNext={() => moveSearchResult("next")}
             onClose={closeFind}
-            disableNavigation={searchResultMessageIds.length <= 0}
+            disableNavigation={!hitCount}
           />
         ) : null}
 
@@ -1106,9 +1129,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           onBranch={(message) => {
             void handleBranchFromMessage(message);
           }}
-          searchTargetMessageId={activeSearchMessageId}
-          searchTargetVersion={searchResultIndex}
-          searchMatchedMessageIds={searchResultMessageIdSet}
+          searchTarget={activeSearchMatch}
+          searchNavigation={currentFind?.navigation}
+          searchQuery={currentFind?.query}
+          searchCountByMessage={searchCountByMessage}
         />
 
         {store.chatDisplayMode === "seamless" &&

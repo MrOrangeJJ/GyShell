@@ -7,6 +7,7 @@ interface PanelFindBarProps {
   value: string;
   placeholder: string;
   resultLabel: string;
+  resultTitle?: string;
   onChange: (value: string) => void;
   onPrevious: () => void;
   onNext: () => void;
@@ -19,6 +20,7 @@ export const PanelFindBar: React.FC<PanelFindBarProps> = ({
   value,
   placeholder,
   resultLabel,
+  resultTitle,
   onChange,
   onPrevious,
   onNext,
@@ -61,7 +63,7 @@ export const PanelFindBar: React.FC<PanelFindBarProps> = ({
       data-panel-find-input="true"
     />
     {resultLabel ? (
-      <span className="panel-find-count">{resultLabel}</span>
+      <span className="panel-find-count" title={resultTitle}>{resultLabel}</span>
     ) : null}
     <div className="panel-find-actions">
       <button

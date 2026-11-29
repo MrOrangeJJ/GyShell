@@ -5,6 +5,7 @@ import {
   type IpcRendererEvent,
 } from "electron";
 import type {
+  ChatSearchResult,
   DesktopFileOpenErrorCode,
   RemoteImageErrorCode,
   ModelApiType,
@@ -946,7 +947,7 @@ export interface GyShellAPI {
       sessionId: string,
       query: string,
       limit?: number,
-    ) => Promise<any>;
+    ) => Promise<ChatSearchResult | null>;
     getSessionSnapshot: (sessionId: string) => Promise<{
       id: string;
       title: string;

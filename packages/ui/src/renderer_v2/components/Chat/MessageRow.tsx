@@ -18,6 +18,7 @@ import {
 import type { ChatBannerUiState } from "./chatBannerUiState";
 import { useCopyFeedback } from "../Common/useCopyFeedback";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { useChatFindHighlights } from "./useChatFindHighlights";
 
 interface MessageRowProps {
   store: AppStore;
@@ -38,8 +39,10 @@ interface MessageRowProps {
   seamlessGroupMessageIds?: string[];
   bannerUiState?: ChatBannerUiState;
   onBannerUiStateChange?: (patch: Partial<ChatBannerUiState>) => void;
-  isSearchMatch?: boolean;
-  isActiveSearchMatch?: boolean;
+  searchQuery?: string;
+  searchCount?: number;
+  activeOccurrence?: number;
+  onActiveRange?: (range: Range | null) => void;
 }
 
 const isCompletedWhitespaceAssistantText = (message: ChatMessage): boolean =>
@@ -67,12 +70,21 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     seamlessGroupMessageIds,
     bannerUiState,
     onBannerUiStateChange,
-    isSearchMatch = false,
-    isActiveSearchMatch = false,
+    searchQuery = "",
+    searchCount = 0,
+    activeOccurrence = -1,
+    onActiveRange,
   }) => {
     const session = store.chat.getSessionById(sessionId);
     const msg = session?.messagesById.get(messageId);
 
+    const findBodyRef = useChatFindHighlights(
+      msg?.content,
+      searchQuery,
+      msg?.deferredPayload?.fields.includes("content") ? 0 : searchCount,
+      activeOccurrence,
+      onActiveRange,
+    );
     const { copiedKey, markCopied } = useCopyFeedback();
 
     const normalizedAssistantGroupMessageIds = assistantGroupMessageIds.filter(
@@ -197,7 +209,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       if (groupMessages.length === 0) return null;
       return (
         <div
-          className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}${isSearchMatch ? " is-search-match" : ""}${isActiveSearchMatch ? " is-search-active" : ""}`}
+          className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}`}
         >
           {showAssistantRoleLabel && (
             <div className="message-role-label assistant">ASSISTANT</div>
@@ -227,7 +239,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     if (msg.type === "compaction_boundary") {
       return (
         <div
-          className={`message-row-container role-compaction-boundary${isSearchMatch ? " is-search-match" : ""}${isActiveSearchMatch ? " is-search-active" : ""}`}
+          className="message-row-container role-compaction-boundary"
           role="separator"
           aria-label="Context compacted"
           title="Older context was compacted above this point."
@@ -271,7 +283,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
 
     const renderAssistantRow = (children: React.ReactNode) => (
       <div
-        className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}${isSearchMatch ? " is-search-match" : ""}${isActiveSearchMatch ? " is-search-active" : ""}`}
+        className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}`}
       >
         {showAssistantRoleLabel && (
           <div className="message-role-label assistant">ASSISTANT</div>
@@ -284,13 +296,11 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     if (isUser) {
       const inputImages = msg.metadata?.inputImages || [];
       return (
-        <div
-          className={`message-row-container role-user${isSearchMatch ? " is-search-match" : ""}${isActiveSearchMatch ? " is-search-active" : ""}`}
-        >
+        <div className="message-row-container role-user">
           <div className="message-role-label user">USER</div>
           <div className="message-user-row">
             <div className={`message-text ${msg.role}`}>
-              <div className="plain-text">
+              <div ref={findBodyRef} className="plain-text">
                 {renderMentionContent(msg.content)}
                 {msg.streaming && <span className="cursor-blink" />}
               </div>
@@ -411,6 +421,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       <>
         <div className={`message-text ${msg.role}`}>
           <div
+            ref={findBodyRef}
             className={
               msg.role === "assistant" ? "markdown-body" : "plain-text"
             }

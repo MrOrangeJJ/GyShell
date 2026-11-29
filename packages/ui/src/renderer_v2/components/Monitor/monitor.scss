@@ -126,21 +126,10 @@
   background: var(--panel-bg-2);
 }
 
-// Slimmer scrollbars for the monitor's scroll containers: a 10–15px scrollbar costs up to
-// 9% of a 175px side panel. Stays within the app-wide scrollbar design: the themed
-// Windows/Linux scrollbar reads the --scrollbar-* tokens, so a local size is enough there;
-// macOS keeps its native (overlay or classic) scrollbar and only takes the thin variant.
-// No gutter is reserved while the content fits.
+// Don't reserve space in the narrow panel while its content fits.
 .monitor-panel-body,
 .monitor-scroll-area {
-  --scrollbar-size: 6px;
-  --scrollbar-thumb-inset: 1px;
   scrollbar-gutter: auto;
-}
-
-.platform-darwin .monitor-panel-body,
-.platform-darwin .monitor-scroll-area {
-  scrollbar-width: thin;
 }
 
 // ── States ───────────────────────────────────────────

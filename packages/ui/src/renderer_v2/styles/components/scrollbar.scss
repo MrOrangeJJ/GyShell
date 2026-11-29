@@ -1,50 +1,39 @@
-// One scrollbar design for the whole app, from the --scrollbar-* tokens in
-// global.scss: a transparent slot of --scrollbar-size with a rounded thumb
-// inset by --scrollbar-thumb-inset on every side.
-//
-// - Windows and Linux: native scrollbars are drawn with `themed-scrollbar`
-//   (platforms/*.scss).
-// - macOS keeps its native scrollbars (overlay or classic, per the system
-//   setting) and only takes the token colours (`native-scrollbar-colors`,
-//   platforms/darwin.scss).
-// The platform class is on the document root (App.tsx), so this covers
-// surfaces portaled to <body> as well.
-// - The terminal draws its own scrollbar (xterm scrolls a virtual viewport);
-//   Terminal/xtermView.scss gives it the same tokens on every platform.
-
-// Draws the scrollbar of the element(s) the include sits in.
-@mixin themed-scrollbar {
-  &::-webkit-scrollbar {
-    width: var(--scrollbar-size);
-    height: var(--scrollbar-size);
+// The platform class lives on <html>, so these rules also reach body portals.
+// Leave primary touch pointers and forced-colors mode to the native control.
+@media (pointer: fine) and (forced-colors: none) {
+  // Keep macOS's overlay/always-show preference; use Monitor's thin variant.
+  // Zero specificity lets deliberately hidden tab-strip scrollbars stay hidden.
+  :where(.platform-darwin) * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
   }
 
-  &::-webkit-scrollbar-track,
-  &::-webkit-scrollbar-corner {
-    background: transparent;
-  }
+  // Don't apply scrollbar-width/color here: non-auto values override the
+  // WebKit pseudo-elements in Chromium. Both axes use Monitor's compact slot.
+  :where(.platform-windows, .platform-linux) * {
+    &::-webkit-scrollbar {
+      width: var(--scrollbar-size);
+      height: var(--scrollbar-size);
+    }
 
-  &::-webkit-scrollbar-thumb {
-    // A transparent border is the inset: the thumb never touches the edge,
-    // and nothing is painted around it whatever the background below.
-    border: var(--scrollbar-thumb-inset) solid transparent;
-    border-radius: calc(var(--scrollbar-size) / 2);
-    background-color: var(--scrollbar-thumb);
-    background-clip: content-box;
-  }
+    &::-webkit-scrollbar-track,
+    &::-webkit-scrollbar-corner {
+      background: transparent;
+    }
 
-  &::-webkit-scrollbar-thumb:hover {
-    background-color: var(--scrollbar-thumb-hover);
-  }
+    &::-webkit-scrollbar-thumb {
+      border: var(--scrollbar-thumb-inset) solid transparent;
+      border-radius: calc(var(--scrollbar-size) / 2);
+      background-color: var(--scrollbar-thumb);
+      background-clip: content-box;
+    }
 
-  &::-webkit-scrollbar-thumb:active {
-    background-color: var(--scrollbar-thumb-active);
-  }
-}
+    &::-webkit-scrollbar-thumb:hover {
+      background-color: var(--scrollbar-thumb-hover);
+    }
 
-// Keeps the platform's own scrollbar (and its overlay behaviour) but paints
-// it in the token colours. Not for Windows/Linux: a standard scrollbar-color
-// takes precedence over the ::-webkit-scrollbar styling used there.
-@mixin native-scrollbar-colors {
-  scrollbar-color: var(--scrollbar-thumb) transparent;
+    &::-webkit-scrollbar-thumb:active {
+      background-color: var(--scrollbar-thumb-active);
+    }
+  }
 }

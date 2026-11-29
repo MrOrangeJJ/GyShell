@@ -1508,17 +1508,18 @@ export class UIHistoryService {
     };
   }
 
-  searchMessages(
+  async searchMessages(
     sessionId: string,
     query: string,
     limit?: number,
-  ): UiMessageSearchResult {
+  ): Promise<UiMessageSearchResult | null> {
     sessionId = requireUiHistorySessionId(sessionId);
     this.flush(sessionId, { preserveLiveTransientState: true });
-    return {
-      ...this.store.searchUiMessages(sessionId, query, limit),
-      uiRevision: this.getUiRevision(sessionId),
-    };
+    const uiRevision = this.getUiRevision(sessionId);
+    const result = await this.store.searchUiMessages(sessionId, query, limit);
+    return result && uiRevision === this.getUiRevision(sessionId)
+      ? { ...result, uiRevision }
+      : null;
   }
 
   getMessages(sessionId: string): ChatMessage[] {

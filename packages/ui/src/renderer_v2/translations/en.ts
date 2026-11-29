@@ -33,6 +33,7 @@ export const en = {
     showLess: "Show less",
     ok: "OK",
     findNoResults: "No results",
+    findLimit: (limit: number) => `Navigation is limited to the first ${limit} matches.`,
     findResults: (current: number, total: number) => `${current}/${total}`,
   },
   settings: {

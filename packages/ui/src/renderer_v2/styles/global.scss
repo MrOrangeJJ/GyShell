@@ -27,8 +27,8 @@
   /* Scrollbars (components/scrollbar.scss): a transparent slot with a
      rounded thumb inset on every side. Derived from --fg, so they follow the
      theme (set inline on this element by appTheme.ts). */
-  --scrollbar-size: 10px;
-  --scrollbar-thumb-inset: 2px;
+  --scrollbar-size: 6px;
+  --scrollbar-thumb-inset: 1px;
   --scrollbar-thumb: color-mix(in srgb, var(--fg) 20%, transparent);
   --scrollbar-thumb-hover: color-mix(in srgb, var(--fg) 30%, transparent);
   --scrollbar-thumb-active: color-mix(in srgb, var(--fg) 40%, transparent);
@@ -228,4 +228,3 @@ textarea {
 @import './components/select.scss';
 @import './platforms/windows.scss';
 @import './platforms/linux.scss';
-@import './platforms/darwin.scss';

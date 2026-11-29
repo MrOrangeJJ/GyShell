@@ -48,11 +48,6 @@
     }
   }
 
-  // Themed scrollbars (components/scrollbar.scss).
-  * {
-    @include themed-scrollbar;
-  }
-
   // Specific fix for the top-bar title region if it exists
   .top-bar {
     padding-left: 12px !important;

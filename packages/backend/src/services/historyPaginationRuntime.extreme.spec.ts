@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Worker, type WorkerOptions } from "node:worker_threads";
+import { findChatTextMatches } from "@gyshell/shared";
 import {
   AIMessage,
   HumanMessage,
@@ -26,12 +28,22 @@ const runCase = async (
   console.log(`PASS ${name}`);
 };
 
+// Electron bundles this entry. Here register tsx in the worker just as the
+// existing historyUpgrade worker suite does, so its SQLite connection is real.
+const createChatSearchWorker = (options: WorkerOptions) => {
+  const loader = import.meta.resolve('tsx/esm/api');
+  const entry = new URL('./history/chatSearchWorker.ts', import.meta.url).href;
+  const bootstrap = `import(${JSON.stringify(loader)}).then(({ register }) => { register(); return import(${JSON.stringify(entry)}); })`;
+  return new Worker(bootstrap, { ...options, eval: true });
+};
+
 const withStore = async (
   fn: (store: HistorySqliteStore) => Promise<void> | void,
 ): Promise<void> => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gyshell-history-page-"));
   const store = new HistorySqliteStore({
     filePath: path.join(dir, "history.sqlite"),
+    createChatSearchWorker,
   });
   try {
     await fn(store);
@@ -101,7 +113,7 @@ await runCase("UI cursor pages preserve order and bounded list payloads", async 
 });
 
 await runCase("server search returns positions without hydrating the transcript", async () => {
-  await withStore((store) => {
+  await withStore(async (store) => {
     const messages = Array.from({ length: 1_200 }, (_, index) =>
       uiMessage(index, index % 101 === 0 ? `needle-${index}` : `value-${index}`),
     );
@@ -112,12 +124,73 @@ await runCase("server search returns positions without hydrating the transcript"
       messages,
     };
     store.saveUiSessions([{ session, summary: buildUiSessionSummary(session) }]);
-    const result = store.searchUiMessages("ui-search-session", "needle", 5);
+    const result = await store.searchUiMessages("ui-search-session", "needle", 5);
+    assert.ok(result);
     assert.equal(result.matches.length, 5);
     assert.equal(result.totalMatches, 12);
     assert.equal(result.matches[0].position, 0);
     assert.equal(result.truncated, true);
   });
+});
+
+await runCase('Find counts visible occurrences across inline markup, not controls, hidden rows or Markdown source', async () => {
+  await withStore(async (store) => {
+    const session: UIChatSession = {
+      id: 'formatted', title: '', updatedAt: 1, uiRevision: 7,
+      messages: [
+        uiMessage(0, 'read [MENTION_FILE:#/private/dir/needle.txt#]'),
+        uiMessage(1, 'Read **nee**[dle](https://private.invalid/path) and `NEEDLE`.\n\n' +
+          'Next nee\n\ndle.   an   *inline* span.[^private-note]\n\n[^private-note]: Needle'),
+        { ...uiMessage(2, 'needle'), role: 'system' },
+        { ...uiMessage(3, 'needle'), type: 'reasoning' },
+        uiMessage(4, 'x'.repeat(15_000) + ' needle'),
+      ],
+    };
+    const save = () => store.saveUiSessions([{ session, summary: buildUiSessionSummary(session) }]);
+    save();
+    const search = (query: string, limit?: number) => store.searchUiMessages(session.id, query, limit);
+    const result = await search('nEeDlE');
+    assert.deepEqual(result, {
+      sessionId: 'formatted', query: 'nEeDlE', uiRevision: 7, truncated: false, totalMatches: 5,
+      matches: [[0, 0], [1, 0], [1, 1], [1, 2], [4, 0]].map(([position, occurrence]) => ({ messageId: `ui-${position}`, position, occurrence })),
+    });
+    assert.equal((await search('an inline span'))?.totalMatches, 1);
+    assert.equal((await search('read needle'))?.totalMatches, 2);
+    for (const hidden of ['private', 'MENTION_FILE', '↩', 'nee dle', 'Footnotes']) {
+      assert.equal((await search(hidden))?.totalMatches, 0, hidden);
+    }
+    // Same id, different source. A warm projection must never survive a rewrite.
+    session.uiRevision = 8;
+    session.messages[1] = uiMessage(1, '**rewritten**');
+    save();
+    assert.equal((await search('needle'))?.totalMatches, 2);
+    assert.equal((await search('rewritten'))?.uiRevision, 8);
+  });
+});
+
+await runCase('Find caps hits, not counts, even within one row; live revisions fence worker replies', async () => {
+  await withStore(async (store) => {
+    const session = { id: 'many', title: '', updatedAt: 1, uiRevision: 4,
+      messages: [uiMessage(0, 'a'.repeat(10_001)), uiMessage(1, 'AA')] };
+    store.saveUiSessions([{ session, summary: buildUiSessionSummary(session) }]);
+    const history = new UIHistoryService({ store });
+    history.noteUiRevision(session.id, 4);
+    const pending = history.searchMessages(session.id, 'aa', 99_999);
+    history.noteUiRevision(session.id, 5);
+    assert.equal(await pending, null);
+    const result = await history.searchMessages(session.id, 'aa', 99_999);
+    assert.equal(result?.uiRevision, 5);
+    assert.equal(result?.totalMatches, 5_001);
+    assert.equal(result?.truncated, true);
+    assert.equal(result?.matches.length, 2_000);
+    assert.deepEqual(result?.matches[1999], { messageId: 'ui-0', position: 0, occurrence: 1999 });
+    assert.deepEqual((await store.searchUiMessages(session.id, ' '))?.matches, []);
+  });
+  // UTF-16 DOM offsets survive Unicode case folding and grapheme prefixes;
+  // regexp metacharacters stay literal, overlapping occurrences are not counted.
+  assert.deepEqual(findChatTextMatches('İ🦊[K]a[K]', '[k]'), [{ start: 3, end: 6 }, { start: 7, end: 10 }]);
+  assert.deepEqual(findChatTextMatches('aaaaa', 'AA'), [{ start: 0, end: 2 }, { start: 2, end: 4 }]);
+  assert.deepEqual(findChatTextMatches('a'.repeat(1_000_000), 'a', 1), [{ start: 0, end: 1 }]);
 });
 
 await runCase("runtime checkpoints retain raw history while loading a bounded marker tail", async () => {

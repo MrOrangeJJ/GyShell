@@ -315,6 +315,17 @@ body.chat-drag-selection-suppressed * {
   min-width: 0;
 }
 
+// Custom Highlights paint glyphs only; they never affect virtual row heights.
+::highlight(chat-find) {
+  background-color: color-mix(in srgb, var(--warning) 38%, var(--panel-bg));
+  color: var(--fg);
+}
+
+::highlight(chat-find-active) {
+  background-color: var(--accent);
+  color: var(--panel-bg);
+}
+
 /* CLI Style Message Rows */
 .message-row-container {
   width: 100%;
@@ -335,14 +346,6 @@ body.chat-drag-selection-suppressed * {
   &.role-compaction-boundary {
     padding: 8px 16px;
     background: transparent;
-  }
-
-  &.is-search-match {
-    background: color-mix(in srgb, var(--accent) 7%, transparent);
-  }
-
-  &.is-search-active {
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
   }
 
   &.role-assistant.is-group-continuation {

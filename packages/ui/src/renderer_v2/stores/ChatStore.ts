@@ -11,7 +11,9 @@ import { ChatQueueStore, type QueueItem } from "./ChatQueueStore";
 import type { InputImageAttachment, UserInputPayload } from "../lib/userInput";
 import { WINDOW_CONTEXT } from "../lib/windowing";
 import {
+  createChatSearch,
   createChatTextGeometryShape,
+  type ChatSearchResult,
   encodeOpaqueStringPair,
   extractCommandOutputDisplayText,
   isChatSessionActivityUpdate,
@@ -3276,61 +3278,32 @@ export class ChatStore {
   async searchMessages(
     sessionId: string,
     query: string,
-    limit = 500,
-  ): Promise<any> {
+    limit?: number,
+  ): Promise<ChatSearchResult | null> {
     const search = window.gyshell.agent.searchUiMessages;
     if (typeof search === "function") {
-      const requestedRevision = this.getSessionById(sessionId)?.uiRevision || 0;
-      const first = await search(sessionId, query, limit);
-      const firstResponseRevision =
-        this.getSessionById(sessionId)?.uiRevision || requestedRevision;
-      if (!this.isVersionedResponseStale(first, firstResponseRevision)) {
-        return first;
+      // A mutation can invalidate a scan mid-batch, or overtake its IPC reply.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await search(sessionId, query, limit);
+        const revision = this.getSessionById(sessionId)?.uiRevision || 0;
+        if (result && !this.isVersionedResponseStale(result, revision)) return result;
       }
-
-      // Search is synchronous in the backend but its IPC response can arrive
-      // after a live update. Retry once without showing a loading/error state;
-      // if the second answer is still old, the caller keeps its current result.
-      const currentRevision =
-        this.getSessionById(sessionId)?.uiRevision || firstResponseRevision;
-      const retry = await search(sessionId, query, limit);
-      return this.isVersionedResponseStale(retry, currentRevision)
-        ? null
-        : retry;
+      return null;
     }
+    // Older transports without search can only inspect already loaded rows.
+    const { getChatSearchBlocks } = await import("@gyshell/shared/chatSearchProjection");
     const session = this.getSessionById(sessionId);
-    const normalized = String(query || "")
-      .trim()
-      .toLowerCase();
-    const matches = session
-      ? session.messageIds
-          .map((id, position) => ({
-            id,
-            position,
-            message: session.messagesById.get(id),
-          }))
-          .filter(
-            (entry) =>
-              !!entry.message &&
-              normalized.length > 0 &&
-              String(entry.message.content || "")
-                .toLowerCase()
-                .includes(normalized),
-          )
-          .slice(0, limit)
-          .map((entry) => ({
-            messageId: entry.id,
-            position: entry.position,
-            preview: entry.message?.content || "",
-          }))
-      : [];
-    return {
-      sessionId,
-      query: String(query || ""),
-      matches,
-      totalMatches: matches.length,
-      truncated: false,
-    };
+    const { result, add } = createChatSearch(sessionId, query, session?.uiRevision || 0, limit);
+    if (!result.query || !session) return result;
+    session.messageIds.forEach((id, index) => {
+      const message = session.messagesById.get(id);
+      if (message?.type !== "text") return;
+      const position = session.geometryLoaded
+        ? (session.messagePositionById?.get(id) ?? index)
+        : (session.loadedStartPosition ?? 0) + index;
+      add(id, position, getChatSearchBlocks(message.role, message.content));
+    });
+    return result;
   }
 
   async loadChatHistory(

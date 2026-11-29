@@ -1,4 +1,5 @@
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import process from "node:process";
 import { TerminalService } from "../../services/TerminalService";
 import { FileSystemService } from "../../services/FileSystemService";
@@ -110,7 +111,10 @@ export async function startGyBackend(): Promise<void> {
     fileSystemService,
     terminalService,
   );
-  const historyStore = new HistorySqliteStore();
+  // The standalone ESM build emits the search worker alongside its main entry.
+  const historyStore = new HistorySqliteStore({
+    createChatSearchWorker: (options) => new Worker(new URL('./chatSearchWorker.js', import.meta.url), options),
+  });
   process.once("exit", () => {
     terminalService.closePersistedState();
     historyStore.close();

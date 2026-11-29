@@ -1,5 +1,5 @@
 import type { ChatMessage, UIChatSession } from "../../types/ui-chat";
-import type { UiMessageGeometryIndex } from "@gyshell/shared";
+import type { ChatSearchResult, UiMessageGeometryIndex } from "@gyshell/shared";
 import type { NativeSidecarRecord } from "../model/nativeSidecar";
 
 export interface StoredChatMessageRecord {
@@ -58,20 +58,7 @@ export interface UiMessagePageRequest {
 
 export type { UiMessageGeometryIndex };
 
-export interface UiMessageSearchMatch {
-  messageId: string;
-  position: number;
-  preview: string;
-}
-
-export interface UiMessageSearchResult {
-  sessionId: string;
-  query: string;
-  matches: UiMessageSearchMatch[];
-  totalMatches: number;
-  truncated: boolean;
-  uiRevision: number;
-}
+export type UiMessageSearchResult = ChatSearchResult;
 
 export interface UiFullMessagesResult {
   sessionId: string;

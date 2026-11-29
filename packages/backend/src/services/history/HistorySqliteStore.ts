@@ -22,6 +22,7 @@ import {
   type UISessionSummaryRecord,
 } from "./historyTypes";
 import {
+  createChatSearch,
   createChatTextGeometryShape,
   extractCommandOutputDisplayText,
   parseCommandOutputContractV1,
@@ -39,6 +40,8 @@ import {
   type DatabaseHandle,
 } from "./betterSqlite3Runtime";
 import { resolveHistoryStoragePaths } from "./historyStoragePaths";
+import { ChatSearchWorkerClient, type ChatSearchWorkerFactory } from "./chatSearchWorkerClient";
+import type { createSqliteChatSearch } from "./chatSearchSqlite";
 import {
   HISTORY_SCHEMA_VERSION,
   HISTORY_V2_PLAN,
@@ -96,6 +99,7 @@ export interface HistoryOpenOptions {
 
 interface HistorySqliteStoreOptions extends HistoryOpenOptions {
   filePath?: string;
+  createChatSearchWorker?: ChatSearchWorkerFactory;
 }
 
 export interface ReadFileImageSupplementRepairOptions {
@@ -1218,11 +1222,16 @@ const createUiMessageGeometryEntry = (
 export class HistorySqliteStore {
   private readonly filePath: string;
   private readonly db: DatabaseHandle;
+  private readonly searchWorker?: ChatSearchWorkerClient;
+  private localSearch?: ReturnType<typeof createSqliteChatSearch>;
   constructor(options?: HistorySqliteStoreOptions) {
     this.filePath =
       options?.filePath || resolveHistoryStoragePaths().sqliteDbPath;
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     this.db = HistorySqliteStore.openAtCurrentSchema(this.filePath, options);
+    if (options?.createChatSearchWorker && this.filePath !== ':memory:') {
+      this.searchWorker = new ChatSearchWorkerClient(this.filePath, options.createChatSearchWorker);
+    }
   }
 
   /**
@@ -1410,6 +1419,8 @@ export class HistorySqliteStore {
   }
 
   close(): void {
+    this.searchWorker?.close();
+    this.localSearch = undefined;
     this.db.close();
   }
 
@@ -2732,63 +2743,21 @@ export class HistorySqliteStore {
     }).immediate();
   }
 
-  searchUiMessages(
+  async searchUiMessages(
     sessionId: string,
     query: string,
-    limit = 500,
-  ): UiMessageSearchResult {
-    const normalizedQuery = String(query || "").trim();
-    const safeLimit = Math.min(2_000, Math.max(1, Math.floor(limit || 500)));
-    const uiRevision = this.getUiSessionSummary(sessionId)?.uiRevision || 0;
-    if (!normalizedQuery) {
-      return {
-        sessionId,
-        query: "",
-        matches: [],
-        totalMatches: 0,
-        truncated: false,
-        uiRevision,
-      };
+    limit?: number,
+  ): Promise<UiMessageSearchResult | null> {
+    const revision = () => this.getUiSessionSummary(sessionId)?.uiRevision ?? 0;
+    if (typeof query !== 'string' || !query.trim()) return createChatSearch(sessionId, '', revision(), limit).result;
+    if (this.searchWorker) {
+      const result = await this.searchWorker.search(sessionId, query, limit);
+      return result.uiRevision === revision() ? result : null;
     }
-    const escaped = normalizedQuery.replace(/[\\%_]/g, "\\$&");
-    const pattern = `%${escaped}%`;
-    const totalRow = this.db
-      .prepare(
-        `SELECT COUNT(*) AS count
-         FROM ui_session_messages
-         WHERE session_id = ?
-           AND message_type = 'text'
-           AND content LIKE ? ESCAPE '\\' COLLATE NOCASE`,
-      )
-      .get(sessionId, pattern) as { count: number };
-    const rows = this.db
-      .prepare(
-        `SELECT position, ui_message_id, substr(content, 1, 240) AS content
-         FROM ui_session_messages
-         WHERE session_id = ?
-           AND message_type = 'text'
-           AND content LIKE ? ESCAPE '\\' COLLATE NOCASE
-         ORDER BY position ASC
-         LIMIT ?`,
-      )
-      .all(sessionId, pattern, safeLimit) as Array<{
-      position: number;
-      ui_message_id: string;
-      content: string;
-    }>;
-    const totalMatches = Number(totalRow?.count || 0);
-    return {
-      sessionId,
-      query: normalizedQuery,
-      matches: rows.map((row) => ({
-        messageId: row.ui_message_id,
-        position: row.position,
-        preview: row.content,
-      })),
-      totalMatches,
-      truncated: totalMatches > rows.length,
-      uiRevision,
-    };
+    // Direct/in-memory embedders have no shipped worker entry. Production
+    // runtimes inject their own packaged worker; both paths use the same reader.
+    this.localSearch ??= (await import('./chatSearchSqlite')).createSqliteChatSearch(this.db);
+    return this.localSearch(sessionId, query, limit);
   }
 
   listUiSessions(): UIChatSession[] {
