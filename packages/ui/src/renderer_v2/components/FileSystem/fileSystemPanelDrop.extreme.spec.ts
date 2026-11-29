@@ -118,6 +118,7 @@ const unsupportedSource = {
   runtimeState: "ready",
 };
 
+const opens = [];
 const store = {
   i18n: new I18nStore(),
   fileSystemClipboard: null,
@@ -138,7 +139,10 @@ const store = {
     return { id: "transfer-1" };
   },
   cancelFileTransferTask: async () => {},
-  openFileEditorFromFileSystem: async () => {},
+  openFileTarget: async (file, options) => {
+    opens.push([file.path, options.invert]);
+    return { ok: true };
+  },
 };
 
 window.gyshell = {
@@ -147,7 +151,7 @@ window.gyshell = {
     get() {
       return async () => {
         counters.filesystemCalls += 1;
-        return { path: "/target", entries: [] };
+        return { path: "/target", entries: [{ name: "note.txt", path: "/target/note.txt", isDirectory: false }] };
       };
     },
   }),
@@ -225,6 +229,22 @@ window.__cases = {
   },
   async validSourceTerminal() {
     return runDrop(payload("source-terminal"));
+  },
+  async enterOpensSelection() {
+    const panel = container.querySelector(".panel-filesystem");
+    const refresh = panel.querySelector('button[title="Refresh"]');
+    refresh.click();
+    await wait();
+    const enter = (element, options = {}) => element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }));
+    enter(panel); // no selection
+    panel.querySelector(".filesystem-row").click();
+    await wait();
+    enter(refresh); // do not override a control's own Enter action
+    enter(panel, { repeat: true });
+    enter(panel);
+    enter(panel, { metaKey: true });
+    enter(panel, { ctrlKey: true });
+    return opens;
   },
 };
 
@@ -328,6 +348,11 @@ for (const [caseName, label] of [
     assert(value.counters.filesystemCalls === 0, "no filesystem I/O may run");
   });
 }
+
+check("enterOpensSelection", "Enter opens the selected entry and Cmd/Ctrl invert the action", (value) => {
+  const expected = [false, true, true].map((invert) => ["/target/note.txt", invert]);
+  assert(JSON.stringify(value) === JSON.stringify(expected), `unexpected open calls: ${JSON.stringify(value)}`);
+});
 
 check("validSourceTerminal", "valid exact filesystem source starts one transfer", (value) => {
   assert(value.defaultPrevented === true, "the valid custom drop must be consumed");

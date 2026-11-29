@@ -1,8 +1,6 @@
 import React from "react";
 import { observer } from "mobx-react-lite";
 import { Check, Copy, CornerUpLeft, GitBranch } from "lucide-react";
-import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import type { AppStore } from "../../stores/AppStore";
 import type { ChatMessage } from "../../stores/ChatStore";
 import { renderMentionContent } from "../../lib/MentionParser";
@@ -18,10 +16,8 @@ import {
   SeamlessToolGroupBanner,
 } from "./ChatBanner";
 import type { ChatBannerUiState } from "./chatBannerUiState";
-import {
-  copyTextToClipboard,
-  useCopyFeedback,
-} from "../Common/useCopyFeedback";
+import { useCopyFeedback } from "../Common/useCopyFeedback";
+import { ChatMarkdown } from "./ChatMarkdown";
 
 interface MessageRowProps {
   store: AppStore;
@@ -46,72 +42,11 @@ interface MessageRowProps {
   isActiveSearchMatch?: boolean;
 }
 
-const extractNodeText = (node: React.ReactNode): string => {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (!node) return "";
-  if (Array.isArray(node))
-    return node.map((item) => extractNodeText(item)).join("");
-  if (React.isValidElement(node)) return extractNodeText(node.props.children);
-  return "";
-};
-
 const isCompletedWhitespaceAssistantText = (message: ChatMessage): boolean =>
   message.role === "assistant" &&
   message.type === "text" &&
   message.streaming !== true &&
   !/\S/.test(String(message.content || ""));
-
-const CodeCopyLabelContext = React.createContext("Copy code");
-
-/**
- * A fenced code block with its copy button. Defined once at module level so
- * every markdown re-render while a reply streams reuses the same component
- * type: the block and its button keep their DOM nodes (hover state, a press
- * in progress) instead of being remounted on each appended token. The copy
- * reads the block's text when clicked, so it copies what is shown then.
- */
-const MarkdownCodeBlock: React.FC<
-  React.ComponentPropsWithoutRef<"pre"> & ExtraProps
-> = ({ node: _node, children, ...props }) => {
-  const label = React.useContext(CodeCopyLabelContext);
-  const { copiedKey, markCopied } = useCopyFeedback();
-  const copyCode = async () => {
-    const payload = extractNodeText(children).replace(/\n$/, "");
-    if (await copyTextToClipboard(payload)) markCopied("code");
-  };
-  return (
-    <div className="markdown-pre-wrap">
-      <div className="markdown-pre-toolbar">
-        <button
-          type="button"
-          className="message-copy-btn markdown-pre-copy-btn"
-          title={label}
-          aria-label={label}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            void copyCode();
-          }}
-        >
-          {copiedKey === "code" ? <Check size={12} /> : <Copy size={12} />}
-        </button>
-      </div>
-      <pre {...props}>{children}</pre>
-    </div>
-  );
-};
-
-const MarkdownLink: React.FC<
-  React.ComponentPropsWithoutRef<"a"> & ExtraProps
-> = ({ node: _node, ...props }) => (
-  <a {...props} target="_blank" rel="noopener noreferrer" />
-);
-
-const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
-const MARKDOWN_COMPONENTS: Components = {
-  pre: MarkdownCodeBlock,
-  a: MarkdownLink,
-};
 
 export const MessageRow: React.FC<MessageRowProps> = observer(
   ({
@@ -481,14 +416,13 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
             }
           >
             {msg.role === "assistant" ? (
-              <CodeCopyLabelContext.Provider value={turnActionLabels.copyCode}>
-                <ReactMarkdown
-                  remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-                  components={MARKDOWN_COMPONENTS}
-                >
-                  {msg.content}
-                </ReactMarkdown>
-              </CodeCopyLabelContext.Provider>
+              <ChatMarkdown
+                store={store}
+                sessionId={sessionId}
+                content={msg.content}
+                streaming={msg.streaming === true}
+                copyCodeLabel={turnActionLabels.copyCode}
+              />
             ) : (
               msg.content
             )}

@@ -678,6 +678,58 @@ button:disabled {
   word-break: break-word;
 }
 
+/* File links of replies: a tap copies the path. */
+.md-file-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent, inherit);
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline dotted;
+  cursor: pointer;
+}
+
+.md-image {
+  display: block;
+  max-width: 100%;
+  margin: 6px 0;
+}
+
+.md-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+  border-radius: 4px;
+  border: 1px solid var(--tool-border);
+}
+
+.md-image-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 4px 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--tool-border);
+  border-radius: 4px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.md-image-note-action {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--tool-border);
+  border-radius: 3px;
+  background: var(--tool-soft);
+  color: inherit;
+  font-size: 12px;
+}
+
 .bubble footer {
   margin-top: 6px;
   display: flex;
@@ -2655,6 +2707,11 @@ button:disabled {
   background: #d7f5e3;
   color: #1f8a4d;
   flex-shrink: 0;
+}
+
+.toast-card.is-error .toast-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .toast-body {

@@ -1,6 +1,7 @@
 import { autorun, isObservable, isObservableArray, runInAction } from "mobx";
 import { applyModelSettingsChange } from "@gyshell/shared";
 import { AppStore } from "./AppStore";
+import { ChatMediaStore } from "./ChatMediaStore";
 import { ChatStore } from "./ChatStore";
 import {
   asComposableProfile,
@@ -2864,6 +2865,50 @@ const run = async (): Promise<void> => {
         JSON.stringify([tabId]),
         "backend reconciliation should preserve the monitor panel binding",
       );
+    },
+  );
+
+  await runCase(
+    "showing a folder in the Files panel keeps the tab order",
+    async () => {
+      const store = new AppStore();
+      const entry = (id: string) => ({
+        id,
+        name: id,
+        host: `${id}.example.test`,
+        port: 22,
+        username: "deploy",
+        authMethod: "password",
+        password: "secret",
+      });
+      store.settings = {
+        connections: { ssh: [entry("ssh-a"), entry("ssh-b"), entry("ssh-c")], proxies: [], tunnels: [] },
+      } as any;
+      (store.layout as any).saveLayoutDebounced = () => {};
+      store.layout.setViewport(1400, 900);
+      // the same layout setup as "background SSH tab binds to future filesystem and monitor panels"
+      store.layout.ensurePrimaryPanelForKind("listPanel");
+      for (const kind of ["terminal", "chat"] as const) {
+        const existing = store.layout.getPrimaryPanelId(kind);
+        if (existing) store.layout.removePanel(existing);
+      }
+      const tabIds = ["ssh-a", "ssh-b", "ssh-c"].map((id) =>
+        store.createSshTab(id, undefined, { ensurePanel: false, attachToPanel: false, startRuntime: false }),
+      );
+      const panelId = store.layout.ensurePrimaryPanelForKind("filesystem");
+      assertCondition(Boolean(panelId), "a Files panel is created");
+      const before = store.layout.getPanelTabIds(panelId!);
+      assertEqual(JSON.stringify(before), JSON.stringify(tabIds), "the panel hosts the three tabs");
+
+      const outcome = store.revealInFileSystemPanel(tabIds[0]!, "/srv");
+      assertEqual(outcome.ok, true, "the folder is shown");
+      assertEqual(
+        JSON.stringify(store.layout.getPanelTabIds(panelId!)),
+        JSON.stringify(before),
+        "the tab it already held stays where it was",
+      );
+      assertEqual(store.layout.getPanelActiveTabId(panelId!), tabIds[0], "and becomes the active tab");
+      assertEqual(store.fileSystemRevealRequest?.path, "/srv", "the panel is asked to list the folder");
     },
   );
 
@@ -5810,9 +5855,154 @@ const run = async (): Promise<void> => {
           }),
           "detached file editor should seed the loading snapshot for the requested path",
         );
+
+        // opened at a line (a chat file link): the line reaches the new window
+        assertEqual(
+          await store.openDetachedFileEditorForPath("term-a", "/tmp/demo.txt", {
+            line: 42,
+          }),
+          true,
+          "a detached editor opened at a line should open",
+        );
+        const atLine = parseDetachedWindowState(openDetachedCalls[1].initialState);
+        assertEqual(
+          atLine?.fileEditorSnapshot?.revealLine,
+          42,
+          "the line to show survives the detached window state round-trip",
+        );
+        await store.openDetachedFileEditorForPath("term-a", "/tmp/demo.txt", {
+          line: 0,
+        });
+        const badLine = parseDetachedWindowState(openDetachedCalls[2].initialState);
+        assertCondition(
+          badLine !== null && badLine.fileEditorSnapshot?.revealLine === undefined,
+          "an invalid line is left out rather than spoiling the whole detached state",
+        );
       } finally {
         (globalThis as any).window = originalWindow;
       }
+    },
+  );
+
+  await runCase(
+    "openFileTarget routes files to the OS, asks before large remote downloads, and words failures",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const openCalls: Array<[string, string]> = [];
+      const confirms: string[] = [];
+      let confirmAnswer = false;
+      let openResult: any = { ok: true };
+      try {
+        (globalThis as any).window = {
+          localStorage: createStorage(new Map()),
+          sessionStorage: createStorage(new Map()),
+          confirm: (message: string) => {
+            confirms.push(message);
+            return confirmAnswer;
+          },
+          gyshell: {
+            filesystem: {
+              openWithSystem: async (terminalId: string, filePath: string) => {
+                openCalls.push([terminalId, filePath]);
+                return openResult;
+              },
+            },
+          },
+        };
+        const store = new AppStore();
+        const tab = (id: string, type: "local" | "ssh") => ({
+          id,
+          title: id,
+          config: { type, id, title: id, cols: 80, rows: 24 },
+          capabilities: { supportsFilesystem: true, supportsMonitor: false },
+          connectionRef: { type },
+          runtimeState: "ready",
+        });
+        store.terminalTabs = [tab("local-a", "local"), tab("ssh-a", "ssh")] as any;
+        const t = store.i18n.t;
+        const MB = 1024 * 1024;
+
+        const huge = await store.openFileTarget({ terminalId: "ssh-a", path: "/srv/huge.tar", size: 600 * MB });
+        assertEqual(JSON.stringify(huge), JSON.stringify({ ok: false, message: t.fileOpen.errors.tooLarge(512) }), "over 512 MB is refused here");
+        assertEqual(openCalls.length + confirms.length, 0, "without asking or downloading");
+
+        const large = { terminalId: "ssh-a", path: "/srv/logs.tar", size: 100 * MB };
+        assertEqual(JSON.stringify(await store.openFileTarget(large)), JSON.stringify({ ok: true }), "declining the download is no error");
+        assertEqual(confirms.length, 1, "a 100 MB remote file asks first");
+        assertEqual(openCalls.length, 0, "and is not opened when declined");
+        confirmAnswer = true;
+        await store.openFileTarget(large);
+        assertEqual(JSON.stringify(openCalls), JSON.stringify([["ssh-a", "/srv/logs.tar"]]), "accepted: opened with the OS");
+
+        await store.openFileTarget({ terminalId: "local-a", path: "/tmp/big.tar", size: 100 * MB });
+        assertEqual(confirms.length, 2, "a local file never asks");
+
+        const beforeNoApp = openCalls.length;
+        assertEqual(
+          JSON.stringify(await store.openFileTarget({ terminalId: "ssh-a", path: "/var/log/syslog.1", size: 500_000 })),
+          JSON.stringify({ ok: false, notice: true, message: t.filesystem.previewUnsupportedType("syslog.1") }),
+          "a file no common app opens is not downloaded just to fail",
+        );
+        assertEqual(openCalls.length, beforeNoApp, "nothing reached the OS for it");
+        openResult = { ok: false, error: "Remote folders cannot be opened with a local app.", code: "remoteFolder" };
+        assertEqual(
+          JSON.stringify(await store.openFileTarget({ terminalId: "ssh-a", path: "/srv/report.pdf", size: 10 }, { mode: "system" })),
+          JSON.stringify({ ok: false, message: t.fileOpen.errors.remoteFolder }),
+          "a coded failure is worded in the UI language",
+        );
+        openResult = { ok: false, error: "boom" };
+        assertEqual(
+          JSON.stringify(await store.openFileTarget({ terminalId: "local-a", path: "/tmp/a.zip", size: 10 })),
+          JSON.stringify({ ok: false, message: t.fileOpen.failed("boom") }),
+          "an uncoded OS failure keeps its detail",
+        );
+
+        const callsBefore = openCalls.length;
+        assertEqual(
+          JSON.stringify(await store.openFileTarget({ terminalId: "local-a", path: "/tmp/a.zip", size: 10 }, { mode: "internal" })),
+          JSON.stringify({ ok: false, notice: true, message: t.filesystem.previewUnsupportedType("a.zip") }),
+          "the editor asked for a file it cannot show says so",
+        );
+        assertEqual(
+          JSON.stringify(await store.openFileTarget({ terminalId: "gone", path: "/tmp/a.txt", size: 1 })),
+          JSON.stringify({ ok: false, message: t.fileOpen.terminalUnavailable }),
+          "a closed tab is reported",
+        );
+        assertEqual(openCalls.length, callsBefore, "neither reaches the OS");
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "the chat image lightbox keeps its image's URL valid until it closes",
+    async () => {
+      const store = new AppStore();
+      const revoked: string[] = [];
+      let created = 0;
+      // a 15-byte budget: a second 10-byte image would evict the first
+      (store as any).chatMedia = new ChatMediaStore(
+        15,
+        () => `blob:${++created}`,
+        (url) => revoked.push(url),
+      );
+      const payload = { contentBase64: Buffer.alloc(10).toString("base64"), mimeType: "image/png" };
+      const first = await store.chatMedia.load("a", async () => payload);
+      store.openChatImageLightbox({
+        mediaKey: "a",
+        url: first.url,
+        alt: "",
+        caption: "a.png",
+        fileName: "a.png",
+      });
+      await store.chatMedia.load("b", async () => payload);
+      assertEqual(revoked.length, 0, "the image the lightbox shows is not revoked while it is open");
+      assertEqual(store.chatImageLightbox?.url, first.url, "the lightbox shows it");
+
+      store.closeChatImageLightbox();
+      assertEqual(store.chatImageLightbox, null, "closed");
+      assertEqual(JSON.stringify(revoked), JSON.stringify([first.url]), "closed and over budget: it goes");
     },
   );
 

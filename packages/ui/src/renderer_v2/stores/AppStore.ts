@@ -19,6 +19,8 @@ import {
   normalizeModelRequestParameters,
   readOpaqueNonBlankString,
   resolveModelEndpoint,
+  REMOTE_OPEN_MAX_BYTES,
+  type DesktopFileOpenErrorCode,
   type ModelRole,
   type ModelSettingsChange,
   type PanelTabDisplayModePreference,
@@ -34,6 +36,8 @@ import type {
   ProxyEntry,
   TunnelEntry,
   TerminalViewMode,
+  ChatRemoteImagesPolicy,
+  FileOpenAction,
 } from "../lib/ipcTypes";
 import { applyAppThemeFromTerminalScheme } from "../theme/appTheme";
 import { resolveTheme } from "../theme/themes";
@@ -49,7 +53,17 @@ import {
 import { I18nStore } from "./I18nStore";
 import { ChatStore } from "./ChatStore";
 import { LayoutStore } from "./LayoutStore";
-import { FileEditorStore } from "./FileEditorStore";
+import { FileEditorStore, type OpenFileEditorOptions } from "./FileEditorStore";
+import { ChatMediaStore } from "./ChatMediaStore";
+import {
+  fileNameOfPath,
+  planFileOpen,
+  type FileOpenMode,
+} from "../lib/fileOpenAction";
+import {
+  MEDIA_PREVIEW_MAX_BYTES,
+  TEXT_PREVIEW_MAX_BYTES,
+} from "../lib/filePreviewSupport";
 import {
   buildLayoutTree,
   listPanels,
@@ -70,7 +84,10 @@ import {
   type WindowingTabOwnership,
   type WindowingTerminalTabSnapshot,
 } from "../lib/windowing";
-import type { FileEditorSnapshot } from "../lib/fileEditorSnapshot";
+import {
+  isRevealLine,
+  type FileEditorSnapshot,
+} from "../lib/fileEditorSnapshot";
 import {
   canReconnectTerminalRuntime,
   resolveTerminalConnectionCapabilities,
@@ -87,6 +104,52 @@ const upsertById = <T extends { id: string }>(list: T[], entry: T): T[] => {
 
 const removeById = <T extends { id: string }>(list: T[], id: string): T[] =>
   list.filter((x) => x.id !== id);
+
+const toErrorText = (error: unknown): string =>
+  error instanceof Error && error.message.trim()
+    ? error.message
+    : String(error || "Operation failed.");
+
+/** Opening a remote file larger than this with a local app asks first: it is downloaded. */
+const REMOTE_OPEN_CONFIRM_BYTES = 64 * 1024 * 1024;
+
+/** A file or folder on the machine of one terminal tab. */
+export interface FileOpenTarget {
+  terminalId: string;
+  path: string;
+  isDirectory?: boolean;
+  size?: number;
+  /** 1-based line to show in GyShell's editor. */
+  line?: number;
+}
+
+/** `notice`: nothing went wrong, GyShell just cannot show the file (a status line, not an error). */
+export type FileOpenOutcome =
+  | { ok: true }
+  | { ok: false; message: string; notice?: true };
+
+/** A chat image shown in the window-wide lightbox; see openChatImageLightbox. */
+export interface ChatImageLightboxRequest {
+  /** ChatMediaStore key of the image, retained while the lightbox shows it. */
+  mediaKey: string;
+  url: string;
+  alt: string;
+  caption: string;
+  /** File name offered by "Save Image As". */
+  fileName: string;
+  /** The image's type, which names the extension "Save Image As" adds when the name has none. */
+  mimeType?: string;
+  /** The terminal file the image was read from; absent for web images. */
+  fileTarget?: FileOpenTarget;
+}
+
+/** A folder the Files panel lists next (and an entry it selects), set by revealInFileSystemPanel. */
+export interface FileSystemRevealRequest {
+  terminalId: string;
+  path: string;
+  selectPath?: string;
+  nonce: number;
+}
 
 const normalizeTerminalTitle = (value: unknown, fallback: string): string => {
   const title = String(value || "").trim();
@@ -480,6 +543,14 @@ export class AppStore {
   terminalSelections: Record<string, string> = {};
   fileSystemClipboard: FileSystemClipboardState | null = null;
   fileTransferTasks: Record<string, FileTransferTaskSnapshot> = {};
+  fileSystemRevealRequest: FileSystemRevealRequest | null = null;
+  private fileSystemRevealNonce = 0;
+  /**
+   * The open chat image lightbox. Held here, not in the image's chat row, so
+   * it stays open while the chat scrolls the row away (virtualization unmounts it).
+   */
+  chatImageLightbox: ChatImageLightboxRequest | null = null;
+  private releaseChatImageLightboxMedia: (() => void) | null = null;
 
   xtermTheme: ITheme = {};
   customThemes: TerminalColorScheme[] = [];
@@ -487,6 +558,8 @@ export class AppStore {
   chat = new ChatStore();
   fileEditor = new FileEditorStore(this);
   layout = new LayoutStore(this);
+  /** Blob URLs of images shown in chat replies (not observable: a cache). */
+  readonly chatMedia = new ChatMediaStore();
   mcpTools: McpToolSummary[] = [];
   builtInTools: BuiltInToolSummary[] = [];
   skills: SkillSummary[] = [];
@@ -559,6 +632,10 @@ export class AppStore {
       terminalSelections: observable,
       fileSystemClipboard: observable.ref,
       fileTransferTasks: observable,
+      fileSystemRevealRequest: observable.ref,
+      chatImageLightbox: observable.ref,
+      openChatImageLightbox: action,
+      closeChatImageLightbox: action,
       xtermTheme: observable,
       customThemes: observable,
       i18n: observable,
@@ -587,6 +664,8 @@ export class AppStore {
       monitorTabs: computed,
       panelTabDisplayMode: computed,
       chatDisplayMode: computed,
+      chatRemoteImages: computed,
+      fileOpenAction: computed,
       terminalViewMode: computed,
       preventSleepWhileRunning: computed,
       agentSettingState: computed,
@@ -619,6 +698,8 @@ export class AppStore {
       setTerminalSettings: action,
       setPanelTabDisplayMode: action,
       setChatDisplayMode: action,
+      setChatRemoteImages: action,
+      setFileOpenAction: action,
       setPreventSleepWhileRunning: action,
       setCommandDraftProfileId: action,
       saveModel: action,
@@ -683,6 +764,9 @@ export class AppStore {
       hydrateTransferredTabEntry: action,
       openChatSessionFromHistory: action,
       openFileEditorFromFileSystem: action,
+      openFileTarget: action,
+      revealInFileSystemPanel: action,
+      consumeFileSystemRevealRequest: action,
       onPanelRemoved: action,
       suppressTabs: action,
       unsuppressTabs: action,
@@ -1576,6 +1660,14 @@ export class AppStore {
     return this.settings?.chat?.displayMode ?? "classic";
   }
 
+  get chatRemoteImages(): ChatRemoteImagesPolicy {
+    return this.settings?.chat?.remoteImages ?? "ask";
+  }
+
+  get fileOpenAction(): FileOpenAction {
+    return this.settings?.files?.openAction ?? "preferInternal";
+  }
+
   /**
    * One view for every terminal tab and panel, so switching tabs never flips
    * between Classic and Block. Persisted as `terminal.viewMode`, so the last
@@ -2195,15 +2287,46 @@ export class AppStore {
   }
 
   async setChatDisplayMode(displayMode: "classic" | "seamless"): Promise<void> {
-    const nextChat = { displayMode };
+    await this.setChatUiSettings({ displayMode });
+  }
+
+  async setChatRemoteImages(remoteImages: ChatRemoteImagesPolicy): Promise<void> {
+    await this.setChatUiSettings({ remoteImages });
+  }
+
+  /**
+   * Sends only the changed chat fields: the main process merges them, so a
+   * window holding an older copy of the other fields cannot undo them.
+   */
+  private async setChatUiSettings(
+    patch: Partial<AppSettings["chat"]>,
+  ): Promise<void> {
     runInAction(() => {
       if (!this.settings) return;
       this.settings = {
         ...this.settings,
-        chat: nextChat,
+        chat: {
+          displayMode: this.chatDisplayMode,
+          remoteImages: this.chatRemoteImages,
+          ...patch,
+        },
       };
     });
-    await window.gyshell.uiSettings.set({ chat: nextChat });
+    await window.gyshell.uiSettings.set({
+      chat: patch as AppSettings["chat"],
+    });
+  }
+
+  async setFileOpenAction(openAction: FileOpenAction): Promise<void> {
+    const nextFiles = { openAction };
+    runInAction(() => {
+      if (!this.settings) return;
+      this.settings = {
+        ...this.settings,
+        files: nextFiles,
+      };
+    });
+    await window.gyshell.uiSettings.set({ files: nextFiles });
   }
 
   async setPreventSleepWhileRunning(enabled: boolean): Promise<void> {
@@ -3654,6 +3777,7 @@ export class AppStore {
   async openFileEditorFromFileSystem(
     terminalId: string,
     filePath: string,
+    options?: OpenFileEditorOptions & { activateTerminal?: boolean },
   ): Promise<boolean> {
     const hasTerminal = this.fileSystemTabs.some(
       (tab) => tab.id === terminalId,
@@ -3661,8 +3785,215 @@ export class AppStore {
     if (!hasTerminal) {
       return false;
     }
-    this.setActiveTerminal(terminalId);
-    return await this.fileEditor.openFromFileSystem(terminalId, filePath);
+    if (options?.activateTerminal !== false) {
+      this.setActiveTerminal(terminalId);
+    }
+    return await this.fileEditor.openFromFileSystem(
+      terminalId,
+      filePath,
+      options?.line !== undefined ? { line: options.line } : undefined,
+    );
+  }
+
+  /**
+   * The one way GyShell opens a file or folder of a terminal's machine (file
+   * panel double-click, chat file links). Folders open in the Files panel;
+   * files follow the "Open Files With" setting, or `options.mode` when the user
+   * picked a way explicitly. `invert` (Cmd/Ctrl held) uses the other way.
+   */
+  async openFileTarget(
+    target: FileOpenTarget,
+    options?: {
+      invert?: boolean;
+      mode?: FileOpenMode;
+      /**
+       * Make the file's terminal the active one when the file opens in the
+       * editor (default: yes, as a Files panel double-click does). A chat link
+       * leaves the user's terminal alone then. (A folder is shown in its Files
+       * tab, which makes that terminal active either way.)
+       */
+      activateTerminal?: boolean;
+    },
+  ): Promise<FileOpenOutcome> {
+    const t = this.i18n.t;
+    if (!this.fileSystemTabs.some((tab) => tab.id === target.terminalId)) {
+      return { ok: false, message: t.fileOpen.terminalUnavailable };
+    }
+
+    const plan = planFileOpen({
+      path: target.path,
+      isDirectory: target.isDirectory,
+      size: target.size,
+      action: this.fileOpenAction,
+      invert: options?.invert,
+      mode: options?.mode,
+      canOpenFolderWithSystem:
+        this.terminalTabs.find((tab) => tab.id === target.terminalId)?.config
+          ?.type === "local",
+    });
+    if (plan.kind === "filesPanel") {
+      return this.revealInFileSystemPanel(target.terminalId, target.path);
+    }
+    if (plan.kind === "system") {
+      return await this.openFileWithSystem(target);
+    }
+    if (plan.kind === "unsupported") {
+      const name = fileNameOfPath(target.path);
+      const maxBytes =
+        plan.preview.kind === "image" || plan.preview.kind === "pdf"
+          ? MEDIA_PREVIEW_MAX_BYTES
+          : TEXT_PREVIEW_MAX_BYTES;
+      return {
+        ok: false,
+        notice: true,
+        message:
+          plan.preview.reason === "fileTooLarge"
+            ? t.filesystem.previewTooLarge(
+                name,
+                Math.floor(maxBytes / (1024 * 1024)),
+              )
+            : t.filesystem.previewUnsupportedType(name),
+      };
+    }
+    try {
+      // false = the user kept unsaved edits of another file open: nothing to report
+      await this.openFileEditorFromFileSystem(target.terminalId, target.path, {
+        line: target.line,
+        activateTerminal: options?.activateTerminal,
+      });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, message: t.fileOpen.failed(toErrorText(error)) };
+    }
+  }
+
+  async revealFileInOS(target: FileOpenTarget): Promise<FileOpenOutcome> {
+    try {
+      const result = await window.gyshell.filesystem.revealInOS(
+        target.terminalId,
+        target.path,
+      );
+      return result.ok
+        ? { ok: true }
+        : { ok: false, message: this.describeFileOpenError(result) };
+    } catch (error) {
+      return {
+        ok: false,
+        message: this.i18n.t.fileOpen.failed(toErrorText(error)),
+      };
+    }
+  }
+
+  private describeFileOpenError(result: {
+    error: string;
+    code?: DesktopFileOpenErrorCode;
+  }): string {
+    const errors = this.i18n.t.fileOpen.errors;
+    switch (result.code) {
+      case "tooLarge":
+        return errors.tooLarge(REMOTE_OPEN_MAX_BYTES / (1024 * 1024));
+      case undefined:
+        return this.i18n.t.fileOpen.failed(result.error);
+      default:
+        return errors[result.code];
+    }
+  }
+
+  private async openFileWithSystem(
+    target: FileOpenTarget,
+  ): Promise<FileOpenOutcome> {
+    const isRemote =
+      this.terminalTabs.find((tab) => tab.id === target.terminalId)?.config
+        ?.type !== "local";
+    if (isRemote && !target.isDirectory) {
+      const size = target.size ?? 0;
+      if (size > REMOTE_OPEN_MAX_BYTES) {
+        return {
+          ok: false,
+          message: this.describeFileOpenError({ error: "", code: "tooLarge" }),
+        };
+      }
+      if (
+        size > REMOTE_OPEN_CONFIRM_BYTES &&
+        !window.confirm(
+          this.i18n.t.fileOpen.confirmLargeDownload(
+            fileNameOfPath(target.path),
+            Math.ceil(size / (1024 * 1024)),
+          ),
+        )
+      ) {
+        return { ok: true };
+      }
+    }
+    try {
+      const result = await window.gyshell.filesystem.openWithSystem(
+        target.terminalId,
+        target.path,
+      );
+      return result.ok
+        ? { ok: true }
+        : { ok: false, message: this.describeFileOpenError(result) };
+    } catch (error) {
+      return {
+        ok: false,
+        message: this.i18n.t.fileOpen.failed(toErrorText(error)),
+      };
+    }
+  }
+
+  /**
+   * Shows a folder of a terminal's machine in this window's Files panel
+   * (creating the panel when there is none), optionally selecting one of its
+   * entries. A Files tab another window holds stays there. Making the tab the
+   * panel's active one makes its terminal the active terminal, as a click on
+   * that tab does.
+   */
+  revealInFileSystemPanel(
+    terminalId: string,
+    dirPath: string,
+    selectPath?: string,
+  ): FileOpenOutcome {
+    const t = this.i18n.t;
+    if (!this.getOwnedTabIds("filesystem").includes(terminalId)) {
+      return { ok: false, message: t.fileOpen.tabInOtherWindow };
+    }
+    const holdingPanelId = this.layout
+      .getPanelIdsByKind("filesystem")
+      .find((id) => this.layout.getPanelTabIds(id).includes(terminalId));
+    const panelId =
+      holdingPanelId ?? this.layout.ensurePrimaryPanelForKind("filesystem");
+    if (!panelId) return { ok: false, message: t.fileOpen.filesPanelUnavailable };
+    // attaching moves a tab to the end: only a tab no panel holds is attached
+    if (!holdingPanelId) {
+      this.layout.attachTabToPanel("filesystem", terminalId, panelId);
+    }
+    this.layout.setPanelActiveTab(panelId, terminalId);
+    this.fileSystemRevealRequest = {
+      terminalId,
+      path: dirPath,
+      ...(selectPath ? { selectPath } : {}),
+      nonce: ++this.fileSystemRevealNonce,
+    };
+    return { ok: true };
+  }
+
+  consumeFileSystemRevealRequest(nonce: number): void {
+    if (this.fileSystemRevealRequest?.nonce === nonce) {
+      this.fileSystemRevealRequest = null;
+    }
+  }
+
+  openChatImageLightbox(request: ChatImageLightboxRequest): void {
+    const release = this.chatMedia.retain(request.mediaKey);
+    this.releaseChatImageLightboxMedia?.();
+    this.releaseChatImageLightboxMedia = release;
+    this.chatImageLightbox = request;
+  }
+
+  closeChatImageLightbox(): void {
+    this.chatImageLightbox = null;
+    this.releaseChatImageLightboxMedia?.();
+    this.releaseChatImageLightboxMedia = null;
   }
 
   async openChatSessionFromHistory(
@@ -3690,6 +4021,7 @@ export class AppStore {
   async openDetachedFileEditorForPath(
     terminalId: string,
     filePath: string,
+    options?: OpenFileEditorOptions,
   ): Promise<boolean> {
     const snapshot: FileEditorSnapshot = {
       terminalId,
@@ -3699,6 +4031,8 @@ export class AppStore {
       dirty: false,
       errorMessage: null,
       statusMessage: null,
+      // an invalid line would make the new window reject the whole state
+      ...(isRevealLine(options?.line) ? { revealLine: options.line } : {}),
     };
 
     return await openDetachedWindowState({

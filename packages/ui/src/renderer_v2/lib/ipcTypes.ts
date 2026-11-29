@@ -23,4 +23,7 @@ export enum PortForwardType {
 export type AppLanguage = UiSettings['language']
 /** Classic (native xterm, takes input) or Block (read-only command blocks). */
 export type TerminalViewMode = UiSettings['terminal']['viewMode']
+export type ChatRemoteImagesPolicy = UiSettings['chat']['remoteImages']
+/** What a plain open of a file uses: see FileOpenAction in packages/electron/src/settings/types.ts. */
+export type FileOpenAction = UiSettings['files']['openAction']
 export type ModelDefinition = BackendSettings['models']['items'][number]

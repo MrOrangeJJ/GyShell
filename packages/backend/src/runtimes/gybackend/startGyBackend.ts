@@ -322,6 +322,9 @@ export async function startGyBackend(): Promise<void> {
               options,
             );
           },
+          statPath: async (terminalId, filePath) => {
+            return await fileSystemService.statPath(terminalId, filePath);
+          },
           writeTextFile: async (terminalId, filePath, content) => {
             await fileSystemService.writeTextFile(
               terminalId,

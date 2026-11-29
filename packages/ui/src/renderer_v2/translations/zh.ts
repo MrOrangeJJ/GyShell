@@ -71,6 +71,8 @@ export const zh = {
     cursorBlink: "光标闪烁",
     debugMode: "调试模式",
     chatDisplayMode: "对话显示模式",
+    chatRemoteImages: "对话中的网络图片",
+    fileOpenAction: "文件打开方式",
     preventSleepWhileRunning: "运行时阻止系统睡眠",
     wsGatewayAccess: "WebSocket 网关暴露范围",
     wsGatewayPort: "WebSocket 网关端口",
@@ -94,6 +96,16 @@ export const zh = {
     chatDisplayModes: {
       classic: "传统模式",
       seamless: "无感模式",
+    },
+    chatRemoteImagesOptions: {
+      ask: "点击后加载",
+      always: "总是加载",
+      never: "从不加载",
+    },
+    fileOpenActions: {
+      preferInternal: "GyShell 优先，否则默认应用",
+      system: "系统默认应用",
+      internal: "仅 GyShell",
     },
     baseModels: "基础模型",
     profiles: "模型配置 (Profiles)",
@@ -383,6 +395,10 @@ export const zh = {
         "开启调试相关的持久化与诊断能力。目前会在后端导出消息中保留 additional_kwargs.__raw_response；但发送给模型前仍会自动剥离这些原始字段。",
       chatDisplayMode:
         "控制 Agent 工具调用在对话面板中的显示方式。\n- 传统模式：每个工具调用、文件编辑、命令都以可折叠横幅单独展示。\n- 无感 Agent 模式：连续的工具调用合并为单个紧凑横幅；审批请求与警告以浮动卡片显示在输入区域上方。",
+      chatRemoteImages:
+        "Agent 回复中来自网络地址的图片是否下载。加载图片会让对方服务器看到你的 IP 地址以及地址中携带的内容。\n- 点击后加载：先显示占位，点击后再加载。\n- 总是加载：立即加载。\n- 从不加载：只显示图片地址。\n终端上的图片文件总是会加载。此设置作用于桌面端；手机网页端总是点击后才加载。",
+      fileOpenAction:
+        "在文件面板中双击文件、或在对话中点击文件链接时的打开方式。按住 Cmd/Ctrl 使用另一种方式。\n- GyShell 优先，否则默认应用：文本、图片和 PDF 在 GyShell 编辑器中打开；GyShell 无法显示的文档、音视频和压缩包用系统为其设置的默认应用打开。\n- 系统默认应用：总是用系统默认应用打开；SSH 标签页上的文件会先下载一份只读副本。\n- 仅 GyShell：总是在 GyShell 编辑器中打开。",
       preventSleepWhileRunning:
         "当任意对话会话正在运行时保持电脑唤醒。屏幕仍可熄灭，但系统空闲睡眠会被阻止，直到运行结束或关闭此设置。",
       wsGatewayAccess:
@@ -637,6 +653,35 @@ export const zh = {
     previewTooLarge: (name: string, maxMb: number) =>
       `文件过大，暂不支持预览（${name}，限制 ${maxMb}MB）。`,
   },
+  fileOpen: {
+    openInGyShell: "在 GyShell 中打开",
+    openWithDefaultApp: "用默认应用打开",
+    // the file-manager action is named after each OS's file manager
+    revealInFinder: "在访达中显示",
+    revealInExplorer: "在资源管理器中显示",
+    revealInFileManager: "在文件管理器中显示",
+    showInFilesPanel: "在文件面板中显示",
+    copyPath: "复制路径",
+    copySelection: "复制",
+    opening: (name: string) => `正在打开 ${name}...`,
+    confirmLargeDownload: (name: string, sizeMb: number) =>
+      `${name} 位于远程主机。用本机应用打开需要先下载（${sizeMb} MB），是否继续？`,
+    openLink: "打开链接",
+    copyLink: "复制链接",
+    terminalClosed: (path: string) => `该文件所属的终端标签页已关闭：${path}`,
+    terminalUnavailable: "没有可以访问该文件的终端标签页。",
+    tabInOtherWindow: "该终端的文件标签页在另一个窗口中，请在那里查看该文件夹。",
+    filesPanelUnavailable: "无法打开文件面板（已达到布局上限）。",
+    notFound: (path: string) => `找不到文件：${path}`,
+    errors: {
+      notFound: "该文件已不存在。",
+      remoteFolder: "远程主机上的文件夹无法用本机应用打开。",
+      tooLarge: (maxMb: number) => `文件超过 ${maxMb} MB，请改为从文件面板复制到本机。`,
+      timeout: "下载文件耗时过长，已停止。请改为从文件面板复制。",
+      notLocal: "只有本机上的文件才能在文件管理器中显示。",
+    },
+    failed: (message: string) => `无法打开文件：${message}`,
+  },
   fileEditor: {
     title: "文件编辑器",
     searchPlaceholder: "在文件中查找...",
@@ -712,6 +757,28 @@ export const zh = {
       branchWhileRunning: "该会话运行结束后即可分支",
       branchWhileCommandRuns: "该会话中仍在运行的命令结束后即可分支",
       copyCode: "复制代码",
+    },
+    images: {
+      loading: "正在加载图片...",
+      webImage: "网络图片",
+      loadImage: "加载图片",
+      blockedWebImage: "已在设置中关闭网络图片加载。",
+      notFound: "找不到图片",
+      tooLarge: "图片超过 20 MB",
+      notAnImage: "不是图片文件",
+      failed: "图片加载失败",
+      webErrors: {
+        invalidUrl: "不是网络图片地址",
+        httpStatus: "图片服务器拒绝了请求",
+        notImage: "该地址不是图片",
+        tooLarge: "图片超过 10 MB",
+        network: "无法连接图片服务器",
+      },
+      copyImage: "复制图片",
+      imageCopied: "已复制图片",
+      copyImageFailed: "无法复制该图片。",
+      saveImageAs: "图片另存为...",
+      close: "关闭",
     },
     queue: {
       modeQueue: "队列",

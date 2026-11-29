@@ -16,6 +16,14 @@ import { SkillsPanel } from "./components/panels/SkillsPanel";
 import { TerminalPanel } from "./components/panels/TerminalPanel";
 import { ToolsPanel } from "./components/panels/ToolsPanel";
 import { ToastViewport, type ToastEntry } from "./components/common/Toast";
+import {
+  MobileMarkdownServicesContext,
+  type MobileMarkdownServices,
+} from "./components/common/markdownServices";
+import {
+  findRecentChatCommandTerminalId,
+  resolveChatFileTarget,
+} from "@gyshell/shared";
 import { useMobileController } from "./hooks/useMobileController";
 import { useMobileI18n } from "./i18n/provider";
 import {
@@ -218,6 +226,48 @@ export const App: React.FC = () => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
+  // Reply links and images read the chat's terminals at the moment they are used.
+  const markdownStateRef = React.useRef({
+    terminals: state.terminals,
+    messages: state.activeSession?.messages,
+  });
+  markdownStateRef.current = {
+    terminals: state.terminals,
+    messages: state.activeSession?.messages,
+  };
+  const { statTerminalPath, readTerminalFileBase64 } = actions;
+  const markdownServices = React.useMemo<MobileMarkdownServices>(
+    () => ({
+      resolveFileLink: (link) => {
+        const { terminals, messages } = markdownStateRef.current;
+        return resolveChatFileTarget(
+          {
+            terminals: terminals.map((terminal) => ({
+              id: terminal.id,
+              supportsFilesystem:
+                terminal.type === "local" || terminal.type === "ssh",
+            })),
+            preferredLocalTerminalId:
+              terminals.find((terminal) => terminal.type === "local")?.id ??
+              null,
+            recentChatTerminalId: findRecentChatCommandTerminalId(messages),
+            stat: statTerminalPath,
+          },
+          link,
+        );
+      },
+      readFileBase64: readTerminalFileBase64,
+      notify: (message, tone) => {
+        toastSeqRef.current += 1;
+        const id = toastSeqRef.current;
+        setToasts((current) =>
+          [...current, { id, title: message, ...(tone ? { tone } : {}) }].slice(-3),
+        );
+      },
+    }),
+    [readTerminalFileBase64, statTerminalPath],
+  );
+
   const branchFromMessage = actions.branchFromMessage;
 
   const handleRollbackConfirm = React.useCallback(async () => {
@@ -363,6 +413,7 @@ export const App: React.FC = () => {
     (activeTab === "settings" && settingsSubPage !== "root");
 
   return (
+    <MobileMarkdownServicesContext.Provider value={markdownServices}>
     <div className="mobile-app-shell">
       <div
         className="mobile-app modern"
@@ -669,6 +720,7 @@ export const App: React.FC = () => {
         ) : null}
       </div>
     </div>
+    </MobileMarkdownServicesContext.Provider>
   );
 };
 

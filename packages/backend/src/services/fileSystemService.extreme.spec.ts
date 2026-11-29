@@ -662,6 +662,138 @@ const run = async (): Promise<void> => {
       'Windows paths should be compared case-insensitively on the same filesystem'
     )
   })
+
+  await runCase('statPath reports the resolved absolute path and file metadata', async () => {
+    const terminalService = {
+      resolvePathForFileSystem: async (_terminalId: string, filePath: string) =>
+        filePath.startsWith('/') ? filePath : `/home/me/${filePath}`,
+      statFile: async (_terminalId: string, filePath: string) => {
+        if (filePath === '/home/me/src') return { exists: true, isDirectory: true }
+        if (filePath === '/home/me/a.ts') return { exists: true, isDirectory: false, size: 42 }
+        return { exists: false, isDirectory: false }
+      }
+    }
+    const service = new FileSystemService(terminalService as unknown as TerminalService)
+    const file = await service.statPath('local-a', 'a.ts')
+    assertEqual(file.path, '/home/me/a.ts', 'relative input resolves on the terminal')
+    assertEqual(file.exists, true, 'file exists')
+    assertEqual(file.isDirectory, false, 'file is not a directory')
+    assertEqual(file.size, 42, 'file size is reported')
+    const folder = await service.statPath('local-a', 'src')
+    assertEqual(folder.isDirectory, true, 'folder is a directory')
+    assertEqual(folder.size, undefined, 'a folder has no size')
+    const missing = await service.statPath('local-a', '/nope')
+    assertEqual(missing.exists, false, 'missing path does not exist')
+    assertEqual(missing.isDirectory, false, 'missing path is not a directory')
+  })
+
+  await runCase('statPath reports Windows paths in their listed form', async () => {
+    const service = new FileSystemService({
+      resolvePathForFileSystem: async (_terminalId: string, filePath: string) => filePath,
+      statFile: async () => ({ exists: true, isDirectory: false, size: 1 }),
+      getTerminalType: (terminalId: string) => (terminalId.startsWith('ssh') ? 'ssh' : 'local')
+    } as unknown as TerminalService)
+    assertEqual((await service.statPath('win-a', 'C:/proj/src/app.ts')).path, 'C:\\proj\\src\\app.ts', 'local Windows: forward slashes')
+    assertEqual((await service.statPath('win-a', 'C:\\proj\\.\\app.ts')).path, 'C:\\proj\\app.ts', 'local Windows: dot segments')
+    assertEqual((await service.statPath('ssh-win', 'C:/proj/app.ts')).path, 'C:/proj/app.ts', 'SSH-to-Windows lists with forward slashes')
+    assertEqual((await service.statPath('ssh-win', 'C:\\proj\\src\\..\\app.ts')).path, 'C:/proj/app.ts', 'and a backslash path there is written that way')
+    assertEqual((await service.statPath('linux-a', '/srv/a\\b.txt')).path, '/srv/a\\b.txt', 'a backslash is part of a POSIX name')
+    assertEqual((await service.statPath('linux-a', '/srv/./app.ts')).path, '/srv/app.ts', 'POSIX dot segments as listings write them')
+    assertEqual((await service.statPath('linux-a', '/srv/link/../app.ts')).path, '/srv/link/../app.ts', 'a POSIX .. stays: after a link it is another folder')
+    assertEqual((await service.statPath('linux-a', '/srv//app.ts')).path, '/srv/app.ts', 'doubled separators')
+    assertEqual((await service.statPath('linux-a', '/srv/dir/')).path, '/srv/dir/', 'a folder keeps its trailing slash')
+  })
+
+  await runCase('downloadToLocalFile streams via the backend or falls back to chunks', async () => {
+    const fs = await import('node:fs/promises')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gyshell-fs-download-'))
+    try {
+      const directCalls: string[] = []
+      const direct = new FileSystemService({
+        statFile: async () => ({ exists: true, isDirectory: false, size: 3 }),
+        downloadFileToLocalPath: async (_terminalId: string, source: string, target: string) => {
+          directCalls.push(`${source}->${target}`)
+          await fs.writeFile(target, 'abc')
+          return { totalBytes: 3 }
+        }
+      } as unknown as TerminalService)
+      const directTarget = path.join(dir, 'direct.txt')
+      assertEqual((await direct.downloadToLocalFile('ssh-a', '/srv/a.txt', directTarget)).size, 3, 'direct size')
+      assertEqual(directCalls[0], `/srv/a.txt->${directTarget}`, 'the backend download is used')
+
+      const chunks = [Buffer.from('hello '), Buffer.from('world')]
+      const chunked = new FileSystemService({
+        statFile: async () => ({ exists: true, isDirectory: false, size: 11 }),
+        downloadFileToLocalPath: async () => null,
+        readFileChunk: async (_terminalId: string, _path: string, offset: number) => {
+          const index = offset === 0 ? 0 : 1
+          return {
+            chunk: chunks[index],
+            bytesRead: chunks[index].length,
+            totalSize: 11,
+            nextOffset: offset + chunks[index].length,
+            eof: index === 1
+          }
+        }
+      } as unknown as TerminalService)
+      const chunkTarget = path.join(dir, 'chunked.txt')
+      assertEqual((await chunked.downloadToLocalFile('local-a', '/a.txt', chunkTarget)).size, 11, 'chunked size')
+      assertEqual(await fs.readFile(chunkTarget, 'utf8'), 'hello world', 'chunks are written in order')
+
+      const missing = new FileSystemService({
+        statFile: async () => ({ exists: false, isDirectory: false })
+      } as unknown as TerminalService)
+      await assertRejects(
+        () => missing.downloadToLocalFile('local-a', '/nope', path.join(dir, 'x')),
+        /File not found/,
+        'a missing source is refused'
+      )
+
+      const truncated = new FileSystemService({
+        statFile: async () => ({ exists: true, isDirectory: false, size: 10 }),
+        downloadFileToLocalPath: async () => null,
+        readFileChunk: async () => ({ chunk: Buffer.alloc(0), bytesRead: 0, totalSize: 10, nextOffset: 0, eof: false })
+      } as unknown as TerminalService)
+      await assertRejects(
+        () => truncated.downloadToLocalFile('local-a', '/a', path.join(dir, 'truncated')),
+        /zero-length chunk/,
+        'an empty chunk before the end is an error, not a short file'
+      )
+
+      const growing = new FileSystemService({
+        statFile: async () => ({ exists: true, isDirectory: false, size: 4 }),
+        downloadFileToLocalPath: async (
+          _terminalId: string,
+          _source: string,
+          _target: string,
+          options: { signal?: AbortSignal; onProgress?: (progress: { bytesTransferred: number }) => void }
+        ) => {
+          for (let sent = 4; ; sent += 4) {
+            if (options.signal?.aborted) throw new Error('aborted')
+            options.onProgress?.({ bytesTransferred: sent })
+            await new Promise((resolve) => setTimeout(resolve, 1))
+          }
+        }
+      } as unknown as TerminalService)
+      await assertRejects(
+        () => growing.downloadToLocalFile('ssh-a', '/var/log/grow.log', path.join(dir, 'grow'), { maxBytes: 16 }),
+        /too large/,
+        'a file growing past the limit while it downloads is given up'
+      )
+      const tooBig = new FileSystemService({
+        statFile: async () => ({ exists: true, isDirectory: false, size: 100 })
+      } as unknown as TerminalService)
+      await assertRejects(
+        () => tooBig.downloadToLocalFile('ssh-a', '/big', path.join(dir, 'big'), { maxBytes: 16 }),
+        /too large/,
+        'a file already over the limit is not downloaded'
+      )
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
 }
 
 void run().catch((error) => {

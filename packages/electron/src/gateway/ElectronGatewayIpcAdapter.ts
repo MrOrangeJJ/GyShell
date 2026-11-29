@@ -5,6 +5,7 @@ import {
   BrowserWindow,
   app,
   nativeImage,
+  net,
 } from "electron";
 import type { IpcMainInvokeEvent, IpcMainEvent, NativeImage } from "electron";
 import type {
@@ -47,6 +48,10 @@ import type { WebSocketGatewayControlService } from "../../../backend/src/servic
 import type { UiSettingsStore } from "../settings/UiSettingsStore";
 import type { ThemeConfigStore } from "../theme/ThemeConfigStore";
 import { normalizeSyncSettingsPatch } from "./settingsSyncPatch";
+import { DesktopFileOpenService } from "../services/DesktopFileOpenService";
+import { fetchRemoteImage } from "../services/remoteImageFetch";
+import { isExternallyOpenableUrl } from "../main/externalUrl";
+import { join } from "node:path";
 
 type AccessTokenRuntime = {
   listTokens: () => Promise<
@@ -517,9 +522,15 @@ export class ElectronGatewayIpcAdapter {
     );
 
     ipcMain.handle("system:openExternal", async (_: any, url: string) => {
-      if (url && (url.startsWith("http:") || url.startsWith("https:"))) {
+      if (isExternallyOpenableUrl(url)) {
         await shell.openExternal(url);
       }
+    });
+
+    ipcMain.handle("system:fetchRemoteImage", async (_: any, url: string) => {
+      return await fetchRemoteImage(url, (target, init) =>
+        net.fetch(target, init),
+      );
     });
 
     // Native drag-out: hand local on-disk files to the OS (Finder/desktop/other apps).
@@ -1137,6 +1148,46 @@ export class ElectronGatewayIpcAdapter {
           terminalId,
           filePath,
           options,
+        );
+      },
+    );
+
+    ipcMain.handle(
+      "filesystem:stat",
+      async (_: any, terminalId: string, filePath: string) => {
+        return await requireFileSystemService().statPath(terminalId, filePath);
+      },
+    );
+
+    let desktopFileOpenService: DesktopFileOpenService | null = null;
+    const requireDesktopFileOpenService = (): DesktopFileOpenService => {
+      if (!desktopFileOpenService) {
+        desktopFileOpenService = new DesktopFileOpenService({
+          terminalService: this.terminalService,
+          fileSystemService: requireFileSystemService(),
+          shell,
+          remoteCopyRoot: join(app.getPath("userData"), "remote-open"),
+        });
+      }
+      return desktopFileOpenService;
+    };
+
+    ipcMain.handle(
+      "filesystem:openWithSystem",
+      async (_: any, terminalId: string, filePath: string) => {
+        return await requireDesktopFileOpenService().openWithSystem(
+          terminalId,
+          filePath,
+        );
+      },
+    );
+
+    ipcMain.handle(
+      "filesystem:revealInOS",
+      async (_: any, terminalId: string, filePath: string) => {
+        return await requireDesktopFileOpenService().revealInOS(
+          terminalId,
+          filePath,
         );
       },
     );

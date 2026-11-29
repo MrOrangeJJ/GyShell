@@ -31,6 +31,10 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
   },
   chat: {
     displayMode: 'classic',
+    remoteImages: 'ask',
+  },
+  files: {
+    openAction: 'preferInternal',
   },
   runtime: {
     preventSleepWhileRunning: true,
@@ -47,6 +51,7 @@ function pickUiSnapshot(raw: unknown): Partial<UiSettings> {
     panelTabs: raw.panelTabs,
     commandDraft: raw.commandDraft,
     chat: raw.chat,
+    files: raw.files,
     runtime: raw.runtime,
     monitorEnabledSources: raw.monitorEnabledSources,
     macosFullDiskAccessPromptedVersion: raw.macosFullDiskAccessPromptedVersion,
@@ -80,8 +85,28 @@ function normalizeUiSettings(settings: UiSettings): UiSettings {
   if (typeof next.commandDraft.profileId !== 'string') {
     next.commandDraft.profileId = ''
   }
-  if (next.chat?.displayMode !== 'classic' && next.chat?.displayMode !== 'seamless') {
-    next.chat = { displayMode: 'classic' }
+  if (!isObject(next.chat)) {
+    next.chat = { ...DEFAULT_UI_SETTINGS.chat }
+  }
+  if (next.chat.displayMode !== 'classic' && next.chat.displayMode !== 'seamless') {
+    next.chat.displayMode = 'classic'
+  }
+  if (
+    next.chat.remoteImages !== 'ask' &&
+    next.chat.remoteImages !== 'always' &&
+    next.chat.remoteImages !== 'never'
+  ) {
+    next.chat.remoteImages = 'ask'
+  }
+  if (!isObject(next.files)) {
+    next.files = { ...DEFAULT_UI_SETTINGS.files }
+  }
+  if (
+    next.files.openAction !== 'preferInternal' &&
+    next.files.openAction !== 'system' &&
+    next.files.openAction !== 'internal'
+  ) {
+    next.files.openAction = 'preferInternal'
   }
   if (typeof next.runtime?.preventSleepWhileRunning !== 'boolean') {
     next.runtime = {

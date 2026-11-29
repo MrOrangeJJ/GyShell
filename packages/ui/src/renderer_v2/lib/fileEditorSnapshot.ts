@@ -10,7 +10,13 @@ export interface FileEditorSnapshot {
   dirty: boolean
   errorMessage: string | null
   statusMessage: string | null
+  /** 1-based line to show once a text document loads (a file opened at a line in a new window). */
+  revealLine?: number
 }
+
+/** A 1-based line a snapshot may carry; the strict parser rejects a snapshot with any other `revealLine`. */
+export const isRevealLine = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
 
 const normalizeOptionalString = (value: unknown): string | null => {
   if (typeof value !== 'string') return null
@@ -91,9 +97,12 @@ export const parseStrictFileEditorSnapshot = (
     'statusMessage',
   ] as const
   if (
-    !hasOnlyKeys(raw, snapshotKeys) ||
+    !hasOnlyKeys(raw, [...snapshotKeys, 'revealLine']) ||
     snapshotKeys.some((key) => !hasOwn(raw, key))
   ) {
+    return null
+  }
+  if (hasOwn(raw, 'revealLine') && !isRevealLine(raw.revealLine)) {
     return null
   }
 
@@ -137,6 +146,7 @@ export const parseStrictFileEditorSnapshot = (
     dirty: raw.dirty,
     errorMessage: errorMessage.value,
     statusMessage: statusMessage.value,
+    ...(hasDocument && isRevealLine(raw.revealLine) ? { revealLine: raw.revealLine } : {}),
   }
 }
 
@@ -160,6 +170,7 @@ export const normalizeFileEditorSnapshot = (value: unknown): FileEditorSnapshot 
     content: mode === 'text' && typeof raw.content === 'string' ? raw.content : '',
     dirty: mode === 'text' && raw.dirty === true,
     errorMessage: normalizeOptionalString(raw.errorMessage),
-    statusMessage: normalizeOptionalString(raw.statusMessage)
+    statusMessage: normalizeOptionalString(raw.statusMessage),
+    ...(hasDocument && isRevealLine(raw.revealLine) ? { revealLine: raw.revealLine } : {})
   }
 }

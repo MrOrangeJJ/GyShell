@@ -55,7 +55,11 @@ export const DetailMessageCard: React.FC<DetailMessageCardProps> = ({
           <span>{formatClock(message.timestamp)}</span>
         </header>
         {message.role === "assistant" ? (
-          <MarkdownContent className="detail-markdown" content={displayText} />
+          <MarkdownContent
+            className="detail-markdown"
+            content={displayText}
+            streaming={message.streaming === true}
+          />
         ) : (
           <>
             {displayText.trim() ? (

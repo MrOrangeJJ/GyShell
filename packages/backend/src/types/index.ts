@@ -473,6 +473,8 @@ export interface FileStatInfo {
   isDirectory: boolean
   /** File size in bytes. Only present when the file exists and is not a directory. */
   size?: number
+  /** Last modification, in milliseconds since the epoch, when the backend reports it. */
+  modifiedAt?: number
 }
 
 export interface FileSystemEntry {

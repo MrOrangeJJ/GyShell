@@ -119,6 +119,18 @@ export interface MobileTranslations {
     assistantText: string;
     systemText: string;
   };
+  /** Links and images in agent replies. */
+  markdown: {
+    pathCopied: (path: string) => string;
+    copyFailed: (path: string) => string;
+    webImage: (host: string) => string;
+    loadImage: string;
+    imageLoading: string;
+    imageNotFound: string;
+    imageTooLarge: string;
+    imageFailed: string;
+    terminalUnavailable: string;
+  };
   settings: {
     title: string;
     connectionSection: string;

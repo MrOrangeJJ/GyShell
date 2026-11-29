@@ -164,6 +164,7 @@ const AgentTurnBubble = React.memo(function AgentTurnBubble({
               markdownPreview ? "" : "placeholder"
             }`}
             content={textPreview}
+            streaming={item.streaming}
           />
         ) : (
           <div className="agent-event-preview">

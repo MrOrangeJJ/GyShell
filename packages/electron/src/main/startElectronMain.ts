@@ -100,6 +100,7 @@ import {
   type RendererRecoveryReason,
 } from "./rendererRecovery";
 import { createQuitShutdown } from "./quitShutdown";
+import { isExternallyOpenableUrl } from "./externalUrl";
 import { RendererSessionRegistrationGate } from "../gateway/rendererSessionRegistrationGate";
 import type { IpcMainInvokeEvent } from "electron";
 
@@ -483,20 +484,18 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
 
   // Open external links in the default browser
   windowInstance.webContents.setWindowOpenHandler(({ url }) => {
-    // Only allow http/https protocols for safety
-    if (url.startsWith("http:") || url.startsWith("https:")) {
+    if (isExternallyOpenableUrl(url)) {
       shell.openExternal(url);
     }
     return { action: "deny" };
   });
 
   windowInstance.webContents.on("will-navigate", (event, url) => {
-    // Check if the URL is different from the main window URL and is an external protocol
-    if (
-      url !== windowInstance.webContents.getURL() &&
-      (url.startsWith("http:") || url.startsWith("https:"))
-    ) {
-      event.preventDefault();
+    if (url === windowInstance.webContents.getURL()) return;
+    // GyShell never navigates its windows: a link or file dropped on one would
+    // replace the app. Web links open in the default browser instead.
+    event.preventDefault();
+    if (isExternallyOpenableUrl(url)) {
       shell.openExternal(url);
     }
   });
@@ -931,6 +930,9 @@ export async function startElectronMain(): Promise<void> {
                     filePath,
                     options,
                   );
+                },
+                statPath: async (terminalId, filePath) => {
+                  return await fileSystemService.statPath(terminalId, filePath);
                 },
                 writeTextFile: async (terminalId, filePath, content) => {
                   await fileSystemService.writeTextFile(

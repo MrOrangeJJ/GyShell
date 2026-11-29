@@ -635,6 +635,74 @@ const run = async (): Promise<void> => {
     assertEqual(store.dirty, true, 'dirty flag must remain set when the user cancels')
     assertEqual(readCallCount, 1, 'readTextFile must not be called again when the user cancels')
   })
+
+  await runCase('opening at a line requests a reveal, also for the file already open', async () => {
+    ;(globalThis as unknown as { window: unknown }).window = {
+      gyshell: {
+        filesystem: {
+          readTextFile: async (_terminalId: string, filePath: string) => ({
+            path: filePath,
+            content: 'a\nb\nc',
+            size: 5,
+            encoding: 'utf8' as const
+          }),
+          writeTextFile: async () => {}
+        }
+      },
+      confirm: () => true
+    }
+
+    const store = new FileEditorStore(makeAppStoreMock())
+    await store.openFromFileSystem('term-a', '/tmp/a.txt', { line: 3 })
+    const first = store.revealRequest
+    assertEqual(first?.line, 3, 'the requested line should be revealed once loaded')
+
+    await store.openFromFileSystem('term-a', '/tmp/a.txt', { line: 2 })
+    const second = store.revealRequest
+    assertEqual(second?.line, 2, 'reopening the same file at another line reveals that line')
+    assertCondition(second!.nonce !== first!.nonce, 'every reveal request is new')
+
+    store.consumeRevealRequest(first!.nonce)
+    assertEqual(store.revealRequest?.line, 2, 'consuming a stale request keeps the current one')
+    store.consumeRevealRequest(second!.nonce)
+    assertEqual(store.revealRequest, null, 'consuming the current request clears it')
+
+    await store.openFromFileSystem('term-a', '/tmp/b.txt')
+    assertEqual(store.revealRequest, null, 'opening without a line requests no reveal')
+
+    await store.openFromFileSystem('term-a', '/tmp/c.txt', { line: 0 })
+    assertEqual(store.revealRequest, null, 'an invalid line is ignored')
+  })
+
+  await runCase('a detached editor receives the line through its snapshot', async () => {
+    const detachedRequests: Array<{ filePath: string; line?: number }> = []
+    const store = new FileEditorStore({
+      ...makeAppStoreMock(),
+      layout: {
+        getPrimaryPanelId: () => null,
+        ensurePrimaryPanelForKind: () => null,
+        focusPrimaryPanel: () => {}
+      },
+      openDetachedFileEditorForPath: async (_terminalId: string, filePath: string, options?: { line?: number }) => {
+        detachedRequests.push({ filePath, line: options?.line })
+        return true
+      }
+    } as any)
+    await store.openFromFileSystem('term-a', '/tmp/d.txt', { line: 7 })
+    assertEqual(detachedRequests[0]?.line, 7, 'the detached editor should be asked to reveal the line')
+
+    store.restoreSnapshot({
+      terminalId: 'term-a',
+      filePath: '/tmp/d.txt',
+      mode: 'text',
+      content: 'x',
+      dirty: false,
+      errorMessage: null,
+      statusMessage: null,
+      revealLine: 7
+    })
+    assertEqual(store.revealRequest?.line, 7, 'a restored snapshot carries its reveal line')
+  })
 }
 
 void run()

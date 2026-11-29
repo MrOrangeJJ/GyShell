@@ -4387,6 +4387,8 @@ command printf '%s:%s\n' '${buildInitializationReadyMarker(runtimeToken)}' "$${i
         exists: true,
         isDirectory,
         size: isDirectory ? undefined : stat.size,
+        // SFTP reports whole seconds
+        ...(typeof stat.mtime === "number" ? { modifiedAt: stat.mtime * 1000 } : {}),
       };
     } catch (err: any) {
       if (err?.code === 2 || err?.code === "ENOENT") {

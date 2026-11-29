@@ -97,6 +97,27 @@ export const cycleSearchIndex = (
     : (currentIndex + 1) % total;
 };
 
+/**
+ * Character range of a 1-based line (without its line break). Lines past the
+ * end resolve to the last line.
+ */
+export const resolveTextLineRange = (
+  text: string,
+  line: number,
+): TextSearchMatch => {
+  const source = String(text || "");
+  let start = 0;
+  for (let current = 1; current < line; current += 1) {
+    const nextBreak = source.indexOf("\n", start);
+    if (nextBreak < 0) break;
+    start = nextBreak + 1;
+  }
+  const lineBreak = source.indexOf("\n", start);
+  let end = lineBreak < 0 ? source.length : lineBreak;
+  if (end > start && source[end - 1] === "\r") end -= 1;
+  return { start, end };
+};
+
 export const isFindShortcutEvent = (
   event: Pick<
     KeyboardEvent,

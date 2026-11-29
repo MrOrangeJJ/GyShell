@@ -622,7 +622,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
 
       const handleContextMenu = (event: MouseEvent) => {
         const target = event.target as HTMLElement | null;
-        if (target?.closest(".panel-header-minimal")) {
+        // Links in replies show their own menu. This native listener runs
+        // before React's, so the link cannot stop it from showing this one.
+        if (
+          target?.closest(".panel-header-minimal") ||
+          target?.closest("[data-chat-link]")
+        ) {
           return;
         }
         event.preventDefault();

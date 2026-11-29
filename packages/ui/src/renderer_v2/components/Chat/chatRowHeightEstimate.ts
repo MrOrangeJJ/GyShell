@@ -19,6 +19,21 @@ const ESTIMATED_USER_TEXT_ROW_CHROME = 72
 const ESTIMATED_ASSISTANT_ROLE_LABEL_HEIGHT = 22
 const ESTIMATED_ASSISTANT_ACTIONS_HEIGHT = 26
 const ESTIMATED_IMAGE_STRIP_HEIGHT = 64
+// an inline reply image (max 360px tall) with its caption
+const ESTIMATED_REPLY_IMAGE_HEIGHT = 200
+// an image that is a link's content: mostly small badges
+const ESTIMATED_LINKED_IMAGE_HEIGHT = 24
+const MARKDOWN_IMAGE_PATTERN = /(\[)?!\[[^\]\n]*\]\(/g
+const FENCED_CODE_PATTERN = /^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[^\n]*$|(?![\s\S]))/gm
+
+/** Room reserved for the images of a reply (code blocks show image syntax as text). */
+const estimateMarkdownImagesHeight = (text: string): number => {
+  let height = 0
+  for (const match of text.replace(FENCED_CODE_PATTERN, '').matchAll(MARKDOWN_IMAGE_PATTERN)) {
+    height += match[1] ? ESTIMATED_LINKED_IMAGE_HEIGHT : ESTIMATED_REPLY_IMAGE_HEIGHT
+  }
+  return height
+}
 
 // These are the established fallbacks used before geometry became content-aware.
 // They remain the lower bound for special rows so an unloaded row does not
@@ -410,7 +425,9 @@ export const createChatRowHeightEstimate = (
       }
     default:
       return {
-        fixedHeight: ESTIMATED_ASSISTANT_TEXT_ROW_CHROME,
+        fixedHeight:
+          ESTIMATED_ASSISTANT_TEXT_ROW_CHROME +
+          estimateMarkdownImagesHeight(getMessageText(message, 'content')),
         textShape: contentShape,
         bannerKind: null,
       }

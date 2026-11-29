@@ -690,6 +690,48 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
                 </div>
                 <div className="settings-row">
                   <div className="settings-row-label-with-info">
+                    <label>{t.settings.chatRemoteImages}</label>
+                    <InfoTooltip content={t.settings.tooltips.chatRemoteImages} />
+                  </div>
+                  <Select
+                    className="settings-native-select"
+                    value={store.chatRemoteImages}
+                    onChange={(value) =>
+                      store.setChatRemoteImages(
+                        value as AppStore["chatRemoteImages"],
+                      )
+                    }
+                    options={(["ask", "always", "never"] as const).map(
+                      (value) => ({
+                        value,
+                        label: t.settings.chatRemoteImagesOptions[value],
+                      }),
+                    )}
+                  />
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-label-with-info">
+                    <label>{t.settings.fileOpenAction}</label>
+                    <InfoTooltip content={t.settings.tooltips.fileOpenAction} />
+                  </div>
+                  <Select
+                    className="settings-native-select"
+                    value={store.fileOpenAction}
+                    onChange={(value) =>
+                      store.setFileOpenAction(
+                        value as AppStore["fileOpenAction"],
+                      )
+                    }
+                    options={(["preferInternal", "system", "internal"] as const).map(
+                      (value) => ({
+                        value,
+                        label: t.settings.fileOpenActions[value],
+                      }),
+                    )}
+                  />
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-label-with-info">
                     <label>{t.settings.preventSleepWhileRunning}</label>
                     <InfoTooltip
                       content={t.settings.tooltips.preventSleepWhileRunning}

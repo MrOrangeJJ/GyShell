@@ -10,6 +10,17 @@ import {
 
 export type FileEditorMode = 'idle' | 'loading' | 'text' | 'image' | 'pdf' | 'error'
 
+/** A line the editor scrolls to and selects once its text document is shown. */
+export interface FileEditorRevealRequest {
+  line: number
+  nonce: number
+}
+
+export interface OpenFileEditorOptions {
+  /** 1-based line to reveal in a text document. */
+  line?: number
+}
+
 export class FileEditorStore {
   terminalId: string | null = null
   filePath: string | null = null
@@ -22,8 +33,10 @@ export class FileEditorStore {
   busy = false
   errorMessage: string | null = null
   statusMessage: string | null = null
+  revealRequest: FileEditorRevealRequest | null = null
 
   private loadRequestVersion = 0
+  private revealRequestNonce = 0
 
   constructor(private readonly appStore: AppStore) {
     makeObservable(this, {
@@ -38,10 +51,12 @@ export class FileEditorStore {
       busy: observable,
       errorMessage: observable,
       statusMessage: observable,
+      revealRequest: observable.ref,
       hasActiveDocument: computed,
       canSave: computed,
       previewDataUrl: computed,
       openFromFileSystem: action,
+      consumeRevealRequest: action,
       updateContent: action,
       refresh: action,
       save: action,
@@ -49,6 +64,20 @@ export class FileEditorStore {
       restoreSnapshot: action,
       clear: action,
     })
+  }
+
+  /** Called by the editor panel once it has shown the requested line. */
+  consumeRevealRequest(nonce: number): void {
+    if (this.revealRequest?.nonce === nonce) {
+      this.revealRequest = null
+    }
+  }
+
+  private setRevealLine(line: number | undefined): void {
+    this.revealRequest =
+      line !== undefined && Number.isSafeInteger(line) && line >= 1
+        ? { line, nonce: ++this.revealRequestNonce }
+        : null
   }
 
   get hasActiveDocument(): boolean {
@@ -173,10 +202,18 @@ export class FileEditorStore {
     return await this.loadTextFileForRequest(terminalId, filePath, requestVersion)
   }
 
-  async openFromFileSystem(terminalId: string, filePath: string): Promise<boolean> {
+  async openFromFileSystem(
+    terminalId: string,
+    filePath: string,
+    options?: OpenFileEditorOptions,
+  ): Promise<boolean> {
     const existingPanelId = this.appStore.layout.getPrimaryPanelId('fileEditor')
     if (!existingPanelId) {
-      const detachedOpened = await this.appStore.openDetachedFileEditorForPath(terminalId, filePath)
+      const detachedOpened = await this.appStore.openDetachedFileEditorForPath(
+        terminalId,
+        filePath,
+        options,
+      )
       if (detachedOpened) {
         return true
       }
@@ -193,6 +230,7 @@ export class FileEditorStore {
       sameTarget &&
       (this.mode === 'text' || this.mode === 'image' || this.mode === 'pdf' || this.mode === 'loading')
     ) {
+      this.setRevealLine(options?.line)
       return true
     }
 
@@ -214,6 +252,7 @@ export class FileEditorStore {
     this.busy = false
     this.errorMessage = null
     this.statusMessage = null
+    this.setRevealLine(options?.line)
 
     return await this.loadFileForRequest(terminalId, filePath, requestVersion)
   }
@@ -313,6 +352,7 @@ export class FileEditorStore {
     this.busy = false
     this.errorMessage = normalized.errorMessage
     this.statusMessage = normalized.statusMessage
+    this.setRevealLine(normalized.revealLine)
     if (
       (normalized.mode === 'loading' || normalized.mode === 'image' || normalized.mode === 'pdf') &&
       normalized.terminalId &&
@@ -333,5 +373,6 @@ export class FileEditorStore {
     this.busy = false
     this.errorMessage = null
     this.statusMessage = null
+    this.revealRequest = null
   }
 }

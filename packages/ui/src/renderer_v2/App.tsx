@@ -6,6 +6,7 @@ import { SettingsView } from "./components/Settings/SettingsView";
 import { ConnectionsView } from "./components/Connections/ConnectionsView";
 import { ConfirmDialog } from "./components/Common/ConfirmDialog";
 import { LayoutWorkspace } from "./components/Layout/LayoutWorkspace";
+import { ChatImageLightboxHost } from "./components/Chat/ChatImageLightbox";
 import {
   historyMigrationUnitsLabel,
   shouldShowHistoryMigrationOverlay,
@@ -149,6 +150,8 @@ export const App: React.FC = observer(() => {
           void store.openMacOSFullDiskAccessSettings();
         }}
       />
+
+      <ChatImageLightboxHost store={store} />
 
       <TopBar store={store} />
 

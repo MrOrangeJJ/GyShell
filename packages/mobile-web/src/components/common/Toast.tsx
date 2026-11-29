@@ -1,9 +1,11 @@
 import React from "react";
-import { CheckCircle2, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, X } from "lucide-react";
 
 export interface ToastEntry {
   id: number;
   title: string;
+  /** "error": something the user asked for did not happen (shown with a warning icon). */
+  tone?: "success" | "error";
   actionLabel?: string;
   onAction?: () => void;
 }
@@ -29,9 +31,13 @@ export const ToastViewport: React.FC<ToastViewportProps> = ({
   return (
     <div className="toast-viewport" role="region" aria-label="notifications">
       {toasts.map((toast) => (
-        <div key={toast.id} className="toast-card" role="alert">
+        <div
+          key={toast.id}
+          className={`toast-card${toast.tone === "error" ? " is-error" : ""}`}
+          role="alert"
+        >
           <div className="toast-icon">
-            <CheckCircle2 size={16} />
+            {toast.tone === "error" ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
           </div>
           <div className="toast-body">
             <span className="toast-title">{toast.title}</span>

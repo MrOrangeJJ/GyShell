@@ -28,8 +28,23 @@ export interface CommandDraftUiSettings {
 
 export type ChatDisplayMode = 'classic' | 'seamless'
 
+/** Whether http(s) images embedded in chat replies load: on click, always, or never. */
+export type ChatRemoteImagesPolicy = 'ask' | 'always' | 'never'
+
 export interface ChatUiSettings {
   displayMode: ChatDisplayMode
+  remoteImages: ChatRemoteImagesPolicy
+}
+
+/**
+ * How a plain open (file panel double-click, chat file link click) opens a file:
+ * GyShell's editor when it can show the file, otherwise the OS default app;
+ * always the OS default app; or always GyShell's editor.
+ */
+export type FileOpenAction = 'preferInternal' | 'system' | 'internal'
+
+export interface FilesUiSettings {
+  openAction: FileOpenAction
 }
 
 export interface RuntimeUiSettings {
@@ -44,6 +59,7 @@ export interface UiSettings {
   panelTabs: PanelTabsUiSettings
   commandDraft: CommandDraftUiSettings
   chat: ChatUiSettings
+  files: FilesUiSettings
   runtime?: RuntimeUiSettings
   monitorEnabledSources?: string[]
   macosFullDiskAccessPromptedVersion?: string

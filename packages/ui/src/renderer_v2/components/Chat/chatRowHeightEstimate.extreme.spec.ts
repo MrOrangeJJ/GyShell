@@ -298,4 +298,39 @@ runCase('fixed estimates ignore width and clamp invalid small values', () => {
   )
 })
 
+runCase('reply images reserve room for each embedded image', () => {
+  const height = (content: string) =>
+    resolveChatRowHeightEstimate(
+      createChatRowHeightEstimate(
+        createMessage({ role: 'assistant', type: 'text', content }),
+        'assistant',
+      ),
+      { viewportWidth: 720 },
+    )
+  const text = height('see the chart')
+  const oneImage = height('see the chart\n![chart](</tmp/chart.png>)')
+  const twoImages = height('![a](</tmp/a.png>) ![b](https://x.test/b.png)')
+  assertBetween(oneImage - text, 200, 240, 'one image adds about one image height')
+  assertBetween(twoImages, 400, 460, 'two images reserve two image heights')
+  assertEqual(
+    height('a [link](</tmp/a.png>) is no image') < oneImage,
+    true,
+    'links to images are not images',
+  )
+  // the same code block with plain text of the same length: only text lines differ
+  assertBetween(
+    height('see the chart\n```md\n![a](</tmp/a.png>)\n![b](</tmp/b.png>)\n```') -
+      height('see the chart\n```md\nxxxxxxxxxxxxxxxxxxx\nxxxxxxxxxxxxxxxxxxx\n```'),
+    -20,
+    20,
+    'image syntax inside a code block is text',
+  )
+  assertBetween(
+    height('[![ci](https://x.test/ci.svg)](https://ci) [![npm](https://x.test/npm.svg)](https://npm)') - text,
+    0,
+    80,
+    'linked badges reserve little room',
+  )
+})
+
 console.log('All chat row height estimate extreme tests passed.')

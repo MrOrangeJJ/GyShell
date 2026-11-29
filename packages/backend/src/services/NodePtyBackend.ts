@@ -1678,6 +1678,7 @@ export class NodePtyBackend implements TerminalBackend {
         exists: true,
         isDirectory,
         size: isDirectory ? undefined : stat.size,
+        modifiedAt: stat.mtimeMs,
       }
     } catch (err: any) {
       if (err?.code === 'ENOENT') {

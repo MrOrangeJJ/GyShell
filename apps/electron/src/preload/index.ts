@@ -5,6 +5,8 @@ import {
   type IpcRendererEvent,
 } from "electron";
 import type {
+  DesktopFileOpenErrorCode,
+  RemoteImageErrorCode,
   ModelApiType,
   ModelCapabilityOverrides,
   ModelDialectId,
@@ -169,6 +171,10 @@ interface UiSettings {
   };
   chat: {
     displayMode: "classic" | "seamless";
+    remoteImages: "ask" | "always" | "never";
+  };
+  files: {
+    openAction: "preferInternal" | "system" | "internal";
   };
   runtime?: {
     preventSleepWhileRunning?: boolean;
@@ -524,6 +530,25 @@ export interface ReadBase64FileResult {
   mimeType: string;
 }
 
+export interface FileSystemStatResult {
+  /** Absolute path after resolving `~` and cwd-relative input on the terminal's machine. */
+  path: string;
+  exists: boolean;
+  isDirectory: boolean;
+  size?: number;
+  /** Last modification, in milliseconds since the epoch, when the backend reports it. */
+  modifiedAt?: number;
+}
+
+/** `code` says why opening failed, for the UI to word it. */
+export type DesktopFileOpenResult =
+  | { ok: true }
+  | { ok: false; error: string; code?: DesktopFileOpenErrorCode };
+
+export type RemoteImageFetchResult =
+  | { ok: true; contentBase64: string; mimeType: string }
+  | { ok: false; error: string; code: RemoteImageErrorCode };
+
 export interface FileTransferTaskSnapshot {
   id: string;
   origin: "user" | "agent";
@@ -576,6 +601,7 @@ export interface GyShellAPI {
     getMacOSFullDiskAccessState: () => Promise<MacOSFullDiskAccessState>;
     openMacOSFullDiskAccessSettings: () => Promise<void>;
     openExternal: (url: string) => Promise<void>;
+    fetchRemoteImage: (url: string) => Promise<RemoteImageFetchResult>;
     saveImageAttachment: (
       payload: SaveImageAttachmentPayload,
     ) => Promise<InputImageAttachment>;
@@ -763,6 +789,15 @@ export interface GyShellAPI {
       filePath: string,
       options?: { maxBytes?: number },
     ) => Promise<ReadBase64FileResult>;
+    stat: (terminalId: string, filePath: string) => Promise<FileSystemStatResult>;
+    openWithSystem: (
+      terminalId: string,
+      filePath: string,
+    ) => Promise<DesktopFileOpenResult>;
+    revealInOS: (
+      terminalId: string,
+      filePath: string,
+    ) => Promise<DesktopFileOpenResult>;
     writeTextFile: (
       terminalId: string,
       filePath: string,
@@ -1064,6 +1099,8 @@ const api: GyShellAPI = {
       ipcRenderer.invoke("system:openMacOSFullDiskAccessSettings"),
     openExternal: (url: string) =>
       ipcRenderer.invoke("system:openExternal", url),
+    fetchRemoteImage: (url: string) =>
+      ipcRenderer.invoke("system:fetchRemoteImage", url),
     saveImageAttachment: (payload: SaveImageAttachmentPayload) =>
       ipcRenderer.invoke("system:saveImageAttachment", payload),
     getPathForFile: (file: File) => {
@@ -1318,6 +1355,12 @@ const api: GyShellAPI = {
         filePath,
         options,
       ),
+    stat: (terminalId, filePath) =>
+      ipcRenderer.invoke("filesystem:stat", terminalId, filePath),
+    openWithSystem: (terminalId, filePath) =>
+      ipcRenderer.invoke("filesystem:openWithSystem", terminalId, filePath),
+    revealInOS: (terminalId, filePath) =>
+      ipcRenderer.invoke("filesystem:revealInOS", terminalId, filePath),
     writeTextFile: (terminalId, filePath, content) =>
       ipcRenderer.invoke(
         "filesystem:writeTextFile",

@@ -49,6 +49,7 @@ type WebSocketRpcMethod =
   | "filesystem:list"
   | "filesystem:readTextFile"
   | "filesystem:readFileBase64"
+  | "filesystem:stat"
   | "filesystem:writeTextFile"
   | "filesystem:writeFileBase64"
   | "filesystem:transferEntries"
@@ -230,6 +231,12 @@ export interface WebSocketGatewayAdapterOptions {
           mimeType: string;
         }>
       | { path: string; contentBase64: string; size: number; mimeType: string };
+    statPath?: (
+      terminalId: string,
+      filePath: string,
+    ) =>
+      | Promise<{ path: string; exists: boolean; isDirectory: boolean; size?: number }>
+      | { path: string; exists: boolean; isDirectory: boolean; size?: number };
     writeTextFile?: (
       terminalId: string,
       filePath: string,
@@ -1202,6 +1209,18 @@ export class WebSocketGatewayAdapter {
           filePath,
           maxBytes ? { maxBytes } : undefined,
         );
+      }
+      case "filesystem:stat": {
+        const bridge = this.options.filesystemBridge;
+        if (!bridge?.statPath) {
+          throw new WebSocketRpcError(
+            "METHOD_NOT_FOUND",
+            "filesystem:stat is not available on this websocket gateway.",
+          );
+        }
+        const terminalId = this.readStringParam(params, "terminalId");
+        const filePath = this.readStringParam(params, "filePath");
+        return await bridge.statPath(terminalId, filePath);
       }
       case "filesystem:writeTextFile": {
         const bridge = this.options.filesystemBridge;

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   resolveChatSessionActivityTime,
+  type ChatFileTargetStat,
   type ProfileSummary,
   type ReasoningEffort,
 } from "@gyshell/shared";
@@ -294,6 +295,14 @@ export interface MobileControllerActions {
     acknowledgedExperimentalToolNames?: string[],
   ) => Promise<AgentSettingApplyOutcome>;
   deleteAgentSetting: (profileId: string) => Promise<boolean>;
+  /** `filesystem:stat` of a path on a terminal's machine (chat file links and images). */
+  statTerminalPath: (terminalId: string, filePath: string) => Promise<ChatFileTargetStat>;
+  /** `filesystem:readFileBase64` of a file on a terminal's machine (chat images). */
+  readTerminalFileBase64: (
+    terminalId: string,
+    filePath: string,
+    maxBytes: number,
+  ) => Promise<{ contentBase64: string; mimeType: string; size: number }>;
 }
 
 export function useMobileController(): {
@@ -2170,6 +2179,24 @@ export function useMobileController(): {
     [client, reconcileTerminals],
   );
 
+  const statTerminalPath = React.useCallback(
+    (terminalId: string, filePath: string) =>
+      client.request<ChatFileTargetStat>("filesystem:stat", {
+        terminalId,
+        filePath,
+      }),
+    [client],
+  );
+
+  const readTerminalFileBase64 = React.useCallback(
+    (terminalId: string, filePath: string, maxBytes: number) =>
+      client.request<{ contentBase64: string; mimeType: string; size: number }>(
+        "filesystem:readFileBase64",
+        { terminalId, filePath, maxBytes },
+      ),
+    [client],
+  );
+
   const setGatewayInput = React.useCallback((value: string) => {
     setGatewayInputRaw(value);
   }, []);
@@ -2578,6 +2605,8 @@ export function useMobileController(): {
     saveCurrentAgentSetting,
     applyAgentSetting,
     deleteAgentSetting,
+    statTerminalPath,
+    readTerminalFileBase64,
   };
 
   return {

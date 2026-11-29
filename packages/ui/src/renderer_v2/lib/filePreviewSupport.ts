@@ -74,7 +74,31 @@ const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bm
 
 const PDF_EXTENSIONS = new Set(['.pdf'])
 
-const BINARY_EXTENSIONS = new Set([
+/** Binary code and data blobs: the editor cannot show them and no common app opens them. */
+const NO_VIEWER_BINARY_EXTENSIONS = new Set([
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.wasm',
+  '.class',
+  '.jar',
+  '.pyc',
+  '.o',
+  '.a',
+  '.bin',
+  '.sqlite',
+  '.sqlite3',
+  '.db',
+  '.parquet',
+  '.npy',
+  '.pkl',
+  '.pt',
+  '.onnx',
+])
+
+/** Documents, images, media, fonts and archives the editor cannot show, but a common app opens. */
+const APP_DOCUMENT_EXTENSIONS = new Set([
   '.zip',
   '.gz',
   '.tar',
@@ -92,18 +116,52 @@ const BINARY_EXTENSIONS = new Set([
   '.ttf',
   '.otf',
   '.eot',
-  '.exe',
-  '.dll',
-  '.so',
-  '.dylib',
-  '.wasm',
-  '.class',
-  '.jar',
-  '.pyc',
-  '.o',
-  '.a',
-  '.bin',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.odt',
+  '.ods',
+  '.odp',
+  '.rtf',
+  '.pages',
+  '.numbers',
+  // (no .key: it is also the common name of PEM private keys, which are text)
+  '.epub',
+  '.heic',
+  '.heif',
+  '.tif',
+  '.tiff',
+  '.psd',
+  '.ai',
+  '.sketch',
+  '.fig',
+  '.raw',
+  '.cr2',
+  '.nef',
+  '.dng',
+  '.tgz',
+  '.bz2',
+  '.xz',
+  '.zst',
+  '.lz4',
+  '.iso',
+  '.dmg',
+  '.apk',
+  '.ipa',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.opus',
+  '.webm',
+  '.m4v',
+  '.wmv',
+  '.flv',
 ])
+
+const BINARY_EXTENSIONS = new Set([...NO_VIEWER_BINARY_EXTENSIONS, ...APP_DOCUMENT_EXTENSIONS])
 
 export type FilePreviewKind = 'text' | 'image' | 'pdf'
 export type PreviewUnsupportedReason = 'unsupportedType' | 'fileTooLarge'
@@ -145,6 +203,19 @@ const resolveKnownPreviewKind = (fileName: string): FilePreviewKind | null => {
 
 export const resolveFilePreviewKindForPath = (filePath: string): FilePreviewKind => {
   return resolveKnownPreviewKind(filePath) || 'text'
+}
+
+/**
+ * Whether a common app on the user's computer opens this kind of file: a known
+ * document, image, media, font or archive type, or an image or PDF too large
+ * for the editor. Text has no such app everywhere (`.conf`, `.kt` have none on
+ * macOS), nor do unknown names (`syslog.1`) or binary code and data (`.so`).
+ */
+export const hasCommonSystemApp = (fileName: string): boolean => {
+  const kind = resolveKnownPreviewKind(fileName)
+  if (kind === 'image' || kind === 'pdf') return true
+  const extension = getLowercaseExtension(fileName)
+  return extension !== null && APP_DOCUMENT_EXTENSIONS.has(extension)
 }
 
 export const resolveFilePreviewSupport = (entry: FileSystemEntry): PreviewSupportDecision => {

@@ -7,7 +7,9 @@ import {
   cycleSearchIndex,
   findTextMatches,
   isFindShortcutEvent,
+  resolveTextLineRange,
 } from "../../lib/textSearch";
+import { measureTextareaOffsetTop } from "../../lib/textareaMeasure";
 import { ImagePreview } from "./ImagePreview";
 import { PdfPreview } from "./PdfPreview";
 import "./fileEditor.scss";
@@ -36,13 +38,25 @@ const replaceSelectionInTextarea = (
   });
 };
 
+/**
+ * Selects [start, end) and scrolls it into view: just enough ("nearest", for
+ * find results) or to the upper third of the editor ("top", for opening a file
+ * at a line).
+ */
 const revealTextareaMatch = (
   textarea: HTMLTextAreaElement,
   value: string,
   start: number,
   end: number,
+  align: "nearest" | "top" = "nearest",
 ): void => {
   textarea.setSelectionRange(start, end);
+
+  if (align === "top") {
+    const targetTop = measureTextareaOffsetTop(textarea, value, start);
+    textarea.scrollTop = Math.max(0, targetTop - textarea.clientHeight / 3);
+    return;
+  }
 
   const lineHeight = Number.parseFloat(
     window.getComputedStyle(textarea).lineHeight || "",
@@ -173,6 +187,21 @@ export const FileEditorPanel: React.FC<FileEditorPanelProps> = observer(
         activeSearchMatch.end,
       );
     }, [activeSearchMatch, fileEditor.content, fileEditor.mode]);
+
+    const revealRequest = fileEditor.revealRequest;
+    React.useEffect(() => {
+      const textarea = textareaRef.current;
+      if (!revealRequest || !textarea || fileEditor.mode !== "text") {
+        return;
+      }
+      const { start, end } = resolveTextLineRange(
+        fileEditor.content,
+        revealRequest.line,
+      );
+      textarea.focus({ preventScroll: true });
+      revealTextareaMatch(textarea, fileEditor.content, start, end, "top");
+      fileEditor.consumeRevealRequest(revealRequest.nonce);
+    }, [fileEditor, fileEditor.content, fileEditor.mode, revealRequest]);
 
     const focusSearchInput = React.useCallback(() => {
       requestAnimationFrame(() => {

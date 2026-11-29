@@ -1,4 +1,6 @@
-import { extname } from 'node:path'
+import fsPromises from 'node:fs/promises'
+import { extname, win32 as win32Path } from 'node:path'
+import { FILE_DOWNLOAD_TOO_LARGE_CODE } from '@gyshell/shared'
 import type { FileSystemEntry } from '../types'
 import {
   TerminalRuntimeChangedError,
@@ -31,6 +33,16 @@ export interface ReadBase64FileResult {
   contentBase64: string
   size: number
   mimeType: string
+}
+
+export interface FileSystemStatResult {
+  /** Absolute path after resolving `~` and cwd-relative input on the terminal's machine. */
+  path: string
+  exists: boolean
+  isDirectory: boolean
+  size?: number
+  /** Last modification, in milliseconds since the epoch, when the backend reports it. */
+  modifiedAt?: number
 }
 
 export type FileTransferMode = 'copy' | 'move'
@@ -262,6 +274,149 @@ export class FileSystemService {
       size: bytes.length,
       mimeType: this.guessMimeType(filePath)
     }
+  }
+
+  /**
+   * A resolved path the way directory listings write it, so the Files panel
+   * can select it: `/srv/./a.ts` and `/srv//a.ts` are `/srv/a.ts`; on this
+   * Windows computer `C:/proj/a.ts` (as an agent writes it) is `C:\proj\a.ts`;
+   * SSH-to-Windows tabs list with forward slashes, so `C:\proj\a.ts` there is
+   * `C:/proj/a.ts`. A POSIX `..` stays: after a symbolic link, `link/..` is
+   * not the folder that holds the link.
+   */
+  private toListedPath(terminalId: string, resolvedPath: string, runtimeGuard: Parameters<TerminalService['getTerminalType']>[1]): string {
+    if (/^[a-z]:[\\/]/i.test(resolvedPath)) {
+      // Windows itself resolves `..` by name, before any link
+      const normalized = win32Path.normalize(resolvedPath)
+      return this.terminalService.getTerminalType(terminalId, runtimeGuard) === 'local'
+        ? normalized
+        : normalized.replace(/\\/g, '/')
+    }
+    // (`//host` network paths are left alone)
+    if (!/^\/(?!\/)/.test(resolvedPath)) return resolvedPath
+    const trailingSlash = resolvedPath.length > 1 && resolvedPath.endsWith('/')
+    const segments = resolvedPath.split('/').filter((segment) => segment !== '' && segment !== '.')
+    return `/${segments.join('/')}${trailingSlash && segments.length > 0 ? '/' : ''}`
+  }
+
+  async statPath(terminalId: string, filePath: string): Promise<FileSystemStatResult> {
+    const runtimeGuard = this.resolveFilesystemRuntimeGuard(
+      terminalId,
+      undefined,
+      'path stat admission'
+    )
+    const resolvedPath = await this.terminalService.resolvePathForFileSystem(
+      terminalId,
+      filePath,
+      runtimeGuard
+    )
+    const stat = await this.terminalService.statFile(
+      terminalId,
+      resolvedPath,
+      runtimeGuard
+    )
+    return {
+      path: this.toListedPath(terminalId, resolvedPath, runtimeGuard),
+      exists: stat.exists,
+      isDirectory: stat.exists && stat.isDirectory,
+      ...(stat.exists && !stat.isDirectory && stat.size !== undefined ? { size: stat.size } : {}),
+      ...(stat.exists && Number.isFinite(stat.modifiedAt) ? { modifiedAt: stat.modifiedAt } : {})
+    }
+  }
+
+  /**
+   * Copies one file of a terminal's machine to a path on GyShell's own machine.
+   * SSH backends stream it directly; other backends fall back to chunked reads.
+   * A file that grows past `maxBytes` while it downloads is given up.
+   */
+  async downloadToLocalFile(
+    terminalId: string,
+    sourcePath: string,
+    localTargetPath: string,
+    options?: { signal?: AbortSignal; maxBytes?: number }
+  ): Promise<{ size: number }> {
+    const maxBytes = options?.maxBytes ?? Number.POSITIVE_INFINITY
+    const tooLarge = (): Error & { code: string } =>
+      Object.assign(
+        new Error(`File is too large to download (more than ${maxBytes} bytes).`),
+        { code: FILE_DOWNLOAD_TOO_LARGE_CODE }
+      )
+    // the caller's signal, and one that stops a download growing past maxBytes
+    const limit = new AbortController()
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, limit.signal])
+      : limit.signal
+    const runtimeGuard = this.resolveFilesystemRuntimeGuard(
+      terminalId,
+      undefined,
+      'local download admission'
+    )
+    const stat = await this.terminalService.statFile(terminalId, sourcePath, runtimeGuard)
+    if (!stat.exists) {
+      throw new Error(`File not found: ${sourcePath}`)
+    }
+    if (stat.isDirectory) {
+      throw new Error(`Path is a directory: ${sourcePath}`)
+    }
+    if ((stat.size ?? 0) > maxBytes) {
+      throw tooLarge()
+    }
+
+    let downloaded: { totalBytes: number } | null
+    try {
+      downloaded = await this.awaitWithCancellation(
+        () => this.terminalService.downloadFileToLocalPath(
+          terminalId,
+          sourcePath,
+          localTargetPath,
+          {
+            signal,
+            onProgress: (progress) => {
+              if (Number(progress.bytesTransferred) > maxBytes) limit.abort()
+            }
+          },
+          runtimeGuard
+        ),
+        signal
+      )
+    } catch (error) {
+      throw limit.signal.aborted ? tooLarge() : error
+    }
+    if (downloaded) {
+      return { size: downloaded.totalBytes }
+    }
+
+    const handle = await fsPromises.open(localTargetPath, 'w')
+    let offset = 0
+    try {
+      let totalSizeHint = stat.size
+      while (true) {
+        const chunk = await this.awaitWithCancellation(
+          () => this.terminalService.readFileChunk(
+            terminalId,
+            sourcePath,
+            offset,
+            DEFAULT_TRANSFER_CHUNK_SIZE,
+            totalSizeHint !== undefined ? { totalSizeHint } : undefined,
+            runtimeGuard
+          ),
+          signal
+        )
+        totalSizeHint = chunk.totalSize
+        if (chunk.bytesRead > 0) {
+          await handle.write(chunk.chunk, 0, chunk.bytesRead)
+        }
+        offset = chunk.nextOffset
+        if (offset > maxBytes) throw tooLarge()
+        if (chunk.eof) break
+        if (chunk.bytesRead <= 0) {
+          throw new Error(`Unexpected zero-length chunk while downloading ${sourcePath}.`)
+        }
+      }
+    } finally {
+      await handle.close()
+    }
+    return { size: offset }
   }
 
   async writeTextFile(terminalId: string, filePath: string, content: string): Promise<void> {

@@ -26,10 +26,9 @@ import type {
   TerminalTabModel,
 } from "../../stores/AppStore";
 import {
-  MEDIA_PREVIEW_MAX_BYTES,
-  resolveFilePreviewSupport,
-  TEXT_PREVIEW_MAX_BYTES,
-} from "../../lib/filePreviewSupport";
+  revealInFileManagerLabelKey,
+  type FileOpenMode,
+} from "../../lib/fileOpenAction";
 import {
   FILESYSTEM_PANEL_DRAG_MIME,
   admitFileSystemPanelDragPayload,
@@ -51,6 +50,7 @@ import {
   DEFAULT_FILESYSTEM_SORT_MODE,
   filterFileSystemEntriesByHidden,
   isFileSystemSortMode,
+  isHiddenFileSystemEntry,
   sortFileSystemEntries,
   type FileSystemSortMode,
 } from "./filesystemSort";
@@ -902,6 +902,9 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const handleSelectEntry = React.useCallback(
       (event: React.MouseEvent<HTMLElement>, entry: FileSystemEntry): void => {
         if (!activeTerminalId) return;
+        // The second click of a Cmd/Ctrl double-click (which opens the entry
+        // the other way) would undo the first click's toggle.
+        if ((event.metaKey || event.ctrlKey) && event.detail > 1) return;
         updateTabState(activeTerminalId, (current) => {
           const paths = filterFileSystemEntriesByHidden(
             sortFileSystemEntries(current.entries, sortModeRef.current),
@@ -962,6 +965,70 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
       },
       [activeTerminalId, updateTabState],
     );
+
+    const revealEntryInFileManager = React.useCallback(
+      (entry: FileSystemEntry): void => {
+        if (!activeTerminalId) return;
+        const terminalId = activeTerminalId;
+        void store
+          .revealFileInOS({ terminalId, path: entry.path })
+          .then((outcome) => {
+            if (outcome.ok) return;
+            updateTabState(terminalId, (current) => ({
+              ...current,
+              statusMessage: null,
+              errorMessage: outcome.message,
+            }));
+          });
+      },
+      [activeTerminalId, store, updateTabState],
+    );
+
+    // A folder another part of GyShell asked this panel to show (for example a
+    // folder link in chat), when the tab it belongs to is in this panel. The
+    // entry to select is made visible: the search is cleared, hidden files are
+    // shown when it is one, and its row is scrolled to once it renders.
+    const revealRequest = store.fileSystemRevealRequest;
+    const pendingRevealScrollPathRef = React.useRef<string | null>(null);
+    React.useEffect(() => {
+      if (!revealRequest) return;
+      if (!tabs.some((tab) => tab.id === revealRequest.terminalId)) return;
+      const { terminalId, path, selectPath, nonce } = revealRequest;
+      store.consumeFileSystemRevealRequest(nonce);
+      if (activeTabId !== terminalId) {
+        onSelectTab(terminalId);
+      }
+      setSearchQuery("");
+      void loadDirectory(terminalId, path).then(() => {
+        if (!selectPath) return;
+        updateTabState(terminalId, (current) => {
+          const entry = current.entries.find((item) => item.path === selectPath);
+          if (!entry) return current;
+          pendingRevealScrollPathRef.current = selectPath;
+          return {
+            ...current,
+            showHiddenFiles: current.showHiddenFiles || isHiddenFileSystemEntry(entry),
+            selectedPaths: [selectPath],
+            selectionAnchorPath: selectPath,
+          };
+        });
+      });
+    }, [
+      activeTabId,
+      loadDirectory,
+      onSelectTab,
+      revealRequest,
+      store,
+      tabs,
+      updateTabState,
+    ]);
+    React.useEffect(() => {
+      const pending = pendingRevealScrollPathRef.current;
+      const row = pending ? explorerRowRefs.current[pending] : null;
+      if (!row) return;
+      pendingRevealScrollPathRef.current = null;
+      row.scrollIntoView({ block: "nearest" });
+    }, [activeState.selectedPaths, activeState.showHiddenFiles]);
 
     const handleEntryContextMenu = React.useCallback(
       (
@@ -1074,6 +1141,72 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         void loadDirectory(activeTerminalId, path);
       },
       [activeTerminalId, loadDirectory],
+    );
+
+    /**
+     * Opens an entry the way the "Open Files With" setting says, or the way
+     * `options.mode` names. Folders are listed here, unless the OS file manager
+     * is asked for (Cmd/Ctrl held) for a folder on this computer.
+     */
+    const openEntry = React.useCallback(
+      (
+        entry: FileSystemEntry,
+        options?: { invert?: boolean; mode?: FileOpenMode },
+      ): void => {
+        if (!activeTerminalId) return;
+        const wantsFileManager =
+          options?.mode === "system" || (!options?.mode && options?.invert);
+        if (entry.isDirectory && (!wantsFileManager || !isActiveTerminalLocal)) {
+          navigateDirectory(entry.path);
+          return;
+        }
+        const terminalId = activeTerminalId;
+        // a remote file opened with a local app is downloaded first, which takes a while
+        const openingMessage = isActiveTerminalLocal
+          ? null
+          : t.fileOpen.opening(entry.name);
+        updateTabState(terminalId, (current) => ({
+          ...current,
+          statusMessage: openingMessage,
+          errorMessage: null,
+        }));
+        void store
+          .openFileTarget(
+            {
+              terminalId,
+              path: entry.path,
+              isDirectory: entry.isDirectory,
+              size: entry.size,
+            },
+            options,
+          )
+          .then((outcome) => {
+            updateTabState(terminalId, (current) => {
+              // a newer message (another action meanwhile) stays
+              const statusMessage =
+                current.statusMessage === openingMessage
+                  ? null
+                  : current.statusMessage;
+              if (outcome.ok) {
+                return statusMessage === current.statusMessage
+                  ? current
+                  : { ...current, statusMessage };
+              }
+              // "cannot show this file" is a note, as it was before; failures are errors
+              return outcome.notice
+                ? { ...current, statusMessage: outcome.message, errorMessage: null }
+                : { ...current, statusMessage, errorMessage: outcome.message };
+            });
+          });
+      },
+      [
+        activeTerminalId,
+        isActiveTerminalLocal,
+        navigateDirectory,
+        store,
+        t.fileOpen,
+        updateTabState,
+      ],
     );
 
     const handleOpenParent = React.useCallback(() => {
@@ -1713,6 +1846,15 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
 
     const handlePanelKeyDown = React.useCallback(
       (event: React.KeyboardEvent<HTMLElement>): void => {
+        // A row click focuses the panel; Enter on a toolbar or form control belongs to that control.
+        if (event.key === "Enter" && event.target === event.currentTarget && singleSelectedEntry) {
+          if (fileContextMenu || openToolbarMenu || deleteConfirmOpen) return;
+          event.preventDefault();
+          if (!event.repeat) {
+            openEntry(singleSelectedEntry, { invert: event.metaKey || event.ctrlKey });
+          }
+          return;
+        }
         const target = event.target as HTMLElement | null;
         if (
           target &&
@@ -1732,7 +1874,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         event.preventDefault();
         handlePasteClipboard();
       },
-      [clipboard, handlePasteClipboard],
+      [clipboard, deleteConfirmOpen, fileContextMenu, handlePasteClipboard, openEntry, openToolbarMenu, singleSelectedEntry],
     );
 
     const focusSearchInput = React.useCallback(() => {
@@ -2302,6 +2444,52 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
                 ref={fileContextMenuRef}
                 style={fileContextMenuStyle}
               >
+                {fileContextMenu.entries.length === 1 ? (
+                  <>
+                    <button
+                      className="win-select-option filesystem-context-menu-item"
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const [entry] = fileContextMenu.entries;
+                        setFileContextMenu(null);
+                        openEntry(entry, { mode: "internal" });
+                      }}
+                    >
+                      {t.fileOpen.openInGyShell}
+                    </button>
+                    {isActiveTerminalLocal ||
+                    !fileContextMenu.entries[0].isDirectory ? (
+                      <button
+                        className="win-select-option filesystem-context-menu-item"
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const [entry] = fileContextMenu.entries;
+                          setFileContextMenu(null);
+                          openEntry(entry, { mode: "system" });
+                        }}
+                      >
+                        {t.fileOpen.openWithDefaultApp}
+                      </button>
+                    ) : null}
+                    {isActiveTerminalLocal && isSameMachineGateway === true ? (
+                      <button
+                        className="win-select-option filesystem-context-menu-item"
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const [entry] = fileContextMenu.entries;
+                          setFileContextMenu(null);
+                          revealEntryInFileManager(entry);
+                        }}
+                      >
+                        {t.fileOpen[revealInFileManagerLabelKey()]}
+                      </button>
+                    ) : null}
+                    <div className="filesystem-context-menu-separator" />
+                  </>
+                ) : null}
                 <button
                   className="win-select-option filesystem-context-menu-item"
                   type="button"
@@ -2499,53 +2687,10 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
                       onContextMenu={(event) =>
                         handleEntryContextMenu(event, entry)
                       }
-                      onDoubleClick={() => {
-                        if (entry.isDirectory) {
-                          navigateDirectory(entry.path);
-                          return;
-                        }
-                        if (!activeTerminalId) return;
-                        const previewSupport = resolveFilePreviewSupport(entry);
-                        if (!previewSupport.supported) {
-                          const maxBytes =
-                            previewSupport.kind === "image" ||
-                            previewSupport.kind === "pdf"
-                              ? MEDIA_PREVIEW_MAX_BYTES
-                              : TEXT_PREVIEW_MAX_BYTES;
-                          updateTabState(activeTerminalId, (current) => ({
-                            ...current,
-                            statusMessage:
-                              previewSupport.reason === "fileTooLarge"
-                                ? t.filesystem.previewTooLarge(
-                                    entry.name,
-                                    Math.floor(maxBytes / (1024 * 1024)),
-                                  )
-                                : t.filesystem.previewUnsupportedType(
-                                    entry.name,
-                                  ),
-                            errorMessage: null,
-                          }));
-                          return;
-                        }
-                        void (async () => {
-                          updateTabState(activeTerminalId, (current) => ({
-                            ...current,
-                            statusMessage: null,
-                            errorMessage: null,
-                          }));
-                          try {
-                            await store.openFileEditorFromFileSystem(
-                              activeTerminalId,
-                              entry.path,
-                            );
-                          } catch (error) {
-                            updateTabState(activeTerminalId, (current) => ({
-                              ...current,
-                              errorMessage: toErrorMessage(error),
-                              statusMessage: null,
-                            }));
-                          }
-                        })();
+                      onDoubleClick={(event) => {
+                        openEntry(entry, {
+                          invert: event.metaKey || event.ctrlKey,
+                        });
                       }}
                       title={entry.path}
                     >

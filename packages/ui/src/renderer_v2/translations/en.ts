@@ -71,6 +71,8 @@ export const en = {
     cursorBlink: "Cursor Blink",
     debugMode: "Debug Mode",
     chatDisplayMode: "Chat Display Mode",
+    chatRemoteImages: "Web Images in Chat",
+    fileOpenAction: "Open Files With",
     preventSleepWhileRunning: "Prevent Sleep While Running",
     wsGatewayAccess: "WebSocket Gateway Exposure",
     wsGatewayPort: "WebSocket Gateway Port",
@@ -94,6 +96,16 @@ export const en = {
     chatDisplayModes: {
       classic: "Classic",
       seamless: "Seamless",
+    },
+    chatRemoteImagesOptions: {
+      ask: "Load on click",
+      always: "Always load",
+      never: "Never load",
+    },
+    fileOpenActions: {
+      preferInternal: "GyShell, or the default app",
+      system: "Default app",
+      internal: "GyShell only",
     },
     baseModels: "Base Models",
     profiles: "Profiles",
@@ -393,6 +405,10 @@ export const en = {
         "Enable debug-oriented persistence and diagnostics. Currently this keeps additional_kwargs.__raw_response in backend exported messages; outgoing model inputs still strip raw payloads.",
       chatDisplayMode:
         "Control how agent tool activity is displayed in the chat panel.\n- Classic: full expandable banners for each tool call, file edit, and command.\n- Seamless Agent: consecutive tool calls are grouped into a single compact banner; approval requests and alerts float above the input area.",
+      chatRemoteImages:
+        "Whether images from web addresses in agent replies are downloaded. Loading one tells its server your IP address and anything in the address.\n- Load on click: show a placeholder until you click it.\n- Always load: load them right away.\n- Never load: show only the address.\nImages from files on your terminals always load. This applies to the desktop app; the mobile web page always waits for a tap.",
+      fileOpenAction:
+        "What double-clicking a file in the Files panel, or clicking a file link in chat, does. Hold Cmd/Ctrl to use the other way.\n- GyShell, or the default app: text, images and PDFs open in GyShell's editor; documents, media and archives it cannot show open in the app your system uses for them.\n- Default app: always the app your system uses. Files on SSH tabs are downloaded first, as a read-only copy.\n- GyShell only: always GyShell's editor.",
       preventSleepWhileRunning:
         "Keep the computer awake while any chat session is running. The screen may still turn off, but idle system sleep is blocked until the run finishes or this setting is disabled.",
       wsGatewayAccess:
@@ -655,6 +671,39 @@ export const en = {
     previewTooLarge: (name: string, maxMb: number) =>
       `File is too large to preview (${name}, limit ${maxMb}MB).`,
   },
+  fileOpen: {
+    openInGyShell: "Open in GyShell",
+    openWithDefaultApp: "Open with Default App",
+    // the file-manager action is named after each OS's file manager
+    revealInFinder: "Reveal in Finder",
+    revealInExplorer: "Show in Explorer",
+    revealInFileManager: "Show in File Manager",
+    showInFilesPanel: "Show in Files Panel",
+    copyPath: "Copy Path",
+    copySelection: "Copy",
+    opening: (name: string) => `Opening ${name}...`,
+    confirmLargeDownload: (name: string, sizeMb: number) =>
+      `${name} is on a remote machine. Opening it with an app on this computer downloads it first (${sizeMb} MB). Continue?`,
+    openLink: "Open Link",
+    copyLink: "Copy Link",
+    terminalClosed: (path: string) =>
+      `The terminal tab this file belongs to is closed: ${path}`,
+    terminalUnavailable: "No terminal tab can reach this file.",
+    tabInOtherWindow:
+      "This terminal's Files tab is in another window. Show the folder there.",
+    filesPanelUnavailable: "Cannot open the Files panel (layout limit reached).",
+    notFound: (path: string) => `File not found: ${path}`,
+    errors: {
+      notFound: "The file no longer exists.",
+      remoteFolder: "Folders on remote machines cannot be opened with an app on this computer.",
+      tooLarge: (maxMb: number) =>
+        `The file is larger than ${maxMb} MB. Copy it to this computer from the Files panel instead.`,
+      timeout:
+        "Downloading the file took too long and was stopped. Copy it from the Files panel instead.",
+      notLocal: "Only files on this computer can be shown in the file manager.",
+    },
+    failed: (message: string) => `Could not open the file: ${message}`,
+  },
   fileEditor: {
     title: "File Editor",
     searchPlaceholder: "Find in file...",
@@ -738,6 +787,28 @@ export const en = {
       branchWhileCommandRuns:
         "Branching is available once the command still running in this chat finishes",
       copyCode: "Copy code",
+    },
+    images: {
+      loading: "Loading image...",
+      webImage: "Web image",
+      loadImage: "Load image",
+      blockedWebImage: "Web images are turned off in Settings.",
+      notFound: "Image not found",
+      tooLarge: "Image is larger than 20 MB",
+      notAnImage: "Not an image file",
+      failed: "Image could not be loaded",
+      webErrors: {
+        invalidUrl: "Not a web image address",
+        httpStatus: "The image server refused the request",
+        notImage: "The address is not an image",
+        tooLarge: "Image is larger than 10 MB",
+        network: "The image server could not be reached",
+      },
+      copyImage: "Copy Image",
+      imageCopied: "Image copied",
+      copyImageFailed: "The image could not be copied.",
+      saveImageAs: "Save Image As...",
+      close: "Close",
     },
     queue: {
       modeQueue: "Queue",
