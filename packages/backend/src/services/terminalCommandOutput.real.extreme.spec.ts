@@ -580,12 +580,16 @@ const runShellMatrix = async (shell: string): Promise<void> => {
       )
     }
 
+    service.write(terminalId, 'false && ')
+    const skipped = await service.runCommandNoWait(terminalId, 'printf SKIPPED')
+    assertEqual((await service.waitForTask(terminalId, skipped)).executionState, 'outcome_unknown',
+      'a skipped dispatcher must not claim the status of a human draft')
     await runTrackedCommand(
       service,
       terminalId,
       'printf GYSHELL_HISTORY_SENTINEL >/dev/null',
     )
-    const history = await runTrackedCommand(service, terminalId, 'fc -ln -3')
+    const history = await runTrackedCommand(service, terminalId, 'fc -ln -5')
     assert(
       history.snapshot.output.includes('GYSHELL_HISTORY_SENTINEL'),
       `${shellName} history must retain the original user command`,

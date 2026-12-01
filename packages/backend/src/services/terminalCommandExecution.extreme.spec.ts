@@ -1142,12 +1142,12 @@ const run = async (): Promise<void> => {
     service.kill(terminalId)
   })
 
-  await runCase('unsubmitted prompt text blocks agent dispatch until a verified prompt returns', async () => {
+  await runCase('unsubmitted prompt text leaves agent dispatch available at a verified prompt', async () => {
     const runtimeToken = '11111111111111111111111111111111'
     const backend = createUnixBackend()
     backend.setCommandProtocol(true, runtimeToken)
     const service = createService(backend)
-    const terminalId = 'dirty-prompt-input'
+    const terminalId = 'unsubmitted-prompt-input'
     await createLocalTerminal(service, terminalId)
     backend.emitData(
       terminalId,
@@ -1156,34 +1156,94 @@ const run = async (): Promise<void> => {
     const baselineWrites = backend.getWrites(terminalId).length
 
     service.write(terminalId, "printf 'USER'")
-    assertEqual(
-      service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
-      false,
-      'any delivered prompt input can concatenate with a later agent command',
-    )
-    const rejected = await Promise.allSettled([
-      service.runCommandNoWait(terminalId, "printf 'AGENT'"),
-    ])
-    assertEqual(rejected[0]?.status, 'rejected', 'agent dispatch must fail closed on a dirty prompt')
-    assertEqual(
-      backend.getWrites(terminalId).length,
-      baselineWrites + 1,
-      'rejection must not append agent bytes to the user input buffer',
-    )
+    const ready = service.getTerminalRuntimeSnapshot(terminalId)
+    assertEqual(ready?.shellInputState, 'idle', 'typing alone is not a shell execution boundary')
+    assertEqual(ready?.canRunCommand, true, 'the ready prompt must remain open to the agent')
 
-    backend.emitData(
-      terminalId,
-      tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'cancelled_prompt_nonce'),
-    )
-    assertEqual(
-      service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
-      true,
-      'a verified replacement prompt should clear the dirty-input gate',
-    )
+    const command = 'printf AGENT'
+    const taskId = await service.runCommandNoWait(terminalId, command)
+    const writes = backend.getWrites(terminalId).slice(baselineWrites)
+    assertEqual(writes[0], "printf 'USER'", 'the unsubmitted bytes must reach the PTY first')
+    assertEqual(writes.length, 2, 'agent dispatch must not wait for Enter or another prompt marker')
+    assertEqual(writes[1]?.includes(command), true, 'the next PTY write must carry the agent command')
+    // The shared-line draft can swallow the dispatcher. A manual command's
+    // authenticated boundaries are not this request's output or exit code.
+    const manual = 'unsubmitted_draft_nonce'
+    backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preexec', 1, manual) + 'USER' +
+      tokenizedUnixBoundary(runtimeToken, 'precmd', 1, manual))
+    const swallowed = await service.waitForTask(terminalId, taskId)
+    assertEqual(swallowed.executionState, 'outcome_unknown', 'the manual prompt cannot claim request success')
+    assertEqual(swallowed.exitCode, undefined, 'the manual command owns its exit code')
+    assertEqual(swallowed.stdoutDelta, '', 'the manual output is not attributed to the agent command')
+    assertEqual(service.getActiveTaskId(terminalId), undefined, 'the request must not hang after this prompt')
+
+    // Conversely, a complete prefix can actually run the wrapper on the
+    // same line. Only bytes after its exact request start may be claimed.
+    const next = await service.runCommandNoWait(terminalId, command)
+    const nonce = next.replace(/-/g, '')
+    backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preexec', 2, manual) + 'PREFIX' +
+      tokenizedUnixBoundary(runtimeToken, 'preexec', 2, nonce) + 'AGENT' +
+      tokenizedUnixBoundary(runtimeToken, 'preend', 2, manual) +
+      tokenizedUnixBoundary(runtimeToken, 'preend', 2, nonce) + tokenizedUnixBoundary(runtimeToken, 'precmd', 2, nonce))
+    const executed = await service.waitForTask(terminalId, next)
+    assertEqual(executed.stdoutDelta, 'AGENT', 'an actual dispatch excludes the unrelated prefix')
+    assertEqual(executed.exitCode, 0, 'the verified request owns its own outcome')
     service.kill(terminalId)
   })
 
-  await runCase('modern Windows ignores initial or duplicate prompt markers after input is dirty', async () => {
+  await runCase('only a revision-bound sidecar idle can settle a submitted line with trailing draft text', async () => {
+    const terminalId = 'sidecar-submission-with-draft'
+    const { backend, service, runtimeToken } = await createReadyWindowsManualFixture(terminalId)
+    await service.writeInputSequence(terminalId, ["Write-Output first\rnext"])
+    backend.emitPowerShellPrompt(terminalId, 2, { idle: false })
+    await waitUntil(() => service.windowsPromptBaselineByTerminal.get(terminalId)?.baselineSequence === 2,
+      'the command must actually return to the expected prompt')
+    assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, false,
+      'a prompt without an idle acknowledgement cannot release the submission')
+    // PSReadLine can discard the draft. Once it acknowledges this submission,
+    // the final character of the original PTY frame is irrelevant.
+    backend.emitData(terminalId, tokenizedPowerShellInputIdle(runtimeToken, 2, 1))
+    assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, true,
+      'the acknowledged submission must not require an extra Enter')
+    service.kill(terminalId)
+  })
+
+  await runCase('Unix task completion restores idle after human foreground input', async () => {
+    const terminalId = 'unix-task-human-input'
+    const runtimeToken = '57575757575757575757575757575757'
+    const backend = createUnixBackend()
+    backend.setCommandProtocol(true, runtimeToken)
+    backend.setCommandShellFamily('unix')
+    const service = createService(backend)
+    await createLocalTerminal(service, terminalId)
+    backend.emitData(
+      terminalId,
+      tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'initial_unix_prompt')
+    )
+
+    const taskId = await service.runCommandNoWait(terminalId, 'read answer')
+    const nonce = taskId.replace(/-/g, '')
+    backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preexec', 1, nonce))
+    service.write(terminalId, 'yes\r')
+    assertEqual(backend.getLastWrite(terminalId), 'yes\r', 'human stdin should reach the active task')
+    assertEqual(service.getActiveTaskId(terminalId), taskId, 'typing must not finish the active task')
+    assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, false, 'the active task still blocks')
+
+    backend.emitData(
+      terminalId,
+      tokenizedUnixBoundary(runtimeToken, 'preend', 1, nonce) +
+        tokenizedUnixBoundary(runtimeToken, 'precmd', 1, nonce)
+    )
+    const result = await service.waitForTask(terminalId, taskId)
+    assertEqual(result.exitCode, 0, 'the interactive task must finish normally')
+    const ready = service.getTerminalRuntimeSnapshot(terminalId)
+    assertEqual(ready?.shellInputState, 'idle', 'the verified task prompt must supersede foreground stdin')
+    assertEqual(ready?.canRunCommand, true, 'the verified task prompt must allow immediate dispatch')
+    await service.runCommandNoWait(terminalId, 'printf follow-up')
+    service.kill(terminalId)
+  })
+
+  await runCase('modern Windows distinguishes a manual submission from a draft', async () => {
     const runtimeToken = '33333333333333333333333333333333'
     const backend = new FakeCommandBackend('windows', {
       os: 'Windows',
@@ -1204,7 +1264,7 @@ const run = async (): Promise<void> => {
       false,
       'a reliable Windows protocol must prove its first prompt before agent dispatch',
     )
-    service.write(terminalId, "Write-Output 'USER'")
+    await service.writeInputSequence(terminalId, ["Write-Output 'USER'", '\r'])
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'initial_windows_nonce'),
@@ -1221,7 +1281,7 @@ const run = async (): Promise<void> => {
     assertEqual(
       service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
       false,
-      'a same-sequence duplicate must not reopen a dirty prompt',
+      'a duplicate cannot complete a submitted manual command',
     )
     backend.emitData(
       terminalId,
@@ -1234,11 +1294,14 @@ const run = async (): Promise<void> => {
     )
 
     service.write(terminalId, "Write-Output 'SECOND'")
+    assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, true,
+      'typing alone must not change an idle prompt to busy')
+    await service.writeInputSequence(terminalId, ['\r'])
     const baselineWrites = backend.getWrites(terminalId).length
     const rejected = await Promise.allSettled([
       service.runCommandNoWait(terminalId, "Write-Output 'AGENT'"),
     ])
-    assertEqual(rejected[0]?.status, 'rejected', 'dirty modern Windows input must fail closed')
+    assertEqual(rejected[0]?.status, 'rejected', 'a submitted manual command must still block agent dispatch')
     assertEqual(
       backend.getWrites(terminalId).length,
       baselineWrites,
@@ -1306,8 +1369,8 @@ const run = async (): Promise<void> => {
     service.write(terminalId, "Write-Output 'USER'")
     assertEqual(
       service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
-      false,
-      'unsubmitted sidecar input must dirty the prompt immediately',
+      true,
+      'unsubmitted sidecar input must leave the verified prompt available',
     )
     service.write(terminalId, '\r')
     await waitUntil(
@@ -1797,9 +1860,13 @@ const run = async (): Promise<void> => {
     const terminalId = 'sidecar-bracketed-paste'
     const { backend, service } = await createReadyWindowsManualFixture(terminalId)
 
-    await service.writeInputSequence(terminalId, [
-      "\x1b[200~Write-Output 'FIRST'\r\nWrite-Output 'SECOND'\x1b[201~",
-    ])
+    await service.writeInputSequence(terminalId, ['\x1b[20', "0~Write-Output 'FIRST'\r\nWrite-Output 'SECOND'\x1b[20"])
+    const writes = backend.getWrites(terminalId).length
+    assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, false, 'do not interleave an open paste')
+    await assertRejects(service.runCommandNoWait(terminalId, 'Write-Output agent'), 'not at an idle prompt')
+    assertEqual(backend.getWrites(terminalId).length, writes, 'do not write into the paste')
+    await service.writeInputSequence(terminalId, ['1~'])
+    assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, true, 'the completed paste is a shared draft')
     assertEqual(
       service.windowsPromptSequenceFloorByTerminal.get(terminalId),
       1,
@@ -1978,14 +2045,25 @@ const run = async (): Promise<void> => {
     const terminalId = 'sidecar-agent-readhost-stdin'
     const { backend, service } =
       await createReadyWindowsPromptFileManualFixture(terminalId)
+    // Read-Host has started, but runCommandNoWait still owns the request-file read.
+    const readFile = backend.readFile.bind(backend)
+    let input: Promise<void> | undefined
+    backend.readFile = (...args) => {
+      backend.readFile = readFile
+      backend.emitPromptFileRawBoundary(terminalId, 'preexec', 2)
+      input = service.writeInputSequence(terminalId, ['Ada\r'], { inputOwner: 'active-task' })
+      return readFile(...args)
+    }
     const taskId = await service.runCommandNoWait(
       terminalId,
       "$answer=Read-Host 'NAME'; Write-Output $answer"
     )
-
-    await service.writeInputSequence(terminalId, ['Ada', '\r'], {
-      inputOwner: 'active-task',
-    })
+    await waitUntil(
+      () => backend.getLastWrite(terminalId) === 'Ada\r',
+      'foreground stdin must not wait for Read-Host to exit'
+    )
+    await input
+    assertEqual(backend.getWrites(terminalId).filter(data => data === 'Ada\r').length, 1, 'send one reply')
     assertEqual(
       service.windowsPromptSequenceFloorByTerminal.get(terminalId),
       2,
@@ -2008,7 +2086,7 @@ const run = async (): Promise<void> => {
     service.kill(terminalId)
   })
 
-  await runCase('sidecar task completion cannot clear unsubmitted human input', async () => {
+  await runCase('sidecar task completion restores availability despite an unsubmitted draft', async () => {
     const terminalId = 'sidecar-task-unsubmitted-input'
     const { backend, service } =
       await createReadyWindowsPromptFileManualFixture(terminalId)
@@ -2030,8 +2108,8 @@ const run = async (): Promise<void> => {
     await service.waitForTask(terminalId, taskId)
     assertEqual(
       service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
-      false,
-      'the task prompt must not make an unsubmitted PSReadLine buffer agent-safe'
+      true,
+      'the finished task must release the command gate despite an unsubmitted draft'
     )
     service.kill(terminalId)
   })
@@ -2215,7 +2293,7 @@ const run = async (): Promise<void> => {
       'Windows-hosted Bash must receive the Unix dispatcher and Unix Enter sequence',
     )
 
-    const nonce = 'windows_bash_command_0001'
+    const nonce = taskId.replace(/-/g, '')
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'preexec', 1, nonce) +
@@ -2239,7 +2317,7 @@ const run = async (): Promise<void> => {
     service.kill(terminalId)
   })
 
-  await runCase('modern PowerShell task completion cannot clear unsubmitted human input', async () => {
+  await runCase('modern PowerShell task completion restores availability despite an unsubmitted draft', async () => {
     const terminalId = 'modern-powershell-task-unsubmitted-input'
     const runtimeToken = '56565656565656565656565656565656'
     const backend = new FakeCommandBackend('windows', {
@@ -2272,13 +2350,13 @@ const run = async (): Promise<void> => {
     await service.waitForTask(terminalId, taskId)
     assertEqual(
       service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
-      false,
-      'the in-band task prompt must not make an unsubmitted PSReadLine buffer agent-safe'
+      true,
+      'unsubmitted input must not keep the completed in-band task busy'
     )
     service.kill(terminalId)
   })
 
-  await runCase('Unix task completion cannot clear unsubmitted human input', async () => {
+  await runCase('Unix task completion restores availability despite an unsubmitted draft', async () => {
     const terminalId = 'unix-task-unsubmitted-input'
     const runtimeToken = '57575757575757575757575757575757'
     const backend = createUnixBackend()
@@ -2293,7 +2371,7 @@ const run = async (): Promise<void> => {
 
     const taskId = await service.runCommandNoWait(terminalId, "printf 'AGENT_DONE'")
     service.write(terminalId, 'TYPEAHEAD')
-    const nonce = 'unix_task_prompt_0001'
+    const nonce = taskId.replace(/-/g, '')
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'preexec', 1, nonce) +
@@ -2304,13 +2382,13 @@ const run = async (): Promise<void> => {
     await service.waitForTask(terminalId, taskId)
     assertEqual(
       service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
-      false,
-      'the Unix task prompt must not make unsubmitted terminal input agent-safe'
+      true,
+      'unsubmitted input must not keep the completed Unix task busy'
     )
     service.kill(terminalId)
   })
 
-  await runCase('Unix manual prompt cannot clear typeahead received after preexec', async () => {
+  await runCase('Unix manual prompt cannot clear a command submitted after preexec', async () => {
     const terminalId = 'unix-manual-typeahead-input'
     const runtimeToken = '58585858585858585858585858585858'
     const backend = createUnixBackend()
@@ -2329,7 +2407,7 @@ const run = async (): Promise<void> => {
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'preexec', 1, firstNonce)
     )
-    service.write(terminalId, 'printf TYPEAHEAD_PENDING')
+    service.write(terminalId, 'printf TYPEAHEAD_PENDING\r')
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'preend', 1, firstNonce) +
@@ -2338,10 +2416,9 @@ const run = async (): Promise<void> => {
     assertEqual(
       service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
       false,
-      'the first prompt must not clear bytes typed after its preexec boundary'
+      'the first prompt must not release an already queued command'
     )
 
-    service.write(terminalId, '\n')
     const secondNonce = 'unix_manual_typeahead_0002'
     backend.emitData(
       terminalId,
@@ -5324,7 +5401,7 @@ const run = async (): Promise<void> => {
       }
     )
     await prepareStarted.promise
-    service.write(terminalId, 'DEFERRED_USER_INPUT')
+    service.write(terminalId, 'DEFERRED_USER_INPUT\r')
     prepareGate.resolve()
     const taskId = await starting
 
@@ -5342,7 +5419,7 @@ const run = async (): Promise<void> => {
     assertEqual(
       callbackStartOutcome?.status,
       'rejected',
-      'the callback must observe deferred user input as owning the shell before it can start work'
+      'a completion callback must not overtake a deferred human submission'
     )
     assertEqual(
       callbackStartOutcome?.status === 'rejected' &&
@@ -5351,7 +5428,7 @@ const run = async (): Promise<void> => {
       'callback startup should fail through the normal shell-input gate'
     )
     assertEqual(
-      backend.getWrites(terminalId).filter((value) => value === 'DEFERRED_USER_INPUT').length,
+      backend.getWrites(terminalId).filter((value) => value === 'DEFERRED_USER_INPUT\r').length,
       1,
       'deferred user input should be delivered exactly once before callback work'
     )
@@ -6792,7 +6869,7 @@ const run = async (): Promise<void> => {
     )
     assertEqual(service.getCwd(terminalId), '/trusted/start', 'legacy spoof metadata must remain ignored')
 
-    const commandNonce = 'trusted_nonce_0001'
+    const commandNonce = taskId.replace(/-/g, '')
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'preexec', 1, commandNonce) + 'trusted-output'
@@ -6827,7 +6904,7 @@ const run = async (): Promise<void> => {
     )
   })
 
-  await runCase('validated same-sequence Bash prompt settles parse errors without replay', async () => {
+  await runCase('Bash parse errors belong only to the request that actually started', async () => {
     const runtimeToken = 'fedcba9876543210fedcba9876543210'
     const backend = createUnixBackend()
     backend.setCommandProtocol(true, runtimeToken)
@@ -6850,34 +6927,31 @@ const run = async (): Promise<void> => {
     liveDisplay = ''
     const command = 'if then'
     const taskId = await service.runCommandNoWait(terminalId, command)
+    const nonce = taskId.replace(/-/g, '')
     backend.emitData(terminalId, backend.getLastWrite(terminalId))
+    backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preexec', 1, nonce))
     backend.emitData(terminalId, 'bash: syntax error near unexpected token `then`\r\n')
     backend.emitData(
       terminalId,
-      tokenizedUnixBoundary(runtimeToken, 'preend', 0, 'initial_nonce_0000') +
+      tokenizedUnixBoundary(runtimeToken, 'preend', 1, nonce) +
         'PROMPT_NOISE'
     )
     backend.emitData(
       terminalId,
-      tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'initial_nonce_0000', {
+      tokenizedUnixBoundary(runtimeToken, 'precmd', 1, nonce, {
         exitCode: 2
       })
     )
     const result = await service.waitForTask(terminalId, taskId)
 
-    assertEqual(result.exitCode, 2, 'same-sequence validated prompt should preserve parse exit status')
+    assertEqual(result.exitCode, 2, 'the request-bound prompt should preserve the parse exit status')
     assertEqual(result.executionState, 'finished', 'parse error outcome should be known')
     assertEqual(
       result.stdoutDelta.includes('syntax error'),
       true,
-      'best-effort pre-boundary capture should retain the shell diagnostic'
+      'the request capture should retain its shell diagnostic'
     )
-    assertEqual(result.capture?.state, 'unknown', 'missing preexec must not claim complete capture')
-    assertEqual(
-      result.capture?.reason,
-      'tracking_unavailable',
-      'missing preexec should retain a machine-readable capture limitation'
-    )
+    assertEqual(result.capture?.state, 'complete', 'the request has a verified start and end')
     assertEqual(
       result.stdoutDelta.includes('PROMPT_NOISE'),
       false,
@@ -6900,6 +6974,22 @@ const run = async (): Promise<void> => {
       )
     }
     assertEqual(backend.getWrites(terminalId).length, 1, 'parse-error recovery must never replay the command')
+
+    // A syntax error in a shared input line can prevent the dispatcher from
+    // starting at all. Even a genuine prompt then carries the previous nonce.
+    const next = await service.runCommandNoWait(terminalId, 'printf next')
+    backend.emitData(terminalId, backend.getLastWrite(terminalId) + '\x1b[?2004l\r\n')
+    backend.emitData(terminalId, 'bash: syntax error in shared input\r\n')
+    backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preend', 1, nonce))
+    backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'precmd', 1, nonce, { exitCode: 2 }))
+    const unconfirmed = await service.waitForTask(terminalId, next)
+    assertEqual(unconfirmed.executionState, 'outcome_unknown', 'an old prompt cannot confirm the new request ran')
+    assertEqual(unconfirmed.exitCode, undefined, 'the old prompt does not identify the request exit code')
+    assertEqual(unconfirmed.stdoutDelta, '', 'unattributed diagnostics belong to the terminal, not the task')
+    assertEqual(unconfirmed.capture?.reason, 'tracking_lost', 'the missing request boundary must be explicit')
+    assertCondition(liveDisplay.includes('syntax error in shared input'), 'the terminal must retain its diagnostic')
+    assertEqual(backend.getWrites(terminalId).length, 2, 'neither command may be replayed')
+    service.kill(terminalId)
   })
 
   await runCase('unix commands continue to use the shell-integration OSC path without wrapping', async () => {

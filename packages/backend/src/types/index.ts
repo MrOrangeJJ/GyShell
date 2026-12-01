@@ -429,8 +429,6 @@ export interface CommandTask {
   completionTracking?: TerminalCommandTrackingToken
   activityContext?: TerminalCommandActivityContext
   /** Manual input after this authenticated prompt belongs to a later command. */
-  /** Human-input revision captured immediately before this task was dispatched. */
-  inputRevisionAtDispatch?: number
   observedShellPromptSequence?: number
   displayMode?: 'synthetic-transcript' | 'synthetic-command-echo'
   type: 'wait' | 'nowait'

@@ -284,7 +284,6 @@ interface WindowsManualPromptWatcher {
   expectedInputRevision: number
   expectedPromptSequence: number
   inputIdleSequence?: number
-  restoreIdleOnCompletion: boolean
   ownedInputReservation: symbol
   cancelled: boolean
 }
@@ -518,8 +517,7 @@ export class TerminalService {
    * never complete newer input.
    */
   private windowsPromptSequenceFloorByTerminal: Map<string, number> = new Map()
-  private windowsPowerShellBracketedPasteByTerminal: Map<string, boolean> =
-    new Map()
+  private bracketedPasteByTerminal = new Map<string, { active: boolean; prefix: string }>()
   private terminalInputRevisionByTerminal: Map<string, number> = new Map()
   private windowsInputRevisionCommitByTerminal: Map<
     string,
@@ -1331,7 +1329,7 @@ export class TerminalService {
     this.windowsManualPromptWatcherByTerminal.delete(terminalId)
     this.windowsPromptBaselineByTerminal.delete(terminalId)
     this.windowsPromptSequenceFloorByTerminal.delete(terminalId)
-    this.windowsPowerShellBracketedPasteByTerminal.delete(terminalId)
+    this.bracketedPasteByTerminal.delete(terminalId)
     this.terminalInputRevisionByTerminal.delete(terminalId)
     this.pendingManualActivityStartByTerminal.delete(terminalId)
     this.windowsInputRevisionCommitByTerminal.delete(terminalId)
@@ -1340,39 +1338,30 @@ export class TerminalService {
     this.pendingInputReservationsByTerminal.delete(terminalId)
   }
 
-  private countWindowsPromptSubmissions(
+  private inspectTerminalInput(
     terminalId: string,
-    input: string
-  ): number {
-    let count = 0
-    let inBracketedPaste =
-      this.windowsPowerShellBracketedPasteByTerminal.get(terminalId) === true
+    data: string
+  ): { submitted: boolean; active: boolean; prefix: string } {
+    const previous = this.bracketedPasteByTerminal.get(terminalId)
+    const input = previous?.prefix ? previous.prefix + data : data
+    let active = previous?.active ?? false
+    let submitted = false
     for (let index = 0; index < input.length; index += 1) {
-      if (input.startsWith('\x1b[200~', index)) {
-        inBracketedPaste = true
-        index += 5
-        continue
-      }
-      if (input.startsWith('\x1b[201~', index)) {
-        inBracketedPaste = false
-        index += 5
-        continue
-      }
-      if (inBracketedPaste) continue
       const code = input.charCodeAt(index)
-      if (code === 13) {
-        count += 1
-        if (input.charCodeAt(index + 1) === 10) index += 1
-      } else if (code === 10 || code === 3) {
-        count += 1
+      if (code === 27) {
+        const delimiter = active ? '\x1b[201~' : '\x1b[200~'
+        if (input.startsWith(delimiter, index)) {
+          active = !active
+          index += delimiter.length - 1
+        } else if (input.length - index < delimiter.length && delimiter.startsWith(input.slice(index))) {
+          // Carry at most the five bytes of an incomplete delimiter across writes.
+          return { submitted, active, prefix: input.slice(index) }
+        }
+      } else if (!active && (code === 13 || code === 10 || code === 3)) {
+        submitted = true
       }
     }
-    if (inBracketedPaste) {
-      this.windowsPowerShellBracketedPasteByTerminal.set(terminalId, true)
-    } else {
-      this.windowsPowerShellBracketedPasteByTerminal.delete(terminalId)
-    }
-    return count
+    return { submitted, active, prefix: '' }
   }
 
   private noteWindowsPowerShellInputIdle(
@@ -2896,7 +2885,8 @@ export class TerminalService {
           syntheticTask.captureBoundaryState === 'capturing'
         // Zsh can redraw one submitted line through hundreds of cursor-control
         // fragments, and preexec hooks can themselves print that private line.
-        // Nothing before the request-bound start marker is safe to project.
+        // Hold raw text while the dispatcher is pending so its private echo
+        // does not reach the visible transcript.
         const pendingUnixDisplay =
           this.pendingUnixCommandDisplayByTerminal.get(terminalId)
         const hideUnixDispatchEcho = pendingUnixDisplay !== undefined
@@ -2965,7 +2955,8 @@ export class TerminalService {
           event.marker.kind === 'precmd' &&
           pendingUnixEchoTask?.id === pendingUnixDisplay.taskId &&
           pendingUnixEchoTask.status !== 'running' &&
-          pendingUnixEchoTask.capture?.reason === 'tracking_unavailable'
+          (pendingUnixEchoTask.capture?.reason === 'tracking_unavailable' ||
+            (pendingUnixEchoTask.outcomeUnknown && pendingUnixEchoTask.capture?.reason === 'tracking_lost'))
         const pendingTask =
           this.getTaskMap(terminalId)[pendingUnixDisplay.taskId]
         const verifiedAbortedPrompt =
@@ -2981,13 +2972,10 @@ export class TerminalService {
             this.shellInputStateByTerminal.set(terminalId, 'idle')
             this.applyVerifiedShellMetadata(terminalId, event.marker)
           }
-          cleanedData += verifiedFallback
-            ? this.buildSyntheticUnixCommandEcho(
-                pendingUnixDisplay.command,
-                this.getTaskCapture(pendingUnixDisplay.taskId)?.getText() || ''
-              )
-            : this.buildSyntheticUnixCommandEcho(pendingUnixDisplay.command) +
-              this.getSafePendingUnixPostSubmitDisplay(pendingUnixDisplay)
+          const diagnostic = verifiedFallback && !pendingUnixEchoTask?.outcomeUnknown
+            ? this.getTaskCapture(pendingUnixDisplay.taskId)?.getText() : undefined
+          cleanedData += this.buildSyntheticUnixCommandEcho(pendingUnixDisplay.command) +
+            (diagnostic ?? this.getSafePendingUnixPostSubmitDisplay(pendingUnixDisplay))
         }
       } else {
         const task = this.getActiveTask(terminalId)
@@ -3049,17 +3037,6 @@ export class TerminalService {
         ...(cwd !== undefined ? { cwd } : {}),
         ...(homeDir !== undefined ? { homeDir } : {}),
       }
-    )
-  }
-
-  private taskOwnsLatestTerminalInput(
-    terminalId: string,
-    task: CommandTask
-  ): boolean {
-    return (
-      task.inputRevisionAtDispatch === undefined ||
-      task.inputRevisionAtDispatch ===
-        (this.terminalInputRevisionByTerminal.get(terminalId) || 0)
     )
   }
 
@@ -3126,11 +3103,18 @@ export class TerminalService {
         }
         return
       }
-      // Once a start boundary is open, further preexec-looking output belongs
-      // to the running command and cannot replace the trusted pair.
-      if (this.activeShellBoundaryByTerminal.has(terminalId)) {
-        return
-      }
+      const pendingDispatch = this.pendingUnixCommandDisplayByTerminal.get(terminalId)
+      const waitingForDispatch =
+        task?.captureBoundaryState === 'awaiting-start' && pendingDispatch?.taskId === task.id
+          ? pendingDispatch : undefined
+      const startsDispatch = waitingForDispatch && !marker.legacy &&
+        marker.sequence === waitingForDispatch.expectedSequence &&
+        marker.nonce === waitingForDispatch.expectedNonce
+      const openBoundary = this.activeShellBoundaryByTerminal.get(terminalId)
+      // A prefix on a shared input line can start a manual boundary before
+      // the dispatcher itself runs. Only the exact private request may take
+      // over that sequence; an already-started task never changes ownership.
+      if (openBoundary && !(startsDispatch && openBoundary.sequence === marker.sequence)) return
       const previous = this.lastShellSequenceByTerminal.get(terminalId)
       if (
         previous !== undefined &&
@@ -3162,7 +3146,10 @@ export class TerminalService {
           visibleBoundaryOffset
         )
       }
-      if (!task || task.status !== 'running' || task.captureBoundaryState !== 'awaiting-start') {
+      if (
+        !task || task.status !== 'running' || task.captureBoundaryState !== 'awaiting-start' ||
+        (waitingForDispatch && !startsDispatch)
+      ) {
         return
       }
       if (
@@ -3178,8 +3165,8 @@ export class TerminalService {
       } else {
         task.activeShellSequence = marker.sequence
       }
-      // Everything before the verified preexec marker is terminal echo or
-      // shell-owned rendering, not command output.
+      // Output before this task's verified preexec does not belong to the
+      // task. On a shared input line it can include another command's output.
       this.unverifiedCaptureByTaskId.delete(task.id)
       task.captureBoundaryState = 'capturing'
       this.syncTaskCaptureMetadata(task)
@@ -3238,10 +3225,8 @@ export class TerminalService {
       const nonceMatches =
         task.activeShellNonce === undefined || marker.nonce === task.activeShellNonce
       if (sequenceMatches && nonceMatches) {
-        // zsh renders PROMPT_EOL_MARK before its precmd hooks. Closing only the
-        // capture gate here keeps that shell-owned rendering out of the
-        // transcript; the matching precmd still supplies the authoritative
-        // exit status and completes the task.
+        // preend closes capture, not the task. The matching precmd settles
+        // the task and supplies its exit status when available.
         task.captureBoundaryState = 'awaiting-end'
       }
       return
@@ -3285,7 +3270,9 @@ export class TerminalService {
         // marker. Prompt rendering may follow in the same PTY chunk and is
         // shell-owned rather than command output.
         task.captureBoundaryState = 'sealed'
-        if (this.taskOwnsLatestTerminalInput(terminalId, task)) {
+        // Intervening stdin does not invalidate task completion. Leave any
+        // separately tracked manual submission to its own watcher.
+        if (!manualWatcher) {
           this.shellInputStateByTerminal.set(terminalId, 'idle')
         }
         this.applyVerifiedShellMetadata(terminalId, marker)
@@ -3377,14 +3364,17 @@ export class TerminalService {
         previous !== undefined &&
         marker.sequence === previous
       ) {
-        // Bash syntax errors can return directly to PROMPT_COMMAND without a
-        // DEBUG/preexec hook. The per-runtime namespace makes accidental
-        // marker collisions unlikely; this same-sequence prompt confirms the
-        // outcome, but without a start boundary capture remains unverified.
-        if (this.taskOwnsLatestTerminalInput(terminalId, task)) {
-          this.shellInputStateByTerminal.set(terminalId, 'idle')
-        }
+        // A shared line can return to the prompt without a preexec. For a
+        // pending dispatcher, ignore duplicate prompts until an echo or
+        // submission cue is seen. Neither cue proves this request started.
+        const pending = this.pendingUnixCommandDisplayByTerminal.get(terminalId)
+        if (pending?.taskId === task.id && !pending.privateEchoObserved) return
+        this.shellInputStateByTerminal.set(terminalId, 'idle')
         this.applyVerifiedShellMetadata(terminalId, marker)
+        if (pending?.taskId === task.id) {
+          this.finishUnconfirmedUnixDispatch(terminalId, task, visibleBoundaryOffset)
+          return
+        }
         this.promoteUnverifiedUnixCapture(terminalId, terminal, task)
         this.getTaskCapture(task.id)?.markUnknown('tracking_unavailable')
         this.syncTaskCaptureMetadata(task)
@@ -3401,13 +3391,10 @@ export class TerminalService {
     if (marker.sequence !== undefined) {
       this.lastShellSequenceByTerminal.set(terminalId, marker.sequence)
     }
-    const boundaryOwnsLatestInput =
-      boundary.inputRevisionAtStart ===
-      (this.terminalInputRevisionByTerminal.get(terminalId) || 0)
     if (
-      task
-        ? this.taskOwnsLatestTerminalInput(terminalId, task)
-        : boundaryOwnsLatestInput
+      (!task || task.captureBoundaryState === 'awaiting-start') &&
+      boundary.inputRevisionAtStart ===
+        (this.terminalInputRevisionByTerminal.get(terminalId) || 0)
     ) {
       this.shellInputStateByTerminal.set(terminalId, 'idle')
     }
@@ -3417,6 +3404,11 @@ export class TerminalService {
       this.finishManualCommandActivity(terminalId, marker.exitCode, {
         endOffset: visibleBoundaryOffset
       })
+    }
+    if (task?.captureBoundaryState === 'awaiting-start' &&
+        task.displayMode === 'synthetic-command-echo' && marker.sequence === task.expectedShellSequence) {
+      this.finishUnconfirmedUnixDispatch(terminalId, task, visibleBoundaryOffset)
+      return
     }
     if (
       !task ||
@@ -3436,6 +3428,11 @@ export class TerminalService {
       return
     }
 
+    // Intentional v1.7.0 shared-terminal behavior: the matching OSC prompt
+    // releases the task even after a reply or Ctrl-C. Do not compare input
+    // revisions here: a PTY write cannot tell a task reply from a new command.
+    // Queued input can race the next dispatch until its own command is observed.
+    this.shellInputStateByTerminal.set(terminalId, 'idle')
     task.captureBoundaryState = 'sealed'
     task.activityEndOffset = visibleBoundaryOffset
     const capture = this.getTaskCapture(task.id)
@@ -3445,6 +3442,16 @@ export class TerminalService {
     capture?.seal()
     this.syncTaskCaptureMetadata(task)
     this.scheduleTaskFinishAfterHeadlessFlush(terminalId, marker.exitCode, writeSeq)
+  }
+
+  private finishUnconfirmedUnixDispatch(terminalId: string, task: CommandTask, endOffset: number): void {
+    // The shared line returned without this request's start. Do not report
+    // somebody else's output or exit code, or keep the task running forever.
+    this.pendingUnixCommandDisplayByTerminal.delete(terminalId)
+    this.unverifiedCaptureByTaskId.delete(task.id)
+    task.activityEndOffset = endOffset
+    task.terminalStatus = 'The shell returned without confirming this command started. Check the terminal before retrying.'
+    this.finalizeActiveTask(terminalId, { outcomeUnknown: true, captureUnknownReason: 'tracking_lost' })
   }
 
   private scheduleTaskFinishAfterHeadlessFlush(terminalId: string, exitCode: number | undefined, writeSeq: number): void {
@@ -3905,7 +3912,7 @@ export class TerminalService {
       rejectOnRuntimeChange?: boolean
       inputOwner?: 'active-task'
       onDispatchStarted?: () => void
-      onDispatchCompleted?: () => void
+      onDispatchCompleted?: (submitted: boolean) => void
     }
   ): Promise<void> | undefined {
     const runtimePtyId = terminal.ptyId
@@ -3945,18 +3952,29 @@ export class TerminalService {
         }
         const backend = this.getBackend(currentTerminal.type)
         options?.onDispatchStarted?.()
-        this.deliverTerminalInput(terminalId, backend, runtimePtyId, data, {
+        const submitted = this.deliverTerminalInput(terminalId, backend, runtimePtyId, data, {
           inputOwner: options?.inputOwner,
         })
-        options?.onDispatchCompleted?.()
+        options?.onDispatchCompleted?.(submitted)
       } finally {
         promptFileIo.release()
       }
     })()
   }
 
+  private getStdinStartupReservation(terminalId: string): CommandStartReservation | undefined {
+    const reservation = this.commandStartReservationByTerminal.get(terminalId)
+    if (!reservation) return undefined
+    const task = this.getActiveTask(terminalId)
+    // A request-bound preexec can arrive before the request-file read returns.
+    // Keep the startup and file-I/O waits, but do not defer fresh stdin until
+    // this running reader exits.
+    return task?.displayMode === 'synthetic-transcript' && task.captureBoundaryState === 'capturing'
+      ? undefined : reservation
+  }
+
   write(terminalId: string, data: string): void {
-    if (this.commandStartReservationByTerminal.has(terminalId)) {
+    if (this.getStdinStartupReservation(terminalId)) {
       const deferred =
         this.deferredWritesDuringCommandStartByTerminal.get(terminalId) || []
       deferred.push(data)
@@ -3971,7 +3989,7 @@ export class TerminalService {
           terminal.ptyId
         ) === true &&
         (/[\r\n\x03]/.test(data) ||
-          this.terminalInputSequenceTailByTerminal.has(terminalId))
+          this.pendingInputReservationsByTerminal.has(terminalId))
       if (requiresOrderedWindowsPromptTracking) {
         void this.writeInputSequence(terminalId, [data]).catch((error) => {
           console.warn(
@@ -4006,18 +4024,14 @@ export class TerminalService {
     ptyId: string,
     data: string,
     options?: { inputOwner?: 'active-task' }
-  ): void {
+  ): boolean {
     if (!data) {
       backend.write(ptyId, data)
-      return
+      return false
     }
     const hadPreviousState = this.shellInputStateByTerminal.has(terminalId)
     const previousState = this.shellInputStateByTerminal.get(terminalId)
     const activeTask = this.getActiveTask(terminalId)
-    const inputBelongsToActiveTask =
-      options?.inputOwner === 'active-task' &&
-      activeTask?.status === 'running' &&
-      activeTask.observedShellPromptSequence === undefined
     const shouldCaptureManualActivityStart =
       options?.inputOwner !== 'active-task' &&
       !activeTask &&
@@ -4029,24 +4043,25 @@ export class TerminalService {
         startedAt: Date.now(),
       })
     }
-    // Treat the state transition and backend write as one transaction. Marking
-    // first prevents a synchronously delivered prompt marker from being
-    // overwritten; a rejected write restores the exact previous gate state.
-    this.shellInputStateByTerminal.set(terminalId, 'busy')
+    // An unsubmitted draft does not mark the shell busy (v1.7.0 behavior).
+    // Keep the newer busy guard for submissions and interrupts.
+    const { submitted, ...paste } = this.inspectTerminalInput(terminalId, data)
+    if (submitted) this.shellInputStateByTerminal.set(terminalId, 'busy')
     try {
       backend.write(ptyId, data)
       if (options?.inputOwner !== 'active-task') {
         this.lastUserInputAtByTerminal.set(terminalId, Date.now())
       }
+      if (paste.active || paste.prefix) this.bracketedPasteByTerminal.set(terminalId, paste)
+      else this.bracketedPasteByTerminal.delete(terminalId)
+      if (!submitted) return false
       const inputRevision =
         (this.terminalInputRevisionByTerminal.get(terminalId) || 0) + 1
       this.terminalInputRevisionByTerminal.set(
         terminalId,
         inputRevision
       )
-      if (inputBelongsToActiveTask && activeTask?.status === 'running') {
-        activeTask.inputRevisionAtDispatch = inputRevision
-      }
+      return true
     } catch (error) {
       if (shouldCaptureManualActivityStart) {
         this.pendingManualActivityStartByTerminal.delete(terminalId)
@@ -4114,8 +4129,7 @@ export class TerminalService {
         )
       }
     }
-    const startupReservation =
-      this.commandStartReservationByTerminal.get(terminalId)
+    const startupReservation = this.getStdinStartupReservation(terminalId)
 
     const predecessor =
       this.terminalInputSequenceTailByTerminal.get(terminalId) ??
@@ -4164,17 +4178,10 @@ export class TerminalService {
       const manualTrackingToken = shouldObserveManualWindowsPrompt
         ? this.getWindowsPromptBaselineWithoutIo(terminalId, terminal)
         : undefined
-      const observePromptAfterInput = (index: number): void => {
-        const input = sequence[index]
-        // This scanner is stateful across xterm writes (notably bracketed
-        // paste), so advance it only after the input was actually delivered.
-        const submissionCount = this.countWindowsPromptSubmissions(
-          terminalId,
-          input
-        )
+      const observePromptAfterInput = (submitted: boolean): void => {
         if (
           !manualTrackingToken ||
-          submissionCount === 0 ||
+          !submitted ||
           !this.isCurrentTerminalRuntime(
             terminalId,
             runtimePtyId,
@@ -4196,14 +4203,7 @@ export class TerminalService {
             dispatchedAtMs: Date.now(),
           },
           expectedInputRevision,
-          inputReservation,
-          {
-            // If a later planned item is aborted, this submitted item may be
-            // the sequence's actual last interaction. Its verified idle must
-            // therefore remain eligible to restore the gate. A later write
-            // replaces the watcher before the reservation is released.
-            restoreIdleOnCompletion: /[\r\n\x03]$/.test(input),
-          }
+          inputReservation
         )
         if (options?.inputOwner !== 'active-task') {
           this.startManualCommandActivity(
@@ -4227,6 +4227,7 @@ export class TerminalService {
           : 0
 
       for (let index = 0; index < sequence.length; index += 1) {
+        let submitted = false
         while (true) {
           throwIfTerminalOperationAborted(options?.signal)
           const currentTerminal = this.terminals.get(terminalId)
@@ -4256,7 +4257,8 @@ export class TerminalService {
           const markInputDispatchStarted = (): void => {
             inputDispatchStarted = true
           }
-          const markInputDispatched = (): void => {
+          const markInputDispatched = (wasSubmitted: boolean): void => {
+            submitted = wasSubmitted
             inputWasDispatched = true
           }
           try {
@@ -4277,14 +4279,10 @@ export class TerminalService {
             } else {
               const backend = this.getBackend(currentTerminal.type)
               markInputDispatchStarted()
-              this.deliverTerminalInput(
-                terminalId,
-                backend,
-                runtimePtyId,
-                sequence[index],
-                { inputOwner: options?.inputOwner }
+              const wasSubmitted = this.deliverTerminalInput(
+                terminalId, backend, runtimePtyId, sequence[index], { inputOwner: options?.inputOwner }
               )
-              markInputDispatched()
+              markInputDispatched(wasSubmitted)
             }
           } catch (error) {
             const inputDispatchMayHaveReachedBackend =
@@ -4309,7 +4307,7 @@ export class TerminalService {
           assertInputRuntime('terminal input sequence write')
           break
         }
-        observePromptAfterInput(index)
+        observePromptAfterInput(submitted)
         if (index < sequence.length - 1 && intervalMs > 0) {
           await waitForTerminalDelay(intervalMs, options?.signal)
         }
@@ -5801,7 +5799,10 @@ export class TerminalService {
     shellProtocolObserved: boolean
     trackedShellInputState: TerminalShellInputState | undefined
   }): boolean {
-    if (params.commandProtocolAvailable === false) {
+    if (
+      params.commandProtocolAvailable === false ||
+      this.bracketedPasteByTerminal.get(params.terminal.id)?.active
+    ) {
       return false
     }
     if (params.trackedShellInputState !== undefined) {
@@ -5813,9 +5814,9 @@ export class TerminalService {
       // the tracked state to idle only after their marker file is verified.
       return false
     }
-    // Legacy/unknown runtimes remain compatible only while untouched. Once a
-    // byte has been delivered, the tracked state above must return to idle via
-    // a verified prompt before an agent command can be appended safely.
+    // Keep legacy or unknown runtimes compatible before any shell boundary
+    // is observed if no input state has been set. A submission sets a tracked
+    // state; an unsubmitted draft does not.
     return !params.shellProtocolObserved
   }
 
@@ -6717,11 +6718,10 @@ export class TerminalService {
     }
     const manualWatcher =
       this.windowsManualPromptWatcherByTerminal.get(terminalId)
-    if (
-      !manualWatcher &&
-      (!activeTask ||
-        this.taskOwnsLatestTerminalInput(terminalId, activeTask))
-    ) {
+    // Sidecar completion follows the same rule as OSC: stdin may have been
+    // consumed by this task, so do not gate release on an input revision.
+    // A separately tracked manual submission still owns its own watcher.
+    if (!manualWatcher) {
       this.shellInputStateByTerminal.set(terminalId, 'idle')
     }
     this.applyCommandTrackingMetadata(terminalId, update)
@@ -6791,10 +6791,7 @@ export class TerminalService {
     terminal: TerminalTab,
     token: TerminalCommandTrackingToken,
     expectedInputRevision: number,
-    ownedInputReservation: symbol,
-    options: {
-      restoreIdleOnCompletion: boolean
-    }
+    ownedInputReservation: symbol
   ): number {
     const terminalId = terminal.id
     const previous = this.windowsManualPromptWatcherByTerminal.get(terminalId)
@@ -6825,7 +6822,6 @@ export class TerminalService {
       runtimeGeneration,
       expectedInputRevision,
       expectedPromptSequence,
-      restoreIdleOnCompletion: options.restoreIdleOnCompletion,
       ownedInputReservation,
       cancelled: false,
     }
@@ -6944,7 +6940,6 @@ export class TerminalService {
     }
 
     if (
-      watcher.restoreIdleOnCompletion &&
       (this.terminalInputRevisionByTerminal.get(terminalId) || 0) ===
         watcher.expectedInputRevision &&
       (!reservations || reservations.size === 0)
@@ -7786,8 +7781,6 @@ export class TerminalService {
       command,
       wireCommand,
       completionTracking,
-      inputRevisionAtDispatch:
-        this.terminalInputRevisionByTerminal.get(terminalId) || 0,
       type,
       status: 'running',
       startOffset,
@@ -7868,6 +7861,8 @@ export class TerminalService {
         backend.write(runtimePtyId, dispatchedInput)
         commandWasDispatched = true
         assertPlannedRuntime('command dispatch', true)
+        // A draft submitted with this dispatch is not the next manual command.
+        this.pendingManualActivityStartByTerminal.delete(terminalId)
         if (completionTracking) {
           this.reserveWindowsPromptSequence(
             terminalId,
@@ -8250,11 +8245,8 @@ export class TerminalService {
       task.activityEndOffset = this.getCurrentOffset(terminalId)
     }
 
-    // Input that arrived while this hidden request was starting belongs to
-    // the shell immediately after this task, not to work a completion
-    // callback may synchronously enqueue. Replay it while the terminal is
-    // task-free but before invoking external code so the shell-input gate is
-    // already busy when a callback attempts to start another command.
+    // Hand buffered startup input back to the normal write path before
+    // invoking completion callbacks, so callback work cannot overtake it.
     if (!task.runtimeBoundary) {
       this.replayDeferredTerminalWrites(terminalId, deferredWrites)
     }

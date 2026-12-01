@@ -205,8 +205,11 @@ export const buildUnixDispatchedCommand = (
   const debugFilterName = `${privatePrefix}_dispatch_debug_filter`
   const debugRestoringName = `${privatePrefix}_dispatch_debug_restoring`
   const debugRestoreCommandName = `${privatePrefix}_dispatch_debug_restore_command`
-  return [
-    `${dispatcherName} "$?" ${expectedSequence} ${requestNonce} ${quotePosixShellLiteral(encodePosixPrintfBPayload(command))}`,
+  const initialize = `${dispatcherName} "$?" ${expectedSequence} ${requestNonce} ${quotePosixShellLiteral(encodePosixPrintfBPayload(command))}`
+  // A human draft may consume or skip the dispatcher while leaving its tail
+  // syntactically valid. Only the initializer installs this request's nonce;
+  // without it, neither evaluate a payload nor emit request-owned bookends.
+  const body = [
     `[ -z "$BASH_VERSION" ] || builtin trap -p DEBUG > "$${debugTrapFileName}"`,
     '[ -z "$BASH_VERSION" ] || builtin trap - DEBUG',
     `[ -z "$BASH_VERSION" ] || ${debugPrepareName}`,
@@ -219,6 +222,7 @@ export const buildUnixDispatchedCommand = (
     `[ -z "$BASH_VERSION" ] || builtin eval -- "$${debugRestoreCommandName}"`,
     `${restoreName} "$${savedExitName}"`,
   ].join('; ')
+  return `${initialize}; if [[ "\${${privatePrefix}_command_nonce-}" == ${requestNonce} ]]; then ${body}; fi`
 }
 
 /**
@@ -272,10 +276,10 @@ export const buildUnixCommandDispatcherScript = (
   const replayIntTrapName = `${privatePrefix}_dispatch_replay_int_trap`
   const cleanPromptCommandsName = `${privatePrefix}_dispatch_prompt_commands`
   const promptCommandItemName = `${privatePrefix}_dispatch_prompt_command_item`
-  const historyPattern = `${dispatcherName} *`
+  const historyPattern = `*${dispatcherName} *`
   return [
     `${historyHookName}() {`,
-    `  if [ -n "\${ZSH_VERSION-}" ] && [[ "\${1-}" == "${dispatcherName} "* ]]; then return 1; fi`,
+    `  if [ -n "\${ZSH_VERSION-}" ] && [[ "\${1-}" == *"${dispatcherName} "* ]]; then return 1; fi`,
     '  return 0',
     '}',
     `${debugTrapFileName}="\${TMPDIR:-/tmp}/${privatePrefix}-debug-trap-$$"`,
@@ -342,9 +346,9 @@ export const buildUnixCommandDispatcherScript = (
     `  if [ "$${dispatchExitName}" = 0 ] && [ "$${parseArgumentName}" != 0 ]; then ${dispatchExitName}="$${parseArgumentName}"; fi`,
     `  ${savedExitName}="$${dispatchExitName}"`,
     `  ${completionReadyName}=1`,
-    '  if [ -n "${BASH_VERSION-}" ]; then',
-    `    builtin printf "\\033]1337;${markerPrefix}preend;seq=%s;nonce=%s\\007" "$${expectedName}" "$${fallbackName}"`,
-    '  fi',
+    // The shell may still execute a human-written suffix on this input unit.
+    // Close request output here, not when the next prompt is rendered.
+    `  builtin printf "\\033]1337;${markerPrefix}preend;seq=%s;nonce=%s\\007" "$${expectedName}" "$${fallbackName}"`,
     `  unset ${payloadName} ${privatePrefix}_dispatch_prior_exit ${parseExitName}`,
     `  ${sequenceName}="$${expectedName}"`,
     `  ${nonceName}="$${fallbackName}"`,
