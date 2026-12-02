@@ -733,6 +733,8 @@ export const en = {
     searchPlaceholder: "Find in current chat...",
     send: "Send",
     stop: "Stop",
+    // context menu of selected chat text: put it into the message being written
+    cite: "Cite",
     // short level names for the narrow chat effort switch
     effortLevels: {
       off: "Off",

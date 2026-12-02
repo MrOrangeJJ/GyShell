@@ -15,7 +15,10 @@ import {
   UiUpdateBootstrapBuffer,
 } from "./session-store";
 import type { ChatMessage } from "./types";
-import { encodePassChatMentionToken } from "@gyshell/shared";
+import {
+  encodeChatCiteMentionToken,
+  encodePassChatMentionToken,
+} from "@gyshell/shared";
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -198,6 +201,24 @@ runCase(
     );
   },
 );
+
+runCase("mobile display text shows a cite as a short quotation, never its token", () => {
+  const token = encodeChatCiteMentionToken({
+    source: "assistant",
+    text: "The cache is invalidated on write.\nSee section 2 for the details of the eviction policy.",
+  });
+  assertCondition(!!token, "cite token should be produced");
+  assertEqual(
+    normalizeDisplayText(`${token} why?`),
+    "“The cache is invalidated on write. See s…” why?",
+    "a cite should read as its quoted text",
+  );
+  assertEqual(
+    normalizeDisplayText("[MENTION_CITE:#broken#]"),
+    "[MENTION_CITE:#broken#]",
+    "a malformed cite token must remain literal",
+  );
+});
 
 runCase(
   "mobile INSERT_MESSAGE keeps compaction boundary markers anchored after previous messages",

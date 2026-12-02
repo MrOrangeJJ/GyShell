@@ -4,6 +4,7 @@ import { Check, Copy, CornerUpLeft, GitBranch } from "lucide-react";
 import type { AppStore } from "../../stores/AppStore";
 import type { ChatMessage } from "../../stores/ChatStore";
 import { renderMentionContent } from "../../lib/MentionParser";
+import { chatCiteSourceOfMessage } from "../../lib/chatCite";
 import {
   CommandBanner,
   ToolCallBanner,
@@ -210,6 +211,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       return (
         <div
           className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}`}
+          data-cite-source="activity"
         >
           {showAssistantRoleLabel && (
             <div className="message-role-label assistant">ASSISTANT</div>
@@ -281,9 +283,11 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     const canRollback =
       isUser && !!msg.backendMessageId && !msg.streaming && !isThinking;
 
+    const citeSource = chatCiteSourceOfMessage(msg);
     const renderAssistantRow = (children: React.ReactNode) => (
       <div
         className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}`}
+        data-cite-source={citeSource ?? undefined}
       >
         {showAssistantRoleLabel && (
           <div className="message-role-label assistant">ASSISTANT</div>
@@ -296,7 +300,10 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
     if (isUser) {
       const inputImages = msg.metadata?.inputImages || [];
       return (
-        <div className="message-row-container role-user">
+        <div
+          className="message-row-container role-user"
+          data-cite-source={citeSource ?? undefined}
+        >
           <div className="message-role-label user">USER</div>
           <div className="message-user-row">
             <div className={`message-text ${msg.role}`}>

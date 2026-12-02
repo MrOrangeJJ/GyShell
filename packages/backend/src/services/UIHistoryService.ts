@@ -1,8 +1,10 @@
 import { v4 as uuidv4 } from "uuid";
 import {
+  buildAutoSessionTitle,
   extractCommandOutputDisplayText,
   parseCommandOutputContractV1,
   readOpaqueNonBlankWellFormedString,
+  renderChatCiteMentionsAsMarkdown,
   resolveChatSessionActivityTime,
   type CommandOutputContractV1,
 } from "@gyshell/shared";
@@ -26,7 +28,6 @@ import {
 } from "./history/HistorySqliteStore";
 import { expireUnbackedCommandOutputContract } from "./AgentHelper/tools/command_output_contract";
 import {
-  buildAutoSessionTitle,
   buildUiSessionSummary,
   normalizeCompactionBoundaryMarkers,
   sanitizeUiSession,
@@ -1933,7 +1934,10 @@ export class UIHistoryService {
   private getReadableMessageBody(message: ChatMessage): string {
     if (message.role !== "user" && message.role !== "assistant") return "";
     if (message.role === "user") {
-      const normalized = this.normalizeText(message.content);
+      // a cite token holds its text URI-encoded: readers of the export see it as a block quote
+      const normalized = this.normalizeText(
+        renderChatCiteMentionsAsMarkdown(String(message.content || "")),
+      );
       if (normalized) return normalized;
       if (
         Array.isArray(message.metadata?.inputImages) &&

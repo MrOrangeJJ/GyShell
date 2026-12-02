@@ -66,6 +66,8 @@ export interface ChatMessage {
   }
   timestamp: number
   streaming?: boolean
+  /** Fields the backend sent as a bounded preview; the full message loads on request (`agent:getUiMessages`). */
+  deferredPayload?: { fields: string[] }
 }
 
 export type UIUpdateAction = (

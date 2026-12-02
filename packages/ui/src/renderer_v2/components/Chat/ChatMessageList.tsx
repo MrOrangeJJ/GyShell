@@ -1009,6 +1009,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
           <div
             className="message-list message-list-virtual"
             style={{ height: renderedTotalHeight }}
+            data-chat-transcript=""
           >
             {visibleItems.map((item, index) => {
               const itemIndex = virtualRange.startIndex + index;

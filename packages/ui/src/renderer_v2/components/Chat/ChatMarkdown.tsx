@@ -33,6 +33,8 @@ import {
   type ChatMarkdownActions,
 } from "./chatMarkdownContext";
 import { ChatMarkdownImage } from "./ChatMarkdownImage";
+import { ChatCiteContext } from "./chatCiteContext";
+import { chatTranscriptOf, readChatCiteSelection } from "../../lib/chatCite";
 
 const extractNodeText = (node: React.ReactNode): string => {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -229,6 +231,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
 }) => {
   const [menu, setMenu] = React.useState<LinkMenuState | null>(null);
   const closeMenu = React.useCallback(() => setMenu(null), []);
+  const citeActions = React.useContext(ChatCiteContext);
 
   const resolveFileLink = React.useCallback(
     (link: ChatFileLinkTarget) =>
@@ -310,6 +313,9 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
       const t = store.i18n.t;
       const token = ++menuTokenRef.current;
       const selection = window.getSelection()?.toString() ?? "";
+      const cite = citeActions
+        ? readChatCiteSelection(chatTranscriptOf(event.currentTarget))
+        : null;
       const selectionItems: FloatingContextMenuItem[] = selection.trim()
         ? [
             {
@@ -318,6 +324,16 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
               label: t.fileOpen.copySelection,
               onSelect: () => void copyTextToClipboard(selection),
             },
+            ...(cite && citeActions
+              ? [
+                  {
+                    kind: "action" as const,
+                    id: "cite-selection",
+                    label: t.chat.cite,
+                    onSelect: () => citeActions.cite(cite),
+                  },
+                ]
+              : []),
             { kind: "separator", id: "selection-separator" },
           ]
         : [];
@@ -368,7 +384,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
         );
       });
     },
-    [resolveFileLink, store, streaming],
+    [citeActions, resolveFileLink, store, streaming],
   );
 
   const actions = React.useMemo<ChatMarkdownActions>(

@@ -1,5 +1,13 @@
 import React from "react";
-import { splitMentionTokens, mentionTokenToText, truncateMentionDisplayText } from "@gyshell/shared";
+import {
+  chatCiteDisplayText,
+  getMentionTokenKind,
+  mentionTokenToText,
+  parseChatCiteMentionToken,
+  splitMentionTokens,
+  truncateMentionDisplayText,
+} from "@gyshell/shared";
+import { chatCiteTooltip } from "./chatCite";
 export { renderMentionText } from "@gyshell/shared";
 
 /**
@@ -14,46 +22,28 @@ export const renderMentionContent = (
   const parts = splitMentionTokens(content);
 
   return parts.map((part, i) => {
-    const mentionText = mentionTokenToText(part);
-    if (!mentionText) {
+    const kind = getMentionTokenKind(part);
+    // a cite is decoded once more for its text (label and tooltip)
+    const cite = kind === "cite" ? parseChatCiteMentionToken(part) : undefined;
+    const mentionText = cite
+      ? chatCiteDisplayText(cite.text)
+      : kind === null
+        ? null
+        : mentionTokenToText(part);
+    if (kind === null || mentionText === null) {
       return part;
     }
 
-    if (mentionText.startsWith("@")) {
-      const cls = part.startsWith("[MENTION_TAB:")
-        ? "terminal"
-        : part.startsWith("[MENTION_SKILL:")
-          ? "skill"
-          : part.startsWith("[MENTION_PASS_CHAT:") ||
-              part.startsWith("[MENTION_PASS_CHAT_V2:")
-            ? "pass-chat"
-            : "terminal";
-      return (
-        <span
-          key={`mention-${i}`}
-          className={`mention-badge ${cls}`}
-          title={mentionText}
-        >
-          {truncateMentionDisplayText(mentionText)}
-        </span>
-      );
-    }
-
-    if (
-      part.startsWith("[MENTION_FILE:") ||
-      part.startsWith("[MENTION_IMAGE:")
-    ) {
-      return (
-        <span
-          key={`mention-${i}`}
-          className="mention-badge file"
-          title={mentionText}
-        >
-          {truncateMentionDisplayText(mentionText)}
-        </span>
-      );
-    }
-
-    return part;
+    // files and images share the file badge; a cite's tooltip is its cited text
+    const cls = kind === "image" ? "file" : kind;
+    return (
+      <span
+        key={`mention-${i}`}
+        className={`mention-badge ${cls}`}
+        title={cite ? chatCiteTooltip(cite.text) : mentionText}
+      >
+        {truncateMentionDisplayText(mentionText)}
+      </span>
+    );
   });
 };

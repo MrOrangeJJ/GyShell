@@ -22,9 +22,12 @@ import {
   type UISessionSummaryRecord,
 } from "./historyTypes";
 import {
+  chatContentGeometryText,
+  compactChatCiteMentionTokens,
   createChatSearch,
   createChatTextGeometryShape,
   extractCommandOutputDisplayText,
+  joinChatPreviewAroundCites,
   parseCommandOutputContractV1,
   readOpaqueNonBlankWellFormedString,
   type ChatGeometryDeferredField,
@@ -363,13 +366,29 @@ const normalizePageLimit = (value: unknown): number => {
   return Math.min(UI_MESSAGE_PAGE_MAX_LIMIT, Math.max(1, Math.floor(parsed)));
 };
 
+/**
+ * How the head and tail of a bounded preview are joined: as they are, or for user text around cut cite tokens. `full`
+ * is the whole value when it is at hand (not for the head and tail SQLite already cut).
+ */
+type PreviewJoin = (head: string, tail: string, full?: string) => string;
+const joinPreviewParts: PreviewJoin = (head, tail) => `${head}${tail}`;
+const previewJoinForContent = (role: ChatMessage["role"]): PreviewJoin =>
+  role === "user" ? joinChatPreviewAroundCites : joinPreviewParts;
+
 // Keep the projection textually silent. The deferredPayload flag is an
 // internal hydration hint; it must not introduce a new transcript label.
-const createBoundedListPreview = (value: string): string => {
+const createBoundedListPreview = (
+  value: string,
+  join: PreviewJoin = joinPreviewParts,
+): string => {
   if (value.length <= UI_MESSAGE_LIST_FIELD_LIMIT) return value;
   const headLength = Math.ceil(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
   const tailLength = Math.floor(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
-  return `${sliceFromStartAtUnicodeBoundary(value, headLength)}${sliceFromEndAtUnicodeBoundary(value, tailLength)}`;
+  return join(
+    sliceFromStartAtUnicodeBoundary(value, headLength),
+    sliceFromEndAtUnicodeBoundary(value, tailLength),
+    value,
+  );
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -490,6 +509,7 @@ const combineProjectedText = (
   head: string | null,
   tail: string | null,
   length: number | null | undefined,
+  join: PreviewJoin = joinPreviewParts,
 ): { value: string; deferred: boolean } => {
   const normalizedLength = Number(length || 0);
   const headValue = String(head || "");
@@ -503,7 +523,10 @@ const combineProjectedText = (
   const expectedHeadLength = Math.ceil(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
   const expectedTailLength = Math.floor(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
   return {
-    value: `${sliceFromStartAtUnicodeBoundary(headValue, expectedHeadLength)}${sliceFromEndAtUnicodeBoundary(tailValue, expectedTailLength)}`,
+    value: join(
+      sliceFromStartAtUnicodeBoundary(headValue, expectedHeadLength),
+      sliceFromEndAtUnicodeBoundary(tailValue, expectedTailLength),
+    ),
     deferred: true,
   };
 };
@@ -515,6 +538,7 @@ const parseUiMessageProjectionRow = (
     row.content_head,
     row.content_tail,
     row.content_length,
+    previewJoinForContent(row.role),
   );
   const output = combineProjectedText(
     row.metadata_output_head,
@@ -884,7 +908,10 @@ export const projectUiMessageForList = (message: ChatMessage): ChatMessage => {
   const defer = (field: DeferredUiMessageField): void => {
     if (!deferredFields.includes(field)) deferredFields.push(field);
   };
-  const boundedContent = createBoundedListPreview(message.content);
+  const boundedContent = createBoundedListPreview(
+    message.content,
+    previewJoinForContent(message.role),
+  );
   if (boundedContent !== message.content) defer("content");
 
   let metadata = sanitizeUiMessageMetadata(message.metadata);
@@ -1033,6 +1060,7 @@ const mapReadableChatMessageRows = (
 
 const createGeometryPreview = (
   value: string,
+  join: PreviewJoin = joinPreviewParts,
 ): { value: string; deferred: boolean } => {
   if (value.length <= UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT) {
     return { value, deferred: false };
@@ -1042,7 +1070,11 @@ const createGeometryPreview = (
   return {
     // Keep the bounded geometry projection textually silent, matching the
     // existing list projection contract. The full field is loaded on demand.
-    value: `${sliceFromStartAtUnicodeBoundary(value, head)}${sliceFromEndAtUnicodeBoundary(value, tail)}`,
+    value: join(
+      sliceFromStartAtUnicodeBoundary(value, head),
+      sliceFromEndAtUnicodeBoundary(value, tail),
+      value,
+    ),
     deferred: true,
   };
 };
@@ -1167,7 +1199,10 @@ const createUiMessageGeometryEntry = (
   const needsOutput = UI_GEOMETRY_OUTPUT_MESSAGE_TYPES.has(row.message_type);
   const needsDiff = row.message_type === "file_edit";
   const needsDetails = row.message_type === "error";
-  const contentPreview = createGeometryPreview(needsContent ? row.content : "");
+  const contentPreview = createGeometryPreview(
+    needsContent ? row.content : "",
+    previewJoinForContent(row.role),
+  );
   const outputPreview = createGeometryPreview(
     needsOutput ? metadata.output : "",
   );
@@ -1202,7 +1237,7 @@ const createUiMessageGeometryEntry = (
     ...(metadata.metadata ? { metadata: metadata.metadata } : {}),
     geometry: {
       contentShape: needsContent
-        ? createChatTextGeometryShape(row.content)
+        ? createChatTextGeometryShape(chatContentGeometryText(row.role, row.content))
         : { lineBuckets: [], blankLineCount: 1 },
       ...(needsOutput && metadata.output
         ? { outputShape: createChatTextGeometryShape(metadata.output) }
@@ -2719,11 +2754,14 @@ export class HistorySqliteStore {
               )
               .get(sessionId, row.position) as UiSessionMessageRow | undefined)
           : undefined;
+      // a cite token holds its whole text: the preview keeps a short quotation (as getLastVisiblePreview does)
       const lastPreview = lastMessage
-        ? String(
-            parseUiMessageRow(lastMessage).content ||
-              parseUiMessageRow(lastMessage).metadata?.output ||
-              "",
+        ? compactChatCiteMentionTokens(
+            String(
+              parseUiMessageRow(lastMessage).content ||
+                parseUiMessageRow(lastMessage).metadata?.output ||
+                "",
+            ),
           )
         : "";
       this.db

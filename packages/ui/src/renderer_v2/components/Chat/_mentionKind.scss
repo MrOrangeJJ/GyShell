@@ -4,6 +4,7 @@
   --mention-kind-file: color-mix(in srgb, var(--success) 82%, var(--fg));
   --mention-kind-chat: color-mix(in srgb, var(--accent) 55%, var(--success));
   --mention-kind-spec: var(--mention-kind-chat);
+  --mention-kind-cite: color-mix(in srgb, var(--warning) 72%, var(--fg));
 }
 
 @mixin mention-kind-badge {
@@ -57,6 +58,20 @@
       color-mix(in srgb, var(--success) 8%, transparent)
     );
     border-color: color-mix(in srgb, var(--accent) 28%, var(--success));
+    text-transform: none;
+  }
+
+  // a cite badge shows quoted prose: the text's own case and the body font
+  &.cite,
+  &.mention-cite {
+    --mention-badge-kind: var(--mention-kind-cite);
+    background: color-mix(
+      in srgb,
+      var(--mention-badge-kind) 14%,
+      transparent
+    );
+    font-family: inherit;
+    font-weight: 600;
     text-transform: none;
   }
 }

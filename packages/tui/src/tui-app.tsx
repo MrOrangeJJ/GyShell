@@ -17,6 +17,7 @@ import { createStore, produce } from "solid-js/store";
 import {
   isChatSessionActivityUpdate,
   resolveChatSessionActivityTime,
+  compactChatCiteMentionTokens,
   transformPassChatMentionText,
 } from "@gyshell/shared";
 import {
@@ -2358,7 +2359,8 @@ function messagePrimaryText(message: ChatMessage): string {
 }
 
 function normalizeOutputText(input: string): string {
-  return transformPassChatMentionText(String(input || ""), (value) =>
+  // a cite reads as a short quotation of its text (the token holds that text encoded)
+  return transformPassChatMentionText(compactChatCiteMentionTokens(String(input || "")), (value) =>
     value
       .replace(/\u001b\[[0-9;]*m/g, "")
       .replace(

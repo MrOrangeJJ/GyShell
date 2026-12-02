@@ -9,11 +9,18 @@ import { createPortal } from "react-dom";
 import { observer } from "mobx-react-lite";
 import { X } from "lucide-react";
 import {
+  chatCiteDisplayText,
+  encodeChatCiteMentionToken,
   encodePassChatMentionToken,
+  isChatCiteSource,
+  parseChatCiteMentionToken,
   parsePassChatMentionToken,
   readOpaqueNonBlankWellFormedString,
+  splitMentionTokens,
+  type ChatCite,
 } from "@gyshell/shared";
 import { AppStore } from "../../stores/AppStore";
+import { chatCiteTooltip } from "../../lib/chatCite";
 import {
   createImagePreviewDataUrl,
   isRecognizedImageFile,
@@ -68,6 +75,11 @@ export interface RichInputHandle {
     images?: DraftInputImageAttachment[];
   }) => void;
   clear: () => void;
+  /**
+   * Inserts a cite badge where the caret last was in the composer (at the end when it never was there), focuses the
+   * composer and puts the caret after the badge. False when the composer is disabled or the cite cannot be encoded.
+   */
+  insertCite: (cite: ChatCite) => boolean;
 }
 
 interface RichInputProps {
@@ -78,12 +90,16 @@ interface RichInputProps {
   disabled?: boolean;
 }
 
-type RichMentionItem = {
-  type: "skill" | "terminal" | "file" | "pass-chat-spec" | "pass-chat";
-  name: string;
-  id?: string;
-  preview?: string;
-};
+type RichMentionItem =
+  | {
+      type: "skill" | "terminal" | "file" | "pass-chat-spec" | "pass-chat";
+      name: string;
+      id?: string;
+      preview?: string;
+    }
+  | { type: "cite"; cite: ChatCite };
+
+type SuggestionItem = Exclude<RichMentionItem, { type: "cite" }>;
 
 type StoredChatHistorySummary = {
   id: string;
@@ -99,9 +115,6 @@ type MentionSuggestionAnchorRect = {
   width: number;
   height: number;
 };
-
-const MENTION_TOKEN_REGEX =
-  /(\[MENTION_(?:(?:SKILL|TAB|FILE|IMAGE|PASS_CHAT):#.+?#(?:#.+?#)?|PASS_CHAT_V2:#[^#\r\n]+#)\])/g;
 
 const toMentionSuggestionAnchorRect = (
   rect: Pick<DOMRect, "left" | "top" | "width" | "height">,
@@ -206,20 +219,49 @@ const appendRestoredMentionToken = (
   }
 
   const passChat = parsePassChatMentionToken(token);
-  if (!passChat) return false;
+  if (passChat) {
+    const span = document.createElement("span");
+    span.className = getMentionTagClassName("pass-chat");
+    span.contentEditable = "false";
+    span.dataset.type = "pass-chat";
+    span.dataset.id = passChat.sessionId;
+    span.dataset.name = passChat.title || "Chat";
+    setMentionDisplayText(span, `@Pass Chat: ${span.dataset.name}`);
+    editor.appendChild(span);
+    return true;
+  }
+
+  const cite = parseChatCiteMentionToken(token);
+  if (!cite) return false;
   const span = document.createElement("span");
-  span.className = getMentionTagClassName("pass-chat");
+  span.className = getMentionTagClassName("cite");
   span.contentEditable = "false";
-  span.dataset.type = "pass-chat";
-  span.dataset.id = passChat.sessionId;
-  span.dataset.name = passChat.title || "Chat";
-  setMentionDisplayText(span, `@Pass Chat: ${span.dataset.name}`);
+  span.dataset.type = "cite";
+  span.dataset.citeSource = cite.source;
+  span.dataset.citeText = cite.text;
+  span.textContent = truncateMentionDisplayText(chatCiteDisplayText(cite.text));
+  span.title = chatCiteTooltip(cite.text);
   editor.appendChild(span);
   return true;
 };
 
+/** The cite a cite badge of the composer stands for, or undefined for any other element. */
+const readCiteTag = (element: HTMLElement): ChatCite | undefined => {
+  if (element.dataset.type !== "cite") return undefined;
+  const source = element.dataset.citeSource;
+  const text = element.dataset.citeText;
+  return isChatCiteSource(source) && typeof text === "string" && text.trim()
+    ? { source, text }
+    : undefined;
+};
+
+const isCiteTag = (element: unknown): element is HTMLElement =>
+  element instanceof HTMLElement &&
+  element.classList.contains("mention-tag") &&
+  element.dataset.type === "cite";
+
 const restoreRichInputText = (editor: HTMLElement, value: string): void => {
-  const parts = value.split(MENTION_TOKEN_REGEX);
+  const parts = splitMentionTokens(value);
   editor.innerHTML = "";
   for (const part of parts) {
     if (appendRestoredMentionToken(editor, part)) continue;
@@ -239,7 +281,7 @@ export const RichInput = observer(
       const suggestionMenuRef = useRef<HTMLDivElement>(null);
       const suggestionItemRefs = useRef<Array<HTMLDivElement | null>>([]);
       const [showSuggestions, setShowSuggestions] = useState(false);
-      const [suggestions, setSuggestions] = useState<RichMentionItem[]>([]);
+      const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
       const [suggestionMode, setSuggestionMode] =
         useState<MentionSuggestionMode>("mention");
       const [passChatLoading, setPassChatLoading] = useState(false);
@@ -257,6 +299,8 @@ export const RichInput = observer(
       const pendingMentionDeleteRef = useRef<HTMLElement | null>(null);
       const imeCompositionRef = useRef(createImeCompositionTracker());
       const passChatLoadRequestRef = useRef(0);
+      // where the caret last was in the editor: a cite chosen elsewhere (the transcript) is inserted there
+      const lastCaretRangeRef = useRef<Range | null>(null);
       const cursorMarker = "\uFEFF";
 
       const isBlobPreview = (url: string): boolean =>
@@ -512,7 +556,8 @@ export const RichInput = observer(
 
       const updateSuggestions = useCallback(() => {
         const info = getMentionInfo();
-        if (!info) {
+        // a cite is not chosen from suggestions, so the caret after one offers no replacement
+        if (!info || (info.isReSelect && isCiteTag(info.targetTag))) {
           setShowSuggestions(false);
           setSuggestionMode("mention");
           return;
@@ -533,7 +578,7 @@ export const RichInput = observer(
           name: t.title,
           id: t.id,
         }));
-        const passChatSpec: RichMentionItem = {
+        const passChatSpec: SuggestionItem = {
           type: "pass-chat-spec",
           name: "Pass Chat",
           preview: "Reference a chat history",
@@ -655,6 +700,21 @@ export const RichInput = observer(
       };
 
       const buildMentionHtml = (item: RichMentionItem, uid: string): string => {
+        if (item.type === "cite") {
+          const citeAttributes = [
+            `class="${escapeHtml(getMentionTagClassName("cite"))}"`,
+            `contenteditable="false"`,
+            `title="${escapeHtml(chatCiteTooltip(item.cite.text))}"`,
+            `data-insert-id="${escapeHtml(uid)}"`,
+            `data-type="cite"`,
+            `data-cite-source="${escapeHtml(item.cite.source)}"`,
+            `data-cite-text="${escapeHtml(item.cite.text)}"`,
+          ].join(" ");
+          const citeLabel = truncateMentionDisplayText(
+            chatCiteDisplayText(item.cite.text),
+          );
+          return `<span ${citeAttributes}>${escapeHtml(citeLabel)}</span>${cursorMarker}`;
+        }
         const fileName = getFileMentionDisplayName(item.name) || item.name;
         const rawDisplayText =
           item.type === "file"
@@ -715,9 +775,23 @@ export const RichInput = observer(
         selection.addRange(range);
       };
 
+      /** Where the caret last was in the editor, when that place is still in it. */
+      const readLastCaretRange = (): Range | null => {
+        const editor = editorRef.current;
+        const range = lastCaretRangeRef.current;
+        if (!editor || !range) return null;
+        return editor.contains(range.startContainer) ? range : null;
+      };
+
       const insertMention = (
         item: RichMentionItem,
-        options?: { replaceExisting?: boolean },
+        options?: {
+          replaceExisting?: boolean;
+          /** insert at the caret as it is, never replacing an `@` query or a mention before it */
+          atCaret?: boolean;
+          /** where to insert when the caret is not in the editor (default: its end) */
+          fallbackRange?: Range | null;
+        },
       ) => {
         const editor = editorRef.current;
         if (!editor) return;
@@ -735,11 +809,19 @@ export const RichInput = observer(
         // that mention. Batch insertions leave the caret in exactly that spot,
         // so they must opt out or each file would overwrite the previous one.
         const allowReplaceExisting = options?.replaceExisting !== false;
-        const info = activeRangeInEditor ? (getMentionInfo() as any) : null;
+        const info =
+          activeRangeInEditor && !options?.atCaret
+            ? (getMentionInfo() as any)
+            : null;
         const replacementRange = document.createRange();
 
-        // 1. Handle the re-select case where we have a direct targetTag
-        if (allowReplaceExisting && info?.isReSelect && info.targetTag) {
+        // 1. Handle the re-select case where we have a direct targetTag (a cite is never replaced this way)
+        if (
+          allowReplaceExisting &&
+          info?.isReSelect &&
+          info.targetTag &&
+          !isCiteTag(info.targetTag)
+        ) {
           replacementRange.setStartBefore(info.targetTag);
           const nextSibling = info.targetTag.nextSibling;
           if (nextSibling?.nodeType === Node.TEXT_NODE) {
@@ -765,7 +847,7 @@ export const RichInput = observer(
           const fallbackRange =
             activeRange && activeRangeInEditor
               ? activeRange
-              : createEditorEndRange();
+              : options?.fallbackRange || createEditorEndRange();
           if (!fallbackRange) return;
           replacementRange.setStart(
             fallbackRange.startContainer,
@@ -799,7 +881,7 @@ export const RichInput = observer(
         onInput?.(buildDraft());
       };
 
-      const acceptSuggestion = (item: RichMentionItem | undefined) => {
+      const acceptSuggestion = (item: SuggestionItem | undefined) => {
         if (!item) return;
         if (item.type === "pass-chat-spec") {
           void openPassChatPicker();
@@ -833,6 +915,13 @@ export const RichInput = observer(
                 result +=
                   encodePassChatMentionToken(id, name || "Chat") ||
                   `@Pass Chat: ${name || "Chat"}`;
+              } else if (type === "cite") {
+                const cite = readCiteTag(el);
+                if (cite) {
+                  result +=
+                    encodeChatCiteMentionToken(cite) ||
+                    chatCiteDisplayText(cite.text);
+                }
               }
             } else if (el.tagName === "BR") {
               result += "\n";
@@ -856,6 +945,7 @@ export const RichInput = observer(
         focus: () => editorRef.current?.focus(),
         getValue: () => serialize(),
         setValue: (val: string) => {
+          lastCaretRangeRef.current = null;
           if (editorRef.current) {
             restoreRichInputText(editorRef.current, val);
           }
@@ -868,6 +958,7 @@ export const RichInput = observer(
         }) => {
           const nextText = typeof draft?.text === "string" ? draft.text : "";
           const nextImages = Array.isArray(draft?.images) ? draft.images : [];
+          lastCaretRangeRef.current = null;
           if (editorRef.current) {
             restoreRichInputText(editorRef.current, nextText);
           }
@@ -881,10 +972,45 @@ export const RichInput = observer(
           });
         },
         clear: () => {
+          lastCaretRangeRef.current = null;
           if (editorRef.current) editorRef.current.innerHTML = "";
           updateImageAttachments(() => []);
         },
+        insertCite: (cite: ChatCite) => {
+          if (disabled || !editorRef.current) return false;
+          if (encodeChatCiteMentionToken(cite) === undefined) return false;
+          insertMention(
+            { type: "cite", cite },
+            { atCaret: true, fallbackRange: readLastCaretRange() },
+          );
+          return true;
+        },
       }));
+
+      // The caret is remembered while the user works in the focused editor, so a cite chosen in the transcript
+      // later goes where they left off. Content replaced by setValue/setDraft/clear forgets it (the caret a
+      // replacement leaves behind was not placed by the user).
+      React.useEffect(() => {
+        const rememberCaret = () => {
+          const editor = editorRef.current;
+          const selection = window.getSelection();
+          if (!editor || document.activeElement !== editor) return;
+          if (!selection || selection.rangeCount === 0) return;
+          const range = selection.getRangeAt(0);
+          if (
+            !editor.contains(range.startContainer) ||
+            !editor.contains(range.endContainer)
+          ) {
+            return;
+          }
+          const caret = range.cloneRange();
+          caret.collapse(false);
+          lastCaretRangeRef.current = caret;
+        };
+        document.addEventListener("selectionchange", rememberCaret);
+        return () =>
+          document.removeEventListener("selectionchange", rememberCaret);
+      }, []);
 
       const removeReselectedMentionTag = (targetTag: HTMLElement) => {
         const range = document.createRange();
@@ -918,7 +1044,11 @@ export const RichInput = observer(
           const info = getMentionInfo() as any;
           if (info?.isReSelect && info.targetTag instanceof HTMLElement) {
             e.preventDefault();
-            if (pendingMentionDeleteRef.current === info.targetTag) {
+            // a cite has no replacement to offer: one press removes it
+            if (
+              isCiteTag(info.targetTag) ||
+              pendingMentionDeleteRef.current === info.targetTag
+            ) {
               removeReselectedMentionTag(info.targetTag);
               pendingMentionDeleteRef.current = null;
               setShowSuggestions(false);

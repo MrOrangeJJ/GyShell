@@ -1,3 +1,4 @@
+import { chatCiteDisplayText, parseChatCiteMentionToken } from "./chatCites";
 import { getFileMentionDisplayName } from "./fileMentionPath";
 import { parsePassChatMentionToken } from "./passChatMentions";
 
@@ -13,10 +14,29 @@ export const truncateMentionDisplayText = (value: string): string => {
 };
 
 const MENTION_TOKEN_REGEX =
-  /(\[MENTION_(?:(?:SKILL|TAB|FILE|IMAGE|PASS_CHAT):#.+?#(?:#.+?#)?|PASS_CHAT_V2:#[^#\r\n]+#)\])/g;
+  /(\[MENTION_(?:(?:SKILL|TAB|FILE|IMAGE|PASS_CHAT):#.+?#(?:#.+?#)?|PASS_CHAT_V2:#[^#\r\n]+#|CITE:#[^#\r\n]+#)\])/g;
 
 const getFileDisplayName = (path: string): string => {
   return getFileMentionDisplayName(path) || path;
+};
+
+export type MentionTokenKind =
+  | "skill"
+  | "terminal"
+  | "file"
+  | "image"
+  | "pass-chat"
+  | "cite";
+
+/** Kind of a complete, valid mention token; null for anything else. */
+export const getMentionTokenKind = (token: string): MentionTokenKind | null => {
+  if (/^\[MENTION_SKILL:#(.+?)#\]$/.test(token)) return "skill";
+  if (/^\[MENTION_TAB:#(.+?)##(.+?)#\]$/.test(token)) return "terminal";
+  if (/^\[MENTION_FILE:#(.+?)#\]$/.test(token)) return "file";
+  if (/^\[MENTION_IMAGE:#(.+?)(?:##(.+?))?#\]$/.test(token)) return "image";
+  if (parsePassChatMentionToken(token)) return "pass-chat";
+  if (parseChatCiteMentionToken(token)) return "cite";
+  return null;
 };
 
 export const mentionTokenToText = (token: string): string | null => {
@@ -44,6 +64,11 @@ export const mentionTokenToText = (token: string): string | null => {
   const passChat = parsePassChatMentionToken(token);
   if (passChat) {
     return `@Pass Chat: ${passChat.title || "Chat"}`;
+  }
+
+  const cite = parseChatCiteMentionToken(token);
+  if (cite) {
+    return chatCiteDisplayText(cite.text);
   }
 
   return null;
@@ -103,7 +128,9 @@ export const renderMentionText = (content: string): string => {
       /\[MENTION_IMAGE:#([^#\]\r\n]+)(?:##([^#\]\r\n]+))?(?:#\])?/g,
       (_m, path: string, name: string) =>
         String(name || "").trim() || getFileDisplayName(path),
-    );
+    )
+    // a cut cite token cannot be decoded: it reads as an empty quotation
+    .replace(/\[MENTION_CITE:#[^#\]\r\n]*#?$/, "“…”");
 
   return text;
 };

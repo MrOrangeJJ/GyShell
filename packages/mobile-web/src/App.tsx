@@ -22,6 +22,7 @@ import {
 } from "./components/common/markdownServices";
 import {
   findRecentChatCommandTerminalId,
+  renderChatCiteMentionsAsMarkdown,
   resolveChatFileTarget,
 } from "@gyshell/shared";
 import { useMobileController } from "./hooks/useMobileController";
@@ -281,15 +282,25 @@ export const App: React.FC = () => {
 
     setRollbackPending(true);
     try {
+      // the draft comes back from the message as stored, loaded while it still exists when only a preview of it
+      // is at hand; a message that cannot be restored whole is not rolled back
+      const draftSource = await actions.loadFullMessage(
+        activeSessionId,
+        rollbackTarget,
+      );
+      if (!draftSource) return;
       const ok = await actions.rollbackToMessage(
         activeSessionId,
         backendMessageId,
       );
       if (!ok) return;
-      const rollbackContent = String(rollbackTarget.content || "");
+      // the plain composer has no cite badges: a cite comes back as the Markdown quote of its text
+      const rollbackContent = renderChatCiteMentionsAsMarkdown(
+        String(draftSource.content || ""),
+      );
       actions.restoreComposerDraft(
         rollbackContent,
-        rollbackTarget.metadata?.inputImages || [],
+        draftSource.metadata?.inputImages || [],
       );
     } finally {
       setRollbackPending(false);

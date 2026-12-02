@@ -1,3 +1,4 @@
+import { encodeChatCiteMentionToken } from '@gyshell/shared'
 import { ChatStore, type ChatMessage } from './ChatStore'
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
@@ -37,6 +38,27 @@ const getActiveSessionOrThrow = (store: ChatStore) => {
   assertCondition(session, 'expected an active session to exist')
   return session!
 }
+
+runCase('a pruned user message keeps a readable placeholder around its cites', () => {
+  const store = new ChatStore()
+  const token = encodeChatCiteMentionToken({
+    source: 'activity',
+    text: Array.from({ length: 30 }, () => 'npm ERR! code ELIFECYCLE').join('\n'),
+  })
+  assertCondition(!!token && token.length > 600, 'the cite token outgrows the preview limit')
+  const user: ChatMessage = {
+    id: 'cited-user',
+    role: 'user',
+    type: 'text',
+    content: `Why does ${token} keep failing?`,
+    timestamp: 1,
+  }
+  const placeholder = (store as any).createGeometryPlaceholder(user) as ChatMessage
+  assertEqual(placeholder.content, 'Why does “…” keep failing?', 'the cut cite reads as an elision')
+  assertCondition(placeholder.deferredPayload?.fields.includes('content'), 'the full content stays deferred')
+  const assistant = (store as any).createGeometryPlaceholder({ ...user, id: 'a', role: 'assistant' }) as ChatMessage
+  assertCondition(assistant.content.includes('MENTION_CITE'), 'other roles keep the plain head and tail')
+})
 
 runCase('SESSION_RENAMED updates only an already-open session', () => {
   const store = new ChatStore()

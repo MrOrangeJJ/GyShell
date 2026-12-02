@@ -23,7 +23,19 @@ import { ChatHistoryPanel } from "./ChatHistoryPanel";
 import { ChatMessageList } from "./ChatMessageList";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
 import { Select } from "../../platform/Select";
-import { reasoningLevelLabel, type ChatSearchHit, type ReasoningEffort } from "@gyshell/shared";
+import {
+  reasoningLevelLabel,
+  type ChatCite,
+  type ChatSearchHit,
+  type ReasoningEffort,
+} from "@gyshell/shared";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
+import { copyTextToClipboard } from "../Common/useCopyFeedback";
+import { chatTranscriptOf, readChatCiteSelection } from "../../lib/chatCite";
+import { ChatCiteContext, type ChatCiteActions } from "./chatCiteContext";
 import {
   profileEffortControl,
   selectProfileEffort,
@@ -189,6 +201,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const [rollbackTarget, setRollbackTarget] = useState<ChatMessage | null>(
       null,
     );
+    const [rollbackPending, setRollbackPending] = useState(false);
     const [queueEditTarget, setQueueEditTarget] = useState<QueueItem | null>(
       null,
     );
@@ -218,6 +231,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const exportMenuButtonRef = useRef<HTMLButtonElement>(null);
     const exportMenuRef = useRef<HTMLDivElement>(null);
     const searchInputRef = useRef<HTMLInputElement | null>(null);
+    // the context menu of the transcript, with what was selected when it opened
+    const [transcriptMenu, setTranscriptMenu] = useState<{
+      anchor: { x: number; y: number };
+      selectionText: string;
+      cite: ChatCite | null;
+    } | null>(null);
     const t = store.i18n.t;
     const contextMenuId = React.useMemo(
       () => `chat-panel-${panelId}`,
@@ -524,12 +543,29 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     };
 
     const handleRollbackConfirm = async () => {
-      if (!rollbackTarget || !activeSession?.id) return;
+      if (!rollbackTarget || !activeSession?.id || rollbackPending) return;
       const backendMessageId = rollbackTarget.backendMessageId;
       if (!backendMessageId) return;
       const sessionId = activeSession.id;
       setActionError(null);
+      // the dialog stays open, its buttons disabled, until the rollback has run: no second run, no cancel midway
+      setRollbackPending(true);
       try {
+        // The draft comes back from the message as stored: a row still showing its bounded preview (or pruned
+        // back to it) loads its full payload first, while the message still exists. A message that cannot be
+        // restored whole (its cites included) is not rolled back.
+        let draftSource =
+          activeSession.messagesById.get(rollbackTarget.id) ?? rollbackTarget;
+        if (draftSource.deferredPayload?.fields.length) {
+          const [full] = await store.chat.loadFullMessages(sessionId, [
+            draftSource.id,
+          ]);
+          if (!full || full.deferredPayload?.fields.length) {
+            setActionError({ sessionId, message: t.chat.rollback.failed });
+            return;
+          }
+          draftSource = full;
+        }
         const result = await window.gyshell.agent.rollbackToMessage(
           sessionId,
           backendMessageId,
@@ -541,9 +577,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         }
         store.chat.rollbackToMessage(sessionId, backendMessageId);
         richInputRef.current?.setDraft({
-          text: rollbackTarget.content || "",
+          text: draftSource.content || "",
           images: normalizeInputImages(
-            (rollbackTarget.metadata?.inputImages || []) as Array<
+            (draftSource.metadata?.inputImages || []) as Array<
               InputImageAttachment & { localFile?: File }
             >,
           ),
@@ -553,6 +589,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         console.error("Failed to rollback message:", error);
         setActionError({ sessionId, message: t.chat.rollback.failed });
       } finally {
+        setRollbackPending(false);
         setRollbackTarget(null);
       }
     };
@@ -577,6 +614,45 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         });
       }
     };
+
+    // A cite goes into this panel's composer, where its caret last was.
+    const citeActions = React.useMemo<ChatCiteActions>(
+      () => ({
+        cite: (cite) => {
+          richInputRef.current?.insertCite(cite);
+        },
+      }),
+      [],
+    );
+    const closeTranscriptMenu = useCallback(() => setTranscriptMenu(null), []);
+    // the menu acts on the chat it was opened over: another chat shown in the panel closes it
+    useEffect(() => {
+      setTranscriptMenu(null);
+    }, [activeSessionId]);
+    const copyLabel = t.fileOpen.copySelection;
+    const citeLabel = t.chat.cite;
+    const transcriptMenuItems = React.useMemo<FloatingContextMenuItem[]>(() => {
+      if (!transcriptMenu) return [];
+      const { selectionText, cite } = transcriptMenu;
+      return [
+        {
+          kind: "action",
+          id: "copy-selection",
+          label: copyLabel,
+          disabled: !selectionText.trim(),
+          onSelect: () => void copyTextToClipboard(selectionText),
+        },
+        {
+          kind: "action",
+          id: "cite-selection",
+          label: citeLabel,
+          disabled: !cite || inputDisabled,
+          onSelect: () => {
+            if (cite) citeActions.cite(cite);
+          },
+        },
+      ];
+    }, [citeActions, citeLabel, copyLabel, inputDisabled, transcriptMenu]);
 
     const handleQueueEditRequest = (item: QueueItem) => {
       const currentDraft = richInputRef.current?.getDraft() || {
@@ -640,6 +716,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         }
         event.preventDefault();
         const selectionText = getSelectionText();
+        // the transcript's own menu: copy or cite what is selected
+        const transcript = chatTranscriptOf(target);
+        if (transcript) {
+          setTranscriptMenu({
+            anchor: { x: event.clientX, y: event.clientY },
+            selectionText,
+            cite: readChatCiteSelection(transcript),
+          });
+          return;
+        }
         window.gyshell.ui.showContextMenu({
           id: contextMenuId,
           canCopy: selectionText.trim().length > 0,
@@ -1086,6 +1172,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           confirmText={t.chat.rollback.confirm}
           cancelText={t.chat.rollback.cancel}
           danger
+          loading={rollbackPending}
           onCancel={() => setRollbackTarget(null)}
           onConfirm={handleRollbackConfirm}
         />
@@ -1118,22 +1205,32 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           />
         ) : null}
 
-        <ChatMessageList
-          store={store}
-          sessionId={activeSessionId}
-          isThinking={isThinking}
-          placeholder={t.chat.placeholder}
-          askLabels={askLabels}
-          onAskDecision={handleAskDecision}
-          onRollback={(message) => setRollbackTarget(message)}
-          onBranch={(message) => {
-            void handleBranchFromMessage(message);
-          }}
-          searchTarget={activeSearchMatch}
-          searchNavigation={currentFind?.navigation}
-          searchQuery={currentFind?.query}
-          searchCountByMessage={searchCountByMessage}
-        />
+        <ChatCiteContext.Provider value={inputDisabled ? null : citeActions}>
+          <ChatMessageList
+            store={store}
+            sessionId={activeSessionId}
+            isThinking={isThinking}
+            placeholder={t.chat.placeholder}
+            askLabels={askLabels}
+            onAskDecision={handleAskDecision}
+            onRollback={(message) => setRollbackTarget(message)}
+            onBranch={(message) => {
+              void handleBranchFromMessage(message);
+            }}
+            searchTarget={activeSearchMatch}
+            searchNavigation={currentFind?.navigation}
+            searchQuery={currentFind?.query}
+            searchCountByMessage={searchCountByMessage}
+          />
+        </ChatCiteContext.Provider>
+
+        {transcriptMenu && (
+          <FloatingContextMenu
+            anchor={transcriptMenu.anchor}
+            items={transcriptMenuItems}
+            onClose={closeTranscriptMenu}
+          />
+        )}
 
         {store.chatDisplayMode === "seamless" &&
           (() => {

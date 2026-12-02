@@ -11,7 +11,10 @@ import { UIHistoryService } from "../UIHistoryService";
 import type { ChatMessage, UIChatSession } from "../../types/ui-chat";
 import {
   CHAT_TEXT_GEOMETRY_MAX_BUCKET_PAIRS,
+  compactChatCiteMentionTokens,
   createChatTextGeometryShape,
+  encodeChatCiteMentionToken,
+  getVisibleMentionText,
   type CommandOutputContractV1,
 } from "@gyshell/shared";
 
@@ -281,6 +284,102 @@ runCase(
     });
   },
 );
+
+runCase(
+  "a long cited user message is projected without token fragments and measured as drawn",
+  () => {
+    withStore((store) => {
+      const cite = encodeChatCiteMentionToken({
+        source: "activity",
+        text: "错误输出 ".repeat(2_000),
+      });
+      assert.ok(cite && cite.length > 12_000, "the token outgrows every preview limit");
+      const content = `Why does ${cite} keep failing?`;
+      const message: ChatMessage = {
+        id: "cited-user",
+        backendMessageId: "backend-cited-user",
+        role: "user",
+        type: "text",
+        content,
+        timestamp: 1,
+      };
+      const session: UIChatSession = {
+        id: "cited-session",
+        title: "Cited",
+        updatedAt: 1,
+        messages: [message],
+      };
+      const summary = buildUiSessionSummary(session);
+      assert.equal(summary.lastMessagePreview, compactChatCiteMentionTokens(content));
+      assert.ok(summary.lastMessagePreview.length < 80, "the preview holds a short quotation, not the token");
+      store.saveUiSessions([{ session, summary }]);
+
+      const entry = store.loadUiMessageGeometryIndex(session.id)?.entries[0];
+      assert.equal(entry?.projection.content, "Why does “…” keep failing?");
+      assert.ok(entry?.projection.deferredFields?.includes("content"));
+      assert.deepEqual(
+        entry?.geometry.contentShape,
+        createChatTextGeometryShape(getVisibleMentionText(content)),
+      );
+
+      const page = store.loadUiMessagePage(session.id, {
+        aroundPosition: 0,
+        limit: 1,
+      });
+      const projected = page?.entries[0]?.message;
+      assert.equal(projected?.content, "Why does “…” keep failing?");
+      assert.ok(projected?.deferredPayload?.fields.includes("content"));
+      assert.equal(
+        projectUiMessageForList(message).content,
+        "Why does “…” keep failing?",
+      );
+
+      const full = store.loadUiMessagesByIds(session.id, [message.id])[0];
+      assert.equal(full?.content, content, "the full message keeps its token");
+
+      // a rollback that leaves the cited message last stores a short quotation as the preview too
+      const followUp: ChatMessage = {
+        id: "follow-up",
+        backendMessageId: "backend-follow-up",
+        role: "user",
+        type: "text",
+        content: "and then?",
+        timestamp: 2,
+      };
+      const longer = { ...session, messages: [message, followUp] };
+      store.saveUiSessions([{ session: longer, summary: buildUiSessionSummary(longer) }]);
+      assert.ok(store.truncateUiSessionBeforeBackendMessage(session.id, "backend-follow-up", 3));
+      assert.equal(
+        store.getUiSessionSummary(session.id)?.lastMessagePreview,
+        compactChatCiteMentionTokens(content),
+      );
+    });
+  },
+);
+
+runCase("readable exports quote a cite instead of showing its token", () => {
+  withStore((store) => {
+    const service = new UIHistoryService({ store });
+    const cite = encodeChatCiteMentionToken({
+      source: "assistant",
+      text: "line 1\nline 2",
+    });
+    const markdown = service.toReadableMarkdown(
+      [
+        {
+          id: "export-cite",
+          role: "user",
+          type: "text",
+          content: `${cite} why?`,
+          timestamp: 1,
+        },
+      ],
+      "Export",
+    );
+    assert.ok(markdown.includes("## 1. User\n\n> [Cited assistant reply]\n> line 1\n> line 2\n\nwhy?"));
+    assert.equal(markdown.includes("MENTION_CITE"), false);
+  });
+});
 
 runCase("geometry index reflects a revision change", () => {
   withStore((store) => {

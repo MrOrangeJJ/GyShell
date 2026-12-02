@@ -1,3 +1,4 @@
+import { getVisibleMentionText } from './chatMentions'
 import type { CommandOutputContractV1 } from './commandOutput'
 
 /**
@@ -189,6 +190,13 @@ export const createChatTextGeometryShape = (
 
   return { lineBuckets, blankLineCount }
 }
+
+/**
+ * The text whose shape estimates a message body: a user message as it is drawn (each mention token as its badge
+ * label; a cite token holds its whole text encoded), any other content as stored.
+ */
+export const chatContentGeometryText = (role: string, content: string): string =>
+  role === 'user' ? getVisibleMentionText(content) : content
 
 export const isChatTextGeometryWhitespace = (
   shape: ChatTextGeometryShape,

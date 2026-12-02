@@ -1,4 +1,6 @@
 import {
+  buildAutoSessionTitle,
+  compactChatCiteMentionTokens,
   extractCommandOutputDisplayText,
   parseCommandOutputContractV1,
 } from "@gyshell/shared";
@@ -15,13 +17,6 @@ const normalizeBoundaryBackendId = (value: unknown): string => {
   return typeof value === "string" && value.trim().length > 0
     ? value.trim()
     : "";
-};
-
-export const buildAutoSessionTitle = (content: string): string => {
-  const normalized = String(content || "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return normalized || "New Chat";
 };
 
 export function cloneUiSession(session: UIChatSession): UIChatSession {
@@ -218,10 +213,8 @@ export function getLastVisiblePreview(messages: ChatMessage[]): string {
         ? displayOutput || message.content || imagePreview || ""
         : message.content || displayOutput || imagePreview || "",
     );
-    if (preview) {
-      return preview;
-    }
-    return "";
+    // a cite token holds its whole text: previews keep a short quotation of it
+    return compactChatCiteMentionTokens(preview);
   }
   return "";
 }

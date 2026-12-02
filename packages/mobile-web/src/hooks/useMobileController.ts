@@ -278,6 +278,14 @@ export interface MobileControllerActions {
   ) => Promise<void>;
   replyAsk: (message: ChatMessage, decision: "allow" | "deny") => Promise<void>;
   rollbackToMessage: (sessionId: string, messageId: string) => Promise<boolean>;
+  /**
+   * The message as stored, when the copy shown is a bounded preview (`deferredPayload`): what a rollback restores.
+   * Null (with the error shown) when it cannot be loaded.
+   */
+  loadFullMessage: (
+    sessionId: string,
+    message: ChatMessage,
+  ) => Promise<ChatMessage | null>;
   branchFromMessage: (
     sessionId: string,
     messageId: string,
@@ -2007,6 +2015,27 @@ export function useMobileController(): {
     [client],
   );
 
+  const loadFullMessage = React.useCallback(
+    async (sessionId: string, message: ChatMessage): Promise<ChatMessage | null> => {
+      if (!message.deferredPayload?.fields.length) return message;
+      try {
+        const messages = await client.request<ChatMessage[]>("agent:getUiMessages", {
+          id: sessionId,
+        });
+        const full = Array.isArray(messages)
+          ? messages.find((item) => item?.id === message.id)
+          : undefined;
+        if (full && !full.deferredPayload?.fields.length) return full;
+        setConnectionError("The message could not be loaded in full");
+        return null;
+      } catch (error) {
+        setConnectionError(`Failed to load the message: ${safeError(error)}`);
+        return null;
+      }
+    },
+    [client],
+  );
+
   const setComposerValue = React.useCallback(
     (value: string, cursor: number) => {
       setComposerValueRaw(value);
@@ -2576,6 +2605,7 @@ export function useMobileController(): {
     removeComposerImage,
     clearComposerImages,
     restoreComposerDraft,
+    loadFullMessage,
     pickMention,
     connectGateway,
     disconnectGateway,

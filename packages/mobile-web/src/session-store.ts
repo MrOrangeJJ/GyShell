@@ -5,6 +5,7 @@ import type {
   UIUpdateAction,
 } from "./types";
 import {
+  compactChatCiteMentionTokens,
   extractCommandOutputDisplayText,
   readOpaqueNonBlankWellFormedString,
   resolveChatSessionActivityTime,
@@ -530,7 +531,9 @@ export function autoTitle(content: string): string {
 }
 
 export function normalizeDisplayText(input: string): string {
-  return transformPassChatMentionText(String(input || ""), (value) =>
+  // a cite reads as a short quotation of its text (the token holds that text encoded)
+  const text = compactChatCiteMentionTokens(String(input || ""));
+  return transformPassChatMentionText(text, (value) =>
     value
       .replace(/\u001b\[[0-9;]*m/g, "")
       .replace(

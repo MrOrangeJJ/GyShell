@@ -710,6 +710,7 @@ export const zh = {
     searchPlaceholder: "在当前对话中查找...",
     send: "发送",
     stop: "停止",
+    cite: "引用",
     effortLevels: {
       off: "关闭",
       minimal: "极低",

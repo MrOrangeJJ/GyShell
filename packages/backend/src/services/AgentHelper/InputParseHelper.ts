@@ -3,8 +3,10 @@ import {
   encodeOpaqueStringPair,
   extractPassChatMentionReferences,
   isValidTerminalRuntimeId,
+  replaceChatCiteMentionTokens,
 } from "@gyshell/shared";
 import type {
+  ChatCiteSource,
   PassChatMentionReference,
 } from "@gyshell/shared";
 import type { ISkillRuntime } from "../runtimeContracts";
@@ -15,6 +17,8 @@ import {
   FILE_CONTENT_TAG,
   TERMINAL_CONTENT_TAG,
   PASS_CHAT_HISTORY_TAG,
+  CITED_TEXT_TAG,
+  neutralizeProtocolTags,
 } from "./prompts";
 import { detectFileKind, readImageFile } from "./tools/read_tools";
 import { formatTerminalStatusHeader } from "./tools/terminal_runtime_guard";
@@ -30,6 +34,55 @@ export type { PassChatMentionReference };
 export type PassChatMentionResolver = (
   references: PassChatMentionReference[],
 ) => Promise<string>;
+
+/** How the model is told where a cited text was selected (the `source` of its `<cited_text>` block). */
+const CITED_TEXT_SOURCE_NAMES: Readonly<Record<ChatCiteSource, string>> = {
+  user: "user_message",
+  assistant: "assistant_reply",
+  reasoning: "assistant_reasoning",
+  activity: "agent_activity",
+  mixed: "conversation",
+};
+
+/**
+ * The model's view of the cites in a request: each cite token becomes the label `[CITE:#n#]` (numbered in order of
+ * appearance, set apart from adjacent words by a space) and its text is quoted, in a `<cited_text id="n">` block of
+ * the returned details, under CITED_TEXT_TAG. Inside a cited text, end tags of the block are escaped (`<\/`) and start
+ * tags broken, so no block can end early or be faked, and protocol tags are made inert (neutralizeProtocolTags), so
+ * quoted output cannot pass for a user request. Text without a cite is returned unchanged with empty details.
+ */
+export const expandCitesForModel = (
+  text: string,
+): { text: string; details: string } => {
+  const blocks: string[] = [];
+  // end of the previous cite token: a cite right after it already has the space that label added
+  let previousEnd = -1;
+  const expanded = replaceChatCiteMentionTokens(
+    text,
+    (cite, token, offset) => {
+      const id = blocks.length + 1;
+      // any end tag of the block (`</cited_text>`, `</ cited_text >`, `</CITED_TEXT\n>` ...) is escaped (`<\/`) and
+      // a start tag broken, so no block can end early or be faked; protocol tags quoted in it are made inert
+      const quoted = neutralizeProtocolTags(
+        cite.text
+          .replace(/<\/(\s*cited_text)/gi, "<\\/$1")
+          .replace(/<(\s*cited_text)/gi, "<\u200b$1"),
+      );
+      blocks.push(
+        `<cited_text id="${id}" source="${CITED_TEXT_SOURCE_NAMES[cite.source]}">\n${quoted}\n</cited_text>`,
+      );
+      const end = offset + token.length;
+      const spaceBefore =
+        offset > 0 && offset !== previousEnd && /\S/.test(text[offset - 1]);
+      const spaceAfter = end < text.length && /\S/.test(text[end]);
+      previousEnd = end;
+      return `${spaceBefore ? " " : ""}[CITE:#${id}#]${spaceAfter ? " " : ""}`;
+    },
+  );
+  return blocks.length === 0
+    ? { text, details: "" }
+    : { text: expanded, details: `${CITED_TEXT_TAG}${blocks.join("\n")}\n\n` };
+};
 
 /**
  * Helper to parse user input for special labels like skills, terminal tabs, and files.
@@ -236,20 +289,25 @@ ${recentOutput}
       imageAttachmentService: options?.imageAttachmentService,
     });
 
+    // The model reads cites as numbered labels with their text quoted above the request; the display keeps the tokens.
+    const cited = expandCitesForModel(normalized.text);
+
     const normalizedInstruction = String(
       options?.userInputInstruction || "",
     ).trim();
     const keepTaggedBodyLiteral = options?.keepTaggedBodyLiteral === true;
-    const taggedInputLiteral = `"${userInputTag}${normalized.text}`;
+    const taggedInputLiteral = `"${userInputTag}${cited.text}`;
     const userBody = normalizedInstruction
       ? keepTaggedBodyLiteral
         ? `${normalizedInstruction}\n${taggedInputLiteral}`
-        : `${normalizedInstruction}\n${normalized.text}`
-      : normalized.text;
+        : `${normalizedInstruction}\n${cited.text}`
+      : cited.text;
 
-    // enrichedContent structure: [Skill Details] + [Tab Details] + [File Details] + [User Body]
+    // enrichedContent structure: [Skill Details] + [Tab Details] + [File Details] + [Pass Chat Details]
+    // + [Cited Text] + [User Body]
     // For inserted mode with keepTaggedBodyLiteral=true, userBody already contains the tagged block.
-    let prefix = skillDetails + tabDetails + fileDetails + passChatDetails;
+    let prefix =
+      skillDetails + tabDetails + fileDetails + passChatDetails + cited.details;
     const decoratedBody = keepTaggedBodyLiteral
       ? userBody
       : `${userInputTag}${userBody}`;

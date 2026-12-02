@@ -11,12 +11,15 @@ import { ChatQueueStore, type QueueItem } from "./ChatQueueStore";
 import type { InputImageAttachment, UserInputPayload } from "../lib/userInput";
 import { WINDOW_CONTEXT } from "../lib/windowing";
 import {
+  buildAutoSessionTitle,
+  chatContentGeometryText,
   createChatSearch,
   createChatTextGeometryShape,
   type ChatSearchResult,
   encodeOpaqueStringPair,
   extractCommandOutputDisplayText,
   isChatSessionActivityUpdate,
+  joinChatPreviewAroundCites,
   parseCommandOutputContractV1,
   resolveChatSessionActivityTime,
   readOpaqueNonBlankWellFormedString,
@@ -83,13 +86,6 @@ const createChatRuntimePairKey = (
   sessionId: string,
   component: string,
 ): string | undefined => encodeOpaqueStringPair(sessionId, component);
-
-const buildAutoSessionTitle = (content: string): string => {
-  const normalized = String(content || "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return normalized || "New Chat";
-};
 
 export type MessageType =
   | "text"
@@ -719,7 +715,14 @@ export class ChatStore {
     );
   }
 
-  private createGeometryPreview(value: string): {
+  /**
+   * Bounded preview of a field (head and tail of a long value). User content is joined around cite tokens
+   * (joinChatPreviewAroundCites): a cut token would show its encoded text.
+   */
+  private createGeometryPreview(
+    value: string,
+    role?: ChatMessage["role"],
+  ): {
     value: string;
     deferred: boolean;
   } {
@@ -747,8 +750,13 @@ export class ChatStore {
     ) {
       tailStart += 1;
     }
+    const head = normalized.slice(0, headEnd);
+    const tail = normalized.slice(tailStart);
     return {
-      value: `${normalized.slice(0, headEnd)}${normalized.slice(tailStart)}`,
+      value:
+        role === "user"
+          ? joinChatPreviewAroundCites(head, tail, normalized)
+          : `${head}${tail}`,
       deferred: true,
     };
   }
@@ -766,6 +774,7 @@ export class ChatStore {
     );
     const contentPreview = this.createGeometryPreview(
       needsContent ? message.content : "",
+      message.role,
     );
     const outputPreview = this.createGeometryPreview(
       needsOutput ? output : "",
@@ -964,7 +973,9 @@ export class ChatStore {
       String(message.metadata?.output || ""),
     );
     return {
-      contentShape: createChatTextGeometryShape(message.content),
+      contentShape: createChatTextGeometryShape(
+        chatContentGeometryText(message.role, message.content),
+      ),
       ...(output ? { outputShape: createChatTextGeometryShape(output) } : {}),
       ...(message.metadata?.diff
         ? { diffShape: createChatTextGeometryShape(message.metadata.diff) }

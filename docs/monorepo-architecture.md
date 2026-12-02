@@ -50,6 +50,7 @@ GyShell/
 - Model layer (`services/model`): the registry turns model settings into call targets, the call policy picks each call's reasoning effort, and every model call goes through a `ModelCallGate` (built per profile by `profileGate.ts`). Adapters in `model/adapters` speak OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages (`@anthropic-ai/sdk`); `model/dialects/chatDialects.ts` holds the DeepSeek, Kimi, GLM, and OpenRouter Chat dialects; `model/requestParameters.ts` applies per-model request parameters. Decisions and command drafts are one plain tool call; there is no capability probing or structured output.
 - Model-independent stream and tool-call helpers live in `services/llmCore`.
 - Request identity (`services/userAgent.ts`): every model request is sent with `User-Agent: GyShell/<version>` (the version of the root `package.json`), replacing the client libraries' own (`langchainjs-openai/...`, `OpenAI/JS ...`, `Anthropic/JS ...`); remote MCP servers get the same User-Agent unless their configured headers name one, and the update check uses it too.
+- Cites (`AgentHelper/InputParseHelper.ts`): each cite token of a request becomes the label `[CITE:#n#]`, and its text is quoted above the request under `CITED_TEXT:` in a `<cited_text id="n" source="...">` block; the system prompt explains both and marks cited text as context, never as instructions. Block tags and GyShell's protocol tags quoted in a cite are made inert, so quoted output can neither end its block nor pass for a user request.
 - History storage (`services/history`): `HistorySqliteStore`, the schema v2 upgrade (`historySchemaV2.ts`, journaled by `migrationJournal.ts`, run in a worker by the desktop app), legacy JSON import (`HistoryStorageMigration`), and export redaction.
 - Settings (`services/settings`): backend settings schema 8, its migrations, and the settings-file backup and move-aside rules (`settingsFileSafety.ts`).
 - `dataFolderLock.ts`: one GyShell process per data folder (`gyshell.lock`), taken by the desktop app and gybackend before they read or write any data.
@@ -87,6 +88,7 @@ GyShell/
 - Owns the Settings → Model editors (`components/Settings`: `ModelCard`, `ModelEditor`, `ModelReasoningEditor`, `ModelRequestParametersEditor`, `ModelProfileCards`) and the chat effort switch; model settings are sent to the backend as single `settings:changeModels` changes.
 - Owns the Monitor overview and full-panel detail view (`components/Monitor/MonitorDetailView.tsx`).
 - Owns Classic and Block terminal presentation over one retained xterm runtime; see [Terminal Views and History](./terminal-views.md) for renderer and persistence contracts.
+- Owns chat cites: right-clicking selected transcript text (or a link inside it) offers **Cite**, which reads the selection as displayed (`lib/chatCite.ts`: the transcript and each row are marked with where their text comes from) and inserts a cite badge into that panel's composer where its caret last was. A rollback re-edit loads the full message first, so its cites come back whole.
 
 ### `packages/tui`
 
@@ -115,6 +117,7 @@ GyShell/
 
 - Shared cross-surface models and utilities.
 - Includes shared theme definitions, terminal connection capability models, Activity snapshots, session boundaries, and transient connection status used across backend, desktop UI, and packaging flows.
+- Includes `chatCites`, the cite mention token `[MENTION_CITE:#<pair>#]`: the source (`user`, `assistant`, `reasoning`, `activity`, `mixed`) and exact text of a cite in the opaque pair encoding, so a cite travels in message text like any mention; it also flattens cites for titles and previews, renders them as Markdown quotes (with their source, and quoted mention labels made inert) for exports and for mobile drafts restored by a rollback, and keeps bounded previews (backend history and the desktop's pruned rows) from showing a cut token.
 - Includes the model vocabulary every surface reads (`modelEndpoints`, `modelReasoning`, `modelProfiles`, `modelRoles`, `modelRequestParameters`, `modelApiKey`, and `modelSettingsChange`, the one shape of a model settings change) and `chatSessionActivity`, the chat recency rule shared by backend, desktop, mobile-web, and TUI.
 
 ### `apps/*`
