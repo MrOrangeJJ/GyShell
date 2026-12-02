@@ -1,6 +1,7 @@
 import https from 'node:https'
 import Store from 'electron-store'
 import { app } from 'electron'
+import { GYSHELL_USER_AGENT } from './userAgent'
 
 interface VersionManifest {
   version: string
@@ -142,7 +143,7 @@ export class VersionService {
           method: 'GET',
           headers: {
             Accept: 'application/json',
-            'User-Agent': `GyShell/${app.getVersion()}`,
+            'User-Agent': GYSHELL_USER_AGENT,
             ...(etag ? { 'If-None-Match': etag } : {})
           },
           timeout: 6000

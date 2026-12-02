@@ -8,6 +8,7 @@ import {
   type ModelRequestParameters,
 } from '@gyshell/shared'
 import type { ModelDefinition } from '../../types'
+import { withGyShellUserAgent } from '../userAgent'
 import { isRecord } from './guards'
 
 type OpenAIRequestModel = Pick<ModelDefinition, 'baseUrl' | 'requestParameters'> &
@@ -210,24 +211,24 @@ export function createModelRequestFetch(
 }
 
 export interface OpenAIClientConfigurationOptions {
-  /** the adapter's per-call body rewrite; installs the fetch wrapper even without configured parameters */
+  /** the adapter's per-call body rewrite of each request */
   readonly runtimePatch?: ModelRuntimePatchSource
 }
 
+/**
+ * OpenAI client configuration of a model: its base URL and the fetch every request goes through (GyShell's
+ * User-Agent, then the adapter's runtime patch and the configured parameters on model endpoint bodies).
+ */
 export function createOpenAIClientConfiguration(
   model: OpenAIRequestModel,
   options: OpenAIClientConfigurationOptions = {},
 ) {
-  const requestParameters = normalizeModelRequestParameters(model.requestParameters)
   return {
     baseURL: model.baseUrl,
-    ...(Object.keys(requestParameters).length > 0 || options.runtimePatch
-      ? {
-          fetch: createModelRequestFetch(requestParameters, {
-            runtimePatch: options.runtimePatch,
-            ownedKeys: modelReasoningRequestKeys(model),
-          }),
-        }
-      : {}),
+    fetch: createModelRequestFetch(model.requestParameters, {
+      delegate: withGyShellUserAgent(),
+      runtimePatch: options.runtimePatch,
+      ownedKeys: modelReasoningRequestKeys(model),
+    }),
   }
 }

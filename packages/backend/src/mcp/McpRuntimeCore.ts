@@ -7,6 +7,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { loadMcpTools } from '@langchain/mcp-adapters'
 import type { StructuredTool } from '@langchain/core/tools'
+import { withDefaultGyShellUserAgent } from '../services/userAgent'
 
 export type McpServerStatus = 'disabled' | 'connecting' | 'connected' | 'error'
 
@@ -323,16 +324,17 @@ export class McpRuntimeCore extends EventEmitter {
     let stdioStderrTail = ''
 
     try {
+      // remote servers see GyShell's User-Agent unless their configured headers name one
       const transport = config.serverUrl
         ? new SSEClientTransport(new URL(config.serverUrl), {
             requestInit: {
-              headers: config.headers || {},
+              headers: withDefaultGyShellUserAgent(config.headers),
             },
           })
         : config.url
           ? new StreamableHTTPClientTransport(new URL(config.url), {
               requestInit: {
-                headers: config.headers || {},
+                headers: withDefaultGyShellUserAgent(config.headers),
               },
             })
           : (() => {

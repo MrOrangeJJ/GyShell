@@ -4,10 +4,10 @@ import {
   MODEL_API_CAPABILITY_DEFAULTS,
   MODEL_API_DEFAULT_BASE_URLS,
   modelReasoningRequestKeys,
-  normalizeModelBaseUrl,
-  normalizeModelRequestParameters
+  normalizeModelBaseUrl
 } from '@gyshell/shared'
 import type { ModelDefinition } from '../../../types'
+import { withGyShellUserAgent } from '../../userAgent'
 import { createModelRequestFetch } from '../requestParameters'
 import { isCapabilityUsable } from '../callPolicy'
 import { deepFreeze, sha256Hex } from '../canonical'
@@ -200,14 +200,14 @@ function definitionApiKey(definition: Readonly<Pick<ModelDefinition, 'apiKey'>>)
 /**
  * SDK client of one definition. Every option the SDK would otherwise read from the environment is explicit: base URL,
  * credential (x-api-key only; authToken null keeps Bearer and the default credential chain off), webhook key, log
- * level, retries (call sites retry). Request parameters are applied by the fetch wrapper on POST .../messages. This
- * client is the adapter's transport: every request goes to POST {sdkBase}/v1/messages.
+ * level, retries (call sites retry). Every request goes through the client's fetch: GyShell's User-Agent, and the
+ * configured request parameters on POST .../messages. This client is the adapter's transport: every request goes to
+ * POST {sdkBase}/v1/messages.
  */
 export function createAnthropicClient(
   definition: Readonly<Pick<ModelDefinition, 'apiKey' | 'baseUrl' | 'requestParameters'> & Partial<Pick<ModelDefinition, 'reasoning'>>>
 ): Anthropic {
   const apiKey = definitionApiKey(definition)
-  const requestParameters = normalizeModelRequestParameters(definition.requestParameters)
   const ownedKeys = modelReasoningRequestKeys({ apiType: 'anthropic-messages', reasoning: definition.reasoning })
   return new Anthropic({
     baseURL: anthropicSdkBaseUrl(definition.baseUrl),
@@ -218,9 +218,7 @@ export function createAnthropicClient(
     logLevel: 'warn',
     maxRetries: 0,
     defaultHeaders: anthropicDefaultHeaders(apiKey),
-    ...(Object.keys(requestParameters).length > 0
-      ? { fetch: createModelRequestFetch(requestParameters, { ownedKeys }) }
-      : {})
+    fetch: createModelRequestFetch(definition.requestParameters, { delegate: withGyShellUserAgent(), ownedKeys })
   })
 }
 
