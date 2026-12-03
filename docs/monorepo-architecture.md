@@ -51,6 +51,7 @@ GyShell/
 - Model-independent stream and tool-call helpers live in `services/llmCore`.
 - Request identity (`services/userAgent.ts`): every model request is sent with `User-Agent: GyShell/<version>` (the version of the root `package.json`), replacing the client libraries' own (`langchainjs-openai/...`, `OpenAI/JS ...`, `Anthropic/JS ...`); remote MCP servers get the same User-Agent unless their configured headers name one, and the update check uses it too.
 - Cites (`AgentHelper/InputParseHelper.ts`): each cite token of a request becomes the label `[CITE:#n#]`, and its text is quoted above the request under `CITED_TEXT:` in a `<cited_text id="n" source="...">` block; terminal cites add the tab (`terminal`, `terminal_id`) and command cites the outcome (`status`, `exit_code`, `run_by`) and, for agent commands, the `history_command_match_id` that `read_command_output` reads. The system prompt explains both and marks cited text as context, never as instructions. Block tags and GyShell's protocol tags quoted in a cite are made inert, so quoted output can neither end its block nor pass for a user request.
+- Chat Find (`services/history/chatSearch*`): searches a chat's history in a worker thread, one per store and only while Find is in use, over the visible text of each row as the desktop renders it (`@gyshell/shared` `chatSearch`, `chatSearchProjection`).
 - History storage (`services/history`): `HistorySqliteStore`, the schema v2 upgrade (`historySchemaV2.ts`, journaled by `migrationJournal.ts`, run in a worker by the desktop app), legacy JSON import (`HistoryStorageMigration`), and export redaction.
 - Settings (`services/settings`): backend settings schema 8, its migrations, and the settings-file backup and move-aside rules (`settingsFileSafety.ts`).
 - `dataFolderLock.ts`: one GyShell process per data folder (`gyshell.lock`), taken by the desktop app and gybackend before they read or write any data.
@@ -69,6 +70,8 @@ GyShell/
   - `ElectronGatewayIpcAdapter`
   - `ElectronWindowTransport`
 - Desktop-only companion services:
+  - `DesktopFileOpenService` for opening a terminal's file with the OS default app (remote files are downloaded first as a read-only copy, up to a size limit) and revealing local files in the OS file manager
+  - `remoteImageFetch.ts` for downloading web images that chat replies embed, in the main process (no cookies or Referer), so the renderer CSP stays free of remote image origins
   - `MobileWebServerService` for serving bundled mobile-web assets
   - `MonitorWindowRegistry` for monitor snapshot fan-out across desktop windows
   - `HistoryMigrationCoordinator` for the startup history upgrade and its progress overlay
@@ -88,6 +91,8 @@ GyShell/
 - Owns the Settings → Model editors (`components/Settings`: `ModelCard`, `ModelEditor`, `ModelReasoningEditor`, `ModelRequestParametersEditor`, `ModelProfileCards`) and the chat effort switch; model settings are sent to the backend as single `settings:changeModels` changes.
 - Owns the Monitor overview and full-panel detail view (`components/Monitor/MonitorDetailView.tsx`).
 - Owns Classic and Block terminal presentation over one retained xterm runtime; see [Terminal Views and History](./terminal-views.md) for renderer and persistence contracts.
+- Owns chat links and images: reply links and images are classified by `@gyshell/shared` `chatLinks` and resolved against the chat's terminals when used (`chatFileTarget`). File links open per **Open Files With** (`lib/fileOpenAction.ts`: GyShell's editor at the linked line, or the OS default app); terminal images and web images (per **Web Images in Chat**) are shown from `ChatMediaStore` blobs, with a lightbox to copy or save them.
+- Owns chat Find: matches are found in the visible text runs of the rendered transcript (`components/Chat/chatFindRanges.ts`), highlighted one by one, and revealed by scrolling only to the match.
 - Owns chat cites: right-clicking selected transcript text (or a link inside it) offers **Cite**, which reads the selection as displayed (`lib/chatCite.ts`: the transcript and each row are marked with where their text comes from) and inserts a cite badge into that panel's composer where its caret last was. A rollback re-edit loads the full message first, so its cites come back whole.
 - Owns terminal cites: text selected in a terminal tab (**Cite**), one command with its output (**Cite Command**), or several (**Cite All Commands**) (`lib/terminalCite.ts`, `components/Terminal/terminalCommandCite.ts`, the Block view's block range). The Classic view offers Cite for its selection (the context menu, Shift+right-click when "right click pastes" is on, and a bar under a finished selection) and Cite Command on a command's gutter mark. In the Block view a block is picked whole: a click opens it, a drag across blocks selects them, and only an open block's output (or the details pane) is text to select; right-clicking offers Cite for selected text, Cite Command for one block, Cite All Commands for the selected blocks. A cite from a terminal goes to the chat composer of this window used last that can take it (`lib/chatComposerTargets.ts`).
 - Owns the menus: every context menu and button menu is `components/Common/FloatingContextMenu.tsx` (icons, shortcut hints, details, checked rows, section labels, danger rows; full keyboard support; only the rows offered now are shown, never greyed out), and every menu-like surface shares one style (`styles/components/menu.scss`, `--menu-shadow`). There are no native Electron context menus.
@@ -113,12 +118,14 @@ GyShell/
 - Main controller:
   - `useMobileController`
 - Includes the Sessions, Terminals, and Settings tabs; Skills, Tools, and Agent Setting Profiles are Settings sub-pages, and the composer carries the model profile and effort selects.
+- Replies show images from terminals (through the gateway's `filesystem:*` reads) and from the web (on tap), and a tapped file link copies its path.
 - Supports access-token-aware gateway connection and gateway RPC access for tools, skills, terminals, model profiles and efforts, and settings.
 
 ### `packages/shared`
 
 - Shared cross-surface models and utilities.
 - Includes shared theme definitions, terminal connection capability models, Activity snapshots, session boundaries, and transient connection status used across backend, desktop UI, and packaging flows.
+- Includes `chatLinks` (what a reply's Markdown link or image destination points at: a web page, a file on the local machine, or a file on a terminal tab written `@terminal(<id>):/path`) and `chatFileTarget` (the terminal tab and absolute path a file link resolves to), shared by the desktop and mobile-web.
 - Includes `chatCites`, the cite mention token `[MENTION_CITE:#<pair>#]`: the origin (a chat source: `user`, `assistant`, `reasoning`, `activity`, `mixed`; or, as canonical JSON, a terminal selection `terminal` or a `command` with its tab and command) and exact text of a cite in the opaque pair encoding, so a cite travels in message text like any mention; it also flattens cites for titles and previews, renders them as Markdown quotes (with their source, and quoted mention labels made inert) for exports and for mobile drafts restored by a rollback, and keeps bounded previews (backend history and the desktop's pruned rows) from showing a cut token.
 - Includes the model vocabulary every surface reads (`modelEndpoints`, `modelReasoning`, `modelProfiles`, `modelRoles`, `modelRequestParameters`, `modelApiKey`, and `modelSettingsChange`, the one shape of a model settings change) and `chatSessionActivity`, the chat recency rule shared by backend, desktop, mobile-web, and TUI.
 

@@ -87,6 +87,8 @@ The bottom bar has three tabs: `Sessions`, `Terminals`, and `Settings`.
   - Send prompt (with images), stop run
   - Reply permission asks
   - Roll back to a previous message, or branch from it
+  - See images in replies (images from your terminals load on their own; web images load when you tap them); tap a file link to copy its path
+  - Cites made on the desktop read as short quotations
   - Pick the model profile and its effort next to the composer (the effort select appears when the profile's global model is a reasoning model; for a Composable profile it sets the global model's effort; both selects stay locked while the session runs)
 - `Terminals`
   - Create local terminal tab
@@ -213,6 +215,8 @@ ws://192.168.1.8:17888
   - 发送消息（可附带图片）、停止运行
   - 回复权限询问
   - 回滚到历史消息，或从该消息分叉
+  - 查看回复中的图片（终端中的图片自动加载，网络图片点击后加载）；点击文件链接会复制其路径
+  - 在桌面端添加的引用显示为简短的引文
   - 在输入框旁选择模型配置及其强度（配置的全局模型是推理模型时才显示强度选择；组合配置设置的是全局模型的强度；会话运行期间两个选择都会锁定）
 - `Terminals`
   - 新建本地 terminal tab

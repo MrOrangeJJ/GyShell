@@ -10,13 +10,13 @@
 [![Shell](https://img.shields.io/badge/Shell-Zsh%20%7C%20Bash%20%7C%20PowerShell-orange)](#key-capabilities)
 
 English README | [中文 README](./README.zh-CN.md)  
-Latest release notes: [`changelogs/v3.0.0.md`](./changelogs/v3.0.0.md)
+Latest release notes: [`changelogs/v3.1.0.md`](./changelogs/v3.1.0.md)
 
 > [!IMPORTANT]
-> 🚀 **v3.0.0 headline feature: a new model layer.** Choose **OpenAI Chat Completions**, **OpenAI Responses**, or **Anthropic Messages** for each model, with built-in **DeepSeek, Kimi, GLM, and OpenRouter** reasoning dialects. Every model offers its own reasoning levels, from **Off** to **Max**, and you switch the effort right from the chat.
+> 🚀 **v3.1.0 headline feature: Cite.** Select text in the chat or in a terminal and choose **Cite**, or cite whole commands with their output. Each cite becomes a quotation badge in the message you are writing, and the Agent receives the exact text, along with which terminal tab it came from and how the command ended.
 
 > [!TIP]
-> **Try it:** open **Settings → Model**, edit a model, and turn on **Reasoning Model**. Then use the **effort switch** next to the profile selector under the chat input. The first launch of v3.0.0 upgrades your history and settings once, with backups; see the upgrade note below. **[Read the v3.0.0 release notes ->](./changelogs/v3.0.0.md)**
+> **Try it:** select part of a reply, right-click, and choose **Cite**. In a terminal, select some output and click the **Cite** bar that appears below it; in the Block view, drag across several commands and choose **Cite All Commands**. Updating from v2.x or earlier? Read the v3.0.0 upgrade note below. **[Read the v3.1.0 release notes ->](./changelogs/v3.1.0.md)**
 
 If you have any suggestions or questions, please feel free to submit them in [GitHub Discussions](https://github.com/MrOrangeJJ/GyShell/discussions).
 
@@ -29,7 +29,7 @@ Usage guides:
 > **Active Development**: GyShell evolves quickly. If a version introduces history compatibility breaks, it will be called out explicitly in release notes.
 
 > [!CAUTION]
-> **v3.0.0 upgrade note**: the first launch upgrades your conversation history and model settings once and shows the progress in the window (a 2.2 GB history takes about 46 seconds). GyShell keeps `gyshell-history.sqlite.backup-v1-….sqlite3` and `gyshell-backend-settings.backup-….json` next to the originals. The upgrade is one-way: keep these backups if you might go back to an older version. Profile efforts start at each model's default, and GyShell no longer sends a temperature of its own. See the [upgrade notes](./changelogs/v3.0.0.md#upgrade-notes).
+> **v3.0.0 upgrade note** (updating from v2.x or earlier; v3.1.0 adds no upgrade of its own): the first launch upgrades your conversation history and model settings once and shows the progress in the window (a 2.2 GB history takes about 46 seconds). GyShell keeps `gyshell-history.sqlite.backup-v1-….sqlite3` and `gyshell-backend-settings.backup-….json` next to the originals. The upgrade is one-way: keep these backups if you might go back to an older version. Profile efforts start at each model's default, and GyShell no longer sends a temperature of its own. See the [upgrade notes](./changelogs/v3.0.0.md#upgrade-notes).
 
 > [!NOTE]
 > **v1.4.0 upgrade note**: the first launch after upgrading from a pre-1.4.0 version may briefly block while GyShell migrates legacy JSON history into SQLite and writes timestamped backup files.
@@ -62,6 +62,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **Detachable multi-window workspace**: peel panels into sub-windows and move tabs or whole panels across windows.
 - **Adaptive panel tab display**: keep full tab strips or switch to a compact selector for narrow panel headers.
 - **Reusable Agent setting profiles**: save and reapply complete operating profiles for models, tools, policies, memory, and workflow flags.
+- **Cite exactly what you mean**: quote part of a reply, terminal output, or whole commands into your message, and the Agent receives the exact text and where it came from.
 - **Cross-chat context handoff**: reference previous conversations from the composer with `Pass Chat` mentions instead of manually copying history.
 - **Integrated file management**: browse, edit, copy, and transfer files across local and SSH sessions without leaving the workspace.
 - **Live resource visibility**: inspect CPU, memory, disks, network, processes, sockets, and GPU from local or SSH sessions.
@@ -80,19 +81,19 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **For multi-device and agent flow**: desktop + command CLI + mobile-web with shared gateway semantics.
 - **For multimodal workflows**: text and image inputs can be combined in one execution turn.
 
-## v3.0.0 Key Highlights
+## v3.1.0 Key Highlights
 
-- 🚀 **A new model layer**: pick OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages per model. DeepSeek, Kimi, GLM, and OpenRouter reasoning dialects are chosen from the base URL. Responses and Anthropic keep their own reasoning and send it back only to the same model.
-- **Reasoning levels per model**: offer any of Off, Minimal, Low, Medium, High, Extra High, and Max, with the value sent for each, a default, and optional provider names such as "Ultra". A level a model lacks runs at the next higher level it offers (or, if there is none, the next lower one).
-- **Global and Composable profiles**: one model for every call, or a model and an effort for each of the Global, Action, Thinking, and Compaction roles.
-- **Effort switch in the chat**: next to the profile selector on the desktop, beside the profile select on the phone, and `gyll profile effort` on the command line.
-- **No hidden requests or defaults**: saving a model sends no test request, and GyShell sends no temperature of its own; set one in **Request Parameters** if you want it.
-- **Clearer Settings → Model**: one row per model with a reasoning ladder, profile cards of one size, and **Duplicate** for models. SSH connections can be duplicated too.
-- **Read-only Block view**: type in Classic; a running block streams its latest output in place, and output that waits for you offers **Switch to Classic to answer**.
-- **Copy and Branch on every finished answer**, a code-block copy button that works while streaming, and a chat list that moves only when you send a message or roll back.
-- **Redesigned Monitor detail view**: a full-panel view with sort, filter, and a resource switcher that fits any panel size; Linux process lists and full macOS process names.
-- **Safer data**: a visible, backed-up, verified, and resumable history upgrade, guarded rollback, branch, and delete, redacted exports, and one GyShell per data folder.
-- **Polish**: one themed scrollbar style everywhere, files open reliably from the file browser, and detached windows reload cleanly.
+- 🚀 **Cite from the chat**: right-click selected text in a reply, your own message, the reasoning, or agent activity and choose **Cite**. It goes into your message as a quotation badge, where your cursor was, and stays intact in drafts, the queue, rollbacks, and history.
+- 🚀 **Cite from the terminal**: in Classic, select output and click **Cite**, or right-click a command's mark to **Cite Command**. In the Block view, a drag selects whole blocks: **Cite Command** for one, **Cite All Commands** for several, Cmd/Ctrl+C to copy them. The Agent learns the tab and each command's outcome, and can read the full output of commands it ran.
+- **Clickable files and images in replies**: file links open at the right line in GyShell or in your default app (**Settings → General → Open Files With**; Cmd/Ctrl-click for the other), also on SSH tabs; right-click for Reveal in Finder, Show in Files Panel, or Copy Path. Images from your terminals show in the reply with copy and save; web images wait for a click by default (**Web Images in Chat**).
+- **Find in chat, match by match**: highlights every match, including inside links and mentions, and steps through them; long histories are searched in the background.
+- **Redesigned menus**: one design for every right-click and button menu, with icons, groups, and shortcuts; only the actions you can use are shown, and every menu works from the keyboard. GyShell's own menus replace the system Copy/Paste menu.
+- **Smoother terminal sharing**: Agent commands finish as soon as the prompt returns, even after someone answered a question or pressed Ctrl+C, and unsent text at the prompt no longer blocks the Agent.
+- **Requests identify as GyShell**: providers and remote MCP servers see `GyShell/3.1.0`, and every panel uses the slimmer Monitor-style scrollbar.
+
+### From v3.0.0
+
+- **A new model layer**: OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages per model, with DeepSeek, Kimi, GLM, and OpenRouter reasoning dialects, per-model reasoning levels from Off to Max, Global and Composable profiles, and an effort switch in the chat. See the [v3.0.0 release notes](./changelogs/v3.0.0.md).
 
 <p align="center">
   <img src="./demo_imgs/v3.0.0_live_block.png" width="100%" alt="A running Agent build streams its latest output inside its own block in the read-only Block view">
@@ -122,6 +123,8 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Background (nowait) commands automatically notify the agent on completion, so the agent can close the loop without polling.
 - Terminal-targeting agent tools report runtime status and refuse stale operations on disconnected tabs until reconnect succeeds.
 - Reference previous conversations with `Pass Chat` mentions; GyShell exports the selected chat as private local Markdown and tells the agent how to read it only when needed.
+- **Cite** selected chat text, terminal output, or whole commands (one or several) into a message as quotation badges; the Agent receives the exact text in a quoted block with its source, terminal tab, and command outcome, treated as context rather than instructions.
+- Replies link the files they mention and can show images: file links open at the right line in GyShell's editor or in the system's default app (also for files on SSH tabs), terminal images open in a viewer with copy and save, and web images load per **Web Images in Chat** (on click by default).
 - Classic or Seamless chat activity display, with compact multi-level tool disclosure and accurate warning/failure severity in Seamless mode.
 - Persistent memory injection via `memory.md`, scoped to the active Agent Setting profile when one is applied.
 - Multimodal user input pipeline (text + images) for models with **Accepts Images** on; if any model of the profile is text-only, the profile sends text only.
@@ -136,7 +139,8 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 
 - Shell support: Zsh, Bash, PowerShell.
 - **Two terminal views**: Classic keeps the native terminal, and the opt-in Block view shows each command as a read-only block with its exit status, duration, intent, and origin; typing happens in Classic. A running block streams its latest output in place, output that waits for input (such as an SSH password prompt) offers **Switch to Classic to answer**, and Command Draft works from either view.
-- Terminal scrollbars share the app's themed scrollbar style on macOS, Windows, and Linux.
+- Terminal scrollbars share the app's slim themed scrollbar style on macOS, Windows, and Linux.
+- Terminal right-click menu (Shift+right-click while **Right Click to Paste** is on) with Copy, Paste, Select All, and **Cite**; a **Cite** bar under a mouse selection; **Cite Command** on a command's mark; and in the Block view, drag across blocks to **Cite All Commands** or copy them.
 - Classic view command marks and a **Find command** navigator with search, an issues filter, and running/Agent/user markers.
 - **Save Terminal History** (on by default) keeps terminal output, activity, and Agent command records across app restarts, with a **Session Resumed** divider.
 - Older Windows PowerShell environments now use more reliable sidecar-based command completion tracking for local and SSH sessions.
@@ -155,7 +159,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **Integrated file browser panel**: browse, create, rename, delete, preview, sort, filter, and search files across local and SSH sessions.
 - **Cross-session file transfer** (copy/move) with real-time progress, cancellation, adaptive SFTP tuning, and direct routing for large single files between compatible Unix SSH hosts.
 - **Built-in file editor panel** for editing text files, plus inline preview of images (`png/jpg/gif/webp/bmp/ico/svg/avif`) and PDFs (with page navigation and zoom), all directly in the workspace.
-- **File row right-click menu** with Copy / Cut / Paste / Rename / Delete and **Copy Full Path(s)** to the system clipboard.
+- **File row right-click menu** with Open in GyShell / Open with Default App / Reveal in Finder, Copy / Cut / Rename / Delete, and **Copy Full Path(s)** to the system clipboard; double-clicking a file follows **Settings → General → Open Files With**.
 - **Paste conflict resolution**: choose between **Overwrite** and **Keep Both** (auto-numbered names) when pasting into a folder with same-named items.
 
 ### Workspace + Monitoring
@@ -171,7 +175,8 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Optionally keep the computer awake while any chat session is running, with the system-sleep block released automatically when runs finish.
 - Chat tabs show a running indicator while a session is busy, mirroring terminal tab runtime-state dots.
 - Choose `Auto`, `Expanded`, or `Select` panel tab display modes based on how much header space your workspace has.
-- `Ctrl/Cmd+F` opens a panel-local find bar in terminal, current chat, file browser, and file editor.
+- `Ctrl/Cmd+F` opens a panel-local find bar in terminal, current chat, file browser, and file editor; in a chat it highlights each match and steps through them one by one.
+- One menu design across the app: icons, grouped actions, shortcut hints, only the actions available right now, and full keyboard support.
 - Open a resource monitor panel for local and SSH terminals from the workspace rail.
 - Monitor panel surfaces CPU, memory, disk, network, process, socket, and GPU telemetry when available.
 - **Details** opens a full-panel view of processes, CPU cores, interfaces, sockets, storage, or GPUs with sort, filter, and a resource switcher that fits any panel size; capped lists say what they cover, such as "Busiest 16 by CPU". Process lists work on Linux hosts and show full process names on macOS.
@@ -196,6 +201,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Session list with search and status hints.
 - Pending approval badge with jump-to-blocked-session behavior, plus task-completion toasts.
 - Conversation rollback and branch-from-message controls from mobile.
+- Replies show images from your terminals and the web (web images on tap), and tapping a file link copies its path.
 - Swipe-to-delete session flow for faster mobile cleanup.
 - Read-only terminal output tails with unread indicators, local/saved-SSH terminal creation, and SSH reconnect.
 - Detailed turn event inspection from phone browser.
@@ -300,7 +306,7 @@ See:
 
 ## Read More
 
-- Release notes: [`changelogs/v3.0.0.md`](./changelogs/v3.0.0.md)
+- Release notes: [`changelogs/v3.1.0.md`](./changelogs/v3.1.0.md) (previous: [`changelogs/v3.0.0.md`](./changelogs/v3.0.0.md))
 - Terminal Classic and Block views: [`docs/terminal-views.md`](./docs/terminal-views.md)
 - `gyll` installation and usage: [`docs/cli-usage.md`](./docs/cli-usage.md)
 - Build matrix and packaging: `docs/build-commands.md`
