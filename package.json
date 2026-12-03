@@ -1,6 +1,6 @@
 {
   "name": "gyshell",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "GyShell - AI-Native Terminal App",
   "main": "./out/main/index.js",
   "author": "TUOTUO <tuotuo@gyshell.com>",
