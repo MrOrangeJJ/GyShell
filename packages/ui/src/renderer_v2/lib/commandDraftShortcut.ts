@@ -149,6 +149,21 @@ export function formatCommandDraftShortcut(
   return [...labels, parsed.key].join('+')
 }
 
+/**
+ * The keys of the shortcut for a menu hint (lib/menuShortcuts.ts formats them): `mod`, `ctrl`, `meta`, `alt`,
+ * `shift`, then the key. Null when the shortcut is disabled.
+ */
+export function commandDraftShortcutKeys(rawShortcut: string | null | undefined): string[] | null {
+  const parsed = parseShortcut(resolveCommandDraftShortcut(rawShortcut))
+  if (!parsed) {
+    return null
+  }
+  const modifiers = ['Mod', 'Ctrl', 'Meta', 'Alt', 'Shift']
+    .filter((item) => parsed.modifiers.has(item))
+    .map((item) => item.toLowerCase())
+  return [...modifiers, parsed.key]
+}
+
 export function captureCommandDraftShortcut(event: KeyboardEvent): string | null {
   if (event.key === 'Escape') {
     return ''

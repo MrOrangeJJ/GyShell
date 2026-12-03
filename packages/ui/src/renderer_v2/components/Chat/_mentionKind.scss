@@ -73,6 +73,16 @@
     font-family: inherit;
     font-weight: 600;
     text-transform: none;
+
+    // cited from a terminal tab: the terminal's color; a command reads as typed, in mono
+    &.is-terminal-cite {
+      --mention-badge-kind: var(--mention-kind-tab);
+      background: color-mix(in srgb, var(--mention-badge-kind) 13%, transparent);
+    }
+
+    &.is-command-cite {
+      font-family: var(--font-mono);
+    }
   }
 }
 

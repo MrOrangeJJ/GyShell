@@ -450,6 +450,8 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
         message={t.settings.profileChangeToGlobalMessage}
         confirmText={t.settings.profileChangeToGlobalConfirm}
         cancelText={t.common.cancel}
+        // the role models go: Enter keeps them
+        initialFocus="cancel"
         onCancel={() => setChangeToGlobalConfirm(null)}
         onConfirm={() => {
           const profile = store.settings?.models.profiles.find(

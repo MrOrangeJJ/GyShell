@@ -165,6 +165,13 @@ window.__cases = {
     return readChatCiteSelection(transcript());
   },
 
+  async selectionRunningPastTheTranscriptOverNoText() {
+    // a triple-click on the last reply's last paragraph ends the selection at the next selectable place after the
+    // transcript (the composer), with no text in between
+    select(textOf("output"), 0, document.getElementById("outside"), 0);
+    return readChatCiteSelection(transcript());
+  },
+
   async commandOutputIsActivity() {
     select(textOf("output"), 0, textOf("output"), textOf("output").length);
     return readChatCiteSelection(transcript());
@@ -265,8 +272,8 @@ window.__cases = {
       token,
       serialized: handle.getValue(),
       count: cites().length,
-      source: tag?.dataset.citeSource,
-      text: tag?.dataset.citeText,
+      source: parseChatCiteMentionToken(tag?.dataset.citeToken)?.source,
+      text: parseChatCiteMentionToken(tag?.dataset.citeToken)?.text,
       label: tag?.textContent,
     };
   },
@@ -414,6 +421,17 @@ check(
   },
 );
 
+check(
+  "selectionRunningPastTheTranscriptOverNoText",
+  "a selection that runs past the transcript over no text is cited (the last paragraph, multi-clicked)",
+  (v) => {
+    assertDeep(
+      v,
+      { source: "activity", text: "npm ERR! code ELIFECYCLE\nnpm ERR! errno 1" },
+      "cited from its row, its text only",
+    );
+  },
+);
 check("commandOutputIsActivity", "command output is cited as agent activity with its lines", (v) => {
   assertDeep(v, { source: "activity", text: "npm ERR! code ELIFECYCLE\nnpm ERR! errno 1" }, "activity cite");
 });

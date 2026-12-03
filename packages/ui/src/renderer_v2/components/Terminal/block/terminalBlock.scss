@@ -61,6 +61,9 @@ $block-transition: var(--terminal-view-transition) ease-out;
   overflow-y: auto;
   overscroll-behavior: contain;
   outline: none;
+  // Blocks are picked, not their chrome: only text to read (an open block's output and command, the latest output)
+  // opts back in, so a drag across blocks selects no stray text (counts, durations, status).
+  user-select: none;
 }
 
 .terminal-block-list {
@@ -329,6 +332,13 @@ $block-head-pad: 3px;
   font-variant-numeric: tabular-nums;
 }
 
+// A block not open in place is picked whole: a click opens it, a drag across blocks selects them. Its text is not
+// selected; an open block's output (and the details pane) is text to read and select.
+.terminal-block:not(.is-open) .terminal-block-output-text {
+  user-select: none;
+  cursor: pointer;
+}
+
 // A closed block is one button: hover tints all of it, any click opens it.
 .terminal-block:not(.is-inspected) {
   cursor: pointer;
@@ -343,6 +353,19 @@ $block-head-pad: 3px;
     > .terminal-block-head {
       background: color-mix(in srgb, var(--fg) 3%, var(--app-bg));
     }
+  }
+}
+
+// Blocks selected by a drag (or the one right-clicked): an accent wash and rule over the whole block, hovered or
+// not (after the hover tint above, which it outranks).
+.terminal-block.is-selected,
+.terminal-block.is-selected:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+
+  > .terminal-block-head {
+    background: color-mix(in srgb, var(--accent) 12%, var(--app-bg));
+    box-shadow: inset 2px 0 0 var(--accent);
   }
 }
 

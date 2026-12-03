@@ -14,6 +14,9 @@ import {
   Play,
   MoreVertical,
   GripVertical,
+  FileDown,
+  FileJson,
+  Hash,
 } from "lucide-react";
 import { observer } from "mobx-react-lite";
 import type { AppStore } from "../../stores/AppStore";
@@ -25,7 +28,6 @@ import { ConfirmDialog } from "../Common/ConfirmDialog";
 import { Select } from "../../platform/Select";
 import {
   reasoningLevelLabel,
-  type ChatCite,
   type ChatSearchHit,
   type ReasoningEffort,
 } from "@gyshell/shared";
@@ -33,9 +35,14 @@ import {
   FloatingContextMenu,
   type FloatingContextMenuItem,
 } from "../Common/FloatingContextMenu";
-import { copyTextToClipboard } from "../Common/useCopyFeedback";
 import { chatTranscriptOf, readChatCiteSelection } from "../../lib/chatCite";
+import {
+  noteChatComposerActive,
+  notifyChatComposerTargetsChanged,
+  registerChatComposerTarget,
+} from "../../lib/chatComposerTargets";
 import { ChatCiteContext, type ChatCiteActions } from "./chatCiteContext";
+import { buildChatPanelMenuItems, type PanelContextMenu } from "./chatPanelMenu";
 import {
   profileEffortControl,
   selectProfileEffort,
@@ -48,8 +55,6 @@ import { resolvePanelTabBarMode } from "../Layout/panelHeaderPresentation";
 import type { QueueItem } from "../../stores/ChatQueueStore";
 import { RichInput, type RichInputHandle } from "./RichInput";
 import { SeamlessOverlayCard } from "./ChatBanner";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
-import { isLinux, isWindows } from "../../platform/platform";
 import { resolveSeamlessOverlayMessages } from "./chatRenderModel";
 import {
   CHAT_PANEL_SESSION_TITLE_CHAR_LIMIT,
@@ -225,23 +230,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       index: number;
       navigation: number;
     } | null>(null);
-    const [exportMenuStyle, setExportMenuStyle] = useState<
-      React.CSSProperties | undefined
-    >(undefined);
     const exportMenuButtonRef = useRef<HTMLButtonElement>(null);
-    const exportMenuRef = useRef<HTMLDivElement>(null);
     const searchInputRef = useRef<HTMLInputElement | null>(null);
-    // the context menu of the transcript, with what was selected when it opened
-    const [transcriptMenu, setTranscriptMenu] = useState<{
-      anchor: { x: number; y: number };
-      selectionText: string;
-      cite: ChatCite | null;
-    } | null>(null);
+    // the panel's context menu, with what it acts on as it was when it opened
+    const [panelMenu, setPanelMenu] = useState<PanelContextMenu | null>(null);
     const t = store.i18n.t;
-    const contextMenuId = React.useMemo(
-      () => `chat-panel-${panelId}`,
-      [panelId],
-    );
     const panelRect = store.layout.getPanelRect(panelId);
     const tabBarMode = resolvePanelTabBarMode(
       "chat",
@@ -294,11 +287,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       allowed: t.common.allowed,
       denied: t.common.denied,
     };
-    const exportMenuPlatformClassName = React.useMemo(() => {
-      if (isWindows()) return "is-platform-windows";
-      if (isLinux()) return "is-platform-linux";
-      return "";
-    }, []);
 
     // Auto-resize input - removed as RichInput handles its own size via contentEditable
 
@@ -390,43 +378,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const runtimeActionCount =
       (shouldShowPrimary ? 1 : 0) + (shouldShowStop ? 1 : 0);
 
-    const computeExportMenuPosition = useCallback(() => {
-      const button = exportMenuButtonRef.current;
-      const menu = exportMenuRef.current;
-      if (!button || !menu) return;
-      const rect = button.getBoundingClientRect();
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 2,
-        preferredMaxHeight: 240,
-      });
-      setExportMenuStyle({
-        position: "fixed",
-        top: placement.top,
-        left: placement.left,
-        maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
-      });
-    }, []);
-
     const toggleExportMenu = (e: React.MouseEvent) => {
       e.stopPropagation();
-      if (showExportMenu) {
-        setShowExportMenu(false);
-        return;
-      }
-      setShowExportMenu(true);
+      setShowExportMenu((open) => !open);
     };
 
     const handleHistoryExport = async (mode: "simple" | "detailed") => {
@@ -435,23 +389,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         await window.gyshell.agent.exportHistory(activeSessionId, mode);
       } catch (error) {
         console.error("Failed to export history:", error);
-      } finally {
-        setShowExportMenu(false);
       }
     };
 
     const handleCopySessionId = async () => {
       const sessionId = activeSession?.id || activeSessionId;
-      if (!sessionId) {
-        setShowExportMenu(false);
-        return;
-      }
+      if (!sessionId) return;
       try {
         await navigator.clipboard.writeText(sessionId);
       } catch (error) {
         console.error("Failed to copy session ID:", error);
-      } finally {
-        setShowExportMenu(false);
       }
     };
 
@@ -624,35 +571,73 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       }),
       [],
     );
-    const closeTranscriptMenu = useCallback(() => setTranscriptMenu(null), []);
+    const closePanelMenu = useCallback(() => setPanelMenu(null), []);
     // the menu acts on the chat it was opened over: another chat shown in the panel closes it
     useEffect(() => {
-      setTranscriptMenu(null);
+      setPanelMenu(null);
     }, [activeSessionId]);
-    const copyLabel = t.fileOpen.copySelection;
-    const citeLabel = t.chat.cite;
-    const transcriptMenuItems = React.useMemo<FloatingContextMenuItem[]>(() => {
-      if (!transcriptMenu) return [];
-      const { selectionText, cite } = transcriptMenu;
-      return [
+
+    // Cites from elsewhere (a terminal tab) come to this composer when the user worked here last.
+    const inputDisabledRef = useRef(inputDisabled);
+    inputDisabledRef.current = inputDisabled;
+    useEffect(
+      () =>
+        registerChatComposerTarget({
+          panelId,
+          canCite: () => !inputDisabledRef.current,
+          insertCite: (cite) => richInputRef.current?.insertCite(cite) ?? false,
+        }),
+      [panelId],
+    );
+    useEffect(() => {
+      notifyChatComposerTargetsChanged();
+    }, [inputDisabled]);
+
+    const panelMenuItems = React.useMemo<FloatingContextMenuItem[]>(
+      () =>
+        panelMenu
+          ? buildChatPanelMenuItems(panelMenu, {
+              labels: { ...t.common.textEditing, cite: t.chat.cite },
+              canCite: !inputDisabled,
+              cite: citeActions.cite,
+              editor: () => richInputRef.current?.getEditorElement() ?? null,
+              attachImages: (files) => richInputRef.current?.attachImages(files),
+            })
+          : [],
+      [citeActions, inputDisabled, panelMenu, t],
+    );
+
+    const exportMenuItems = React.useMemo<FloatingContextMenuItem[]>(
+      () => [
         {
           kind: "action",
-          id: "copy-selection",
-          label: copyLabel,
-          disabled: !selectionText.trim(),
-          onSelect: () => void copyTextToClipboard(selectionText),
+          id: "export-simple",
+          label: t.chat.history.exportSimple,
+          icon: FileDown,
+          disabled: !activeSessionId,
+          onSelect: () => void handleHistoryExport("simple"),
         },
         {
           kind: "action",
-          id: "cite-selection",
-          label: citeLabel,
-          disabled: !cite || inputDisabled,
-          onSelect: () => {
-            if (cite) citeActions.cite(cite);
-          },
+          id: "export-detailed",
+          label: t.chat.history.exportDetailed,
+          icon: FileJson,
+          disabled: !activeSessionId,
+          onSelect: () => void handleHistoryExport("detailed"),
         },
-      ];
-    }, [citeActions, citeLabel, copyLabel, inputDisabled, transcriptMenu]);
+        { kind: "separator", id: "session-separator" },
+        {
+          kind: "action",
+          id: "copy-session-id",
+          label: t.chat.history.copySessionId,
+          icon: Hash,
+          disabled: !activeSessionId,
+          onSelect: () => void handleCopySessionId(),
+        },
+      ],
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- the handlers read the session of this render
+      [activeSessionId, t],
+    );
 
     const handleQueueEditRequest = (item: QueueItem) => {
       const currentDraft = richInputRef.current?.getDraft() || {
@@ -683,10 +668,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       setQueueEditTarget(null);
     };
 
-    useLayoutEffect(() => {
-      if (!showExportMenu) return;
-      computeExportMenuPosition();
-    }, [showExportMenu, computeExportMenuPosition]);
 
     useEffect(() => {
       if (!queueEditTarget) return;
@@ -699,11 +680,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       const panelEl = panelRef.current;
       if (!panelEl) return;
 
-      const getSelectionText = () => {
-        // In rich input mode, we just use window selection
-        return window.getSelection()?.toString() || "";
-      };
-
       const handleContextMenu = (event: MouseEvent) => {
         const target = event.target as HTMLElement | null;
         // Links in replies show their own menu. This native listener runs
@@ -715,93 +691,45 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           return;
         }
         event.preventDefault();
-        const selectionText = getSelectionText();
-        // the transcript's own menu: copy or cite what is selected
+        const selection = window.getSelection();
+        const selectionText = selection?.toString() || "";
+        const anchor = { x: event.clientX, y: event.clientY };
+        // the transcript: copy or cite what is selected
         const transcript = chatTranscriptOf(target);
         if (transcript) {
-          setTranscriptMenu({
-            anchor: { x: event.clientX, y: event.clientY },
+          setPanelMenu({
+            kind: "transcript",
+            anchor,
             selectionText,
             cite: readChatCiteSelection(transcript),
           });
           return;
         }
-        window.gyshell.ui.showContextMenu({
-          id: contextMenuId,
-          canCopy: selectionText.trim().length > 0,
-          canPaste: true,
-        });
-      };
-
-      const onContextMenuAction = (data: {
-        id: string;
-        action: "copy" | "paste";
-      }) => {
-        if (data.id !== contextMenuId) return;
-        if (data.action === "copy") {
-          const selectionText = getSelectionText();
-          if (selectionText) {
-            navigator.clipboard.writeText(selectionText).catch(() => {
-              // ignore
-            });
-          }
+        // the composer: edit its text (the selection is put back before each action)
+        const editor = richInputRef.current?.getEditorElement() ?? null;
+        if (editor && target && editor.contains(target)) {
+          const range =
+            selection && selection.rangeCount > 0 && editor.contains(selection.getRangeAt(0).commonAncestorContainer)
+              ? selection.getRangeAt(0).cloneRange()
+              : null;
+          // the composer's own selection only (Copy and Cut act on it); read from the selection, which keeps the
+          // composer's line breaks (a Range's text joins its lines)
+          setPanelMenu({
+            kind: "composer",
+            anchor,
+            selectionText: range ? selectionText : "",
+            range,
+          });
           return;
         }
-        if (data.action === "paste") {
-          navigator.clipboard
-            .readText()
-            .then((text) => {
-              if (text) {
-                // We don't have an easy way to insert into RichInput from here
-                // but RichInput handles Ctrl+V itself. This is for context menu.
-                // For now, we just append or ignore if not focused.
-              }
-            })
-            .catch(() => {
-              // ignore
-            });
-        }
+        setPanelMenu({ kind: "other", anchor, selectionText });
       };
 
       panelEl.addEventListener("contextmenu", handleContextMenu);
-      const removeContextMenuListener =
-        window.gyshell.ui.onContextMenuAction(onContextMenuAction);
       return () => {
         panelEl.removeEventListener("contextmenu", handleContextMenu);
-        removeContextMenuListener();
       };
-    }, [contextMenuId]);
-
-    useEffect(() => {
-      if (!showExportMenu) return;
-
-      const onDocMouseDown = (event: MouseEvent) => {
-        const target = event.target as Node;
-        if (exportMenuRef.current?.contains(target)) return;
-        if (exportMenuButtonRef.current?.contains(target)) return;
-        setShowExportMenu(false);
-      };
-
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          setShowExportMenu(false);
-        }
-      };
-
-      const onReflow = () => computeExportMenuPosition();
-
-      document.addEventListener("mousedown", onDocMouseDown);
-      document.addEventListener("keydown", onKeyDown);
-      window.addEventListener("resize", onReflow);
-      window.addEventListener("scroll", onReflow, true);
-
-      return () => {
-        document.removeEventListener("mousedown", onDocMouseDown);
-        document.removeEventListener("keydown", onKeyDown);
-        window.removeEventListener("resize", onReflow);
-        window.removeEventListener("scroll", onReflow, true);
-      };
-    }, [showExportMenu, computeExportMenuPosition]);
+    }, []);
 
     // Refresh on edits/completed turns, without launching a full history scan
     // for every streamed token. Keep the selected occurrence when still present.
@@ -939,6 +867,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
         }
 
         const target = event.target as HTMLElement | null;
+        // a press in a menu portaled out of the panel (React still routes it here) keeps the menu's focus, and a
+        // right-click leaves the focus to the context menu it opens
+        if (!event.currentTarget.contains(target) || event.button !== 0) {
+          return;
+        }
         if (!shouldFocusChatPanelRoot(target)) {
           return;
         }
@@ -951,6 +884,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     );
 
     const handlePanelFocusCapture = useCallback(() => {
+      noteChatComposerActive(panelId);
       if (store.layout.tree.focusedPanelId !== panelId) {
         store.layout.setFocusedPanel(panelId);
       }
@@ -1117,46 +1051,23 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           </div>
         )}
 
-        {showExportMenu &&
-          createPortal(
-            <div
-              ref={exportMenuRef}
-              className={
-                exportMenuPlatformClassName
-                  ? `win-select-menu chat-export-menu ${exportMenuPlatformClassName}`
-                  : "win-select-menu chat-export-menu"
-              }
-              role="menu"
-              style={exportMenuStyle}
-            >
-              <button
-                type="button"
-                className="win-select-option"
-                role="menuitem"
-                onClick={() => handleHistoryExport("simple")}
-              >
-                {t.chat.history.exportSimple}
-              </button>
-              <button
-                type="button"
-                className="win-select-option"
-                role="menuitem"
-                onClick={() => handleHistoryExport("detailed")}
-              >
-                {t.chat.history.exportDetailed}
-              </button>
-              <button
-                type="button"
-                className="win-select-option"
-                role="menuitem"
-                onClick={handleCopySessionId}
-                disabled={!activeSessionId}
-              >
-                {t.chat.history.copySessionId}
-              </button>
-            </div>,
-            document.body,
-          )}
+        {showExportMenu ? (
+          <FloatingContextMenu
+            anchor={{
+              rect: exportMenuButtonRef.current?.getBoundingClientRect() ?? {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+              },
+              align: "end",
+            }}
+            items={exportMenuItems}
+            triggerRef={exportMenuButtonRef}
+            ariaLabel={t.chat.history.exportMenuTitle}
+            onClose={() => setShowExportMenu(false)}
+          />
+        ) : null}
 
         {showHistory && (
           <ChatHistoryPanel
@@ -1182,6 +1093,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           message={t.chat.queue.editConfirmMessage}
           confirmText={t.chat.queue.editConfirm}
           cancelText={t.chat.queue.editCancel}
+          // continuing replaces the draft: Enter keeps it
+          initialFocus="cancel"
           onCancel={() => setQueueEditTarget(null)}
           onConfirm={handleQueueEditConfirm}
         />
@@ -1224,13 +1137,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           />
         </ChatCiteContext.Provider>
 
-        {transcriptMenu && (
+        {panelMenu && panelMenuItems.length > 0 ? (
           <FloatingContextMenu
-            anchor={transcriptMenu.anchor}
-            items={transcriptMenuItems}
-            onClose={closeTranscriptMenu}
+            anchor={panelMenu.anchor}
+            items={panelMenuItems}
+            onClose={closePanelMenu}
           />
-        )}
+        ) : null}
 
         {store.chatDisplayMode === "seamless" &&
           (() => {

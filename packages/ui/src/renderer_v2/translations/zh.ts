@@ -1,5 +1,11 @@
 export const zh = {
   common: {
+    textEditing: {
+      cut: "剪切",
+      copy: "复制",
+      paste: "粘贴",
+      selectAll: "全选",
+    },
     back: "返回",
     cancel: "取消",
     allow: "允许",
@@ -387,7 +393,7 @@ export const zh = {
       copyOnSelect:
         "开启后，在终端中用鼠标选中文本会自动复制到剪贴板，无需手动按键。",
       rightClickToPaste:
-        "开启后，在终端点击鼠标右键会直接粘贴剪贴板内容。关闭时，右键会显示上下文菜单。",
+        "开启后，在终端点击鼠标右键会直接粘贴剪贴板内容；按住 Shift 右键仍会显示上下文菜单（复制、引用到对话）。关闭时，右键会显示上下文菜单。",
       commandDraftShortcut:
         "点击右侧快捷键字段后开始录制，用来设置在 terminal tab 中打开命令草稿悬浮窗的前端快捷键。录制时按 Esc 会直接禁用这个快捷键。",
       cursorStyle: "选择终端光标的视觉样式。",
@@ -485,6 +491,7 @@ export const zh = {
     newTab: "新标签页",
     searchPlaceholder: "在终端中查找...",
     commandDraftTitle: "命令草稿",
+    find: "在终端中查找",
     commandDraftPlaceholder: "描述这个标签页要生成的命令...",
     commandDraftSend: "生成",
     commandDraftShortcutHint: (shortcut: string) => `按 ${shortcut} 打开`,
@@ -492,6 +499,14 @@ export const zh = {
     commandDraftPending: "正在生成命令",
     commandDraftFailed: "生成失败",
     commandDraftNoProfile: "未选择配置",
+    contextMenu: {
+      copy: "复制",
+      paste: "粘贴",
+      selectAll: "全选",
+      cite: "引用",
+      citeCommand: "引用命令",
+      citeAllCommands: "引用全部命令",
+    },
     viewModes: {
       label: "终端视图",
       classic: "经典",
@@ -525,6 +540,7 @@ export const zh = {
       openBlock: "查看该命令输出",
       outputUnavailable: "对应输出边界已不在保留范围内",
       showInTerminal: "在实时终端中查看",
+      citeCommand: "在对话中引用命令",
       hiddenRows: (count: number) => `前面还有 ${count} 行`,
       hiddenRowsInTerminal: (count: number) => `前面还有 ${count} 行 · 在实时终端中查看`,
       outputRows: (count: number) => `${count} 行`,
@@ -686,6 +702,7 @@ export const zh = {
   fileEditor: {
     title: "文件编辑器",
     searchPlaceholder: "在文件中查找...",
+    find: "在文件中查找",
     emptyHint: "在文件面板中双击文件即可在此打开。",
     loadingPreview: "正在加载文件...",
     previewErrorFallback: "该文件暂不支持预览。",

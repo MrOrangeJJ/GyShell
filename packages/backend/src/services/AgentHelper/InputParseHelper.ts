@@ -2,10 +2,12 @@ import fs from "fs/promises";
 import {
   encodeOpaqueStringPair,
   extractPassChatMentionReferences,
+  chatCiteCommandTranscript,
   isValidTerminalRuntimeId,
   replaceChatCiteMentionTokens,
 } from "@gyshell/shared";
 import type {
+  ChatCite,
   ChatCiteSource,
   PassChatMentionReference,
 } from "@gyshell/shared";
@@ -42,14 +44,62 @@ const CITED_TEXT_SOURCE_NAMES: Readonly<Record<ChatCiteSource, string>> = {
   reasoning: "assistant_reasoning",
   activity: "agent_activity",
   mixed: "conversation",
+  terminal: "terminal_output",
+  command: "terminal_command",
+};
+
+/**
+ * Text quoted inside a `<cited_text>` block: end tags of the block are escaped (`<\/`) and start tags broken, so no
+ * block can end early or be faked, and protocol tags are made inert (neutralizeProtocolTags), so quoted output
+ * cannot pass for a user request.
+ */
+const quoteForCitedText = (value: string): string =>
+  neutralizeProtocolTags(
+    value
+      .replace(/<\/(\s*cited_text)/gi, "<\\/$1")
+      .replace(/<(\s*cited_text)/gi, "<\u200b$1"),
+  );
+
+/** An attribute value of a `<cited_text>` block: XML-escaped, on one line, its protocol tags inert. */
+const citedTextAttribute = (value: string): string =>
+  neutralizeProtocolTags(value)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\r?\n|\r/g, "&#10;");
+
+/** The `<cited_text>` block of one cite: where it comes from as attributes, its text as the body. */
+const citedTextBlock = (id: number, cite: ChatCite): string => {
+  const attributes: Array<[string, string]> = [
+    ["id", String(id)],
+    ["source", CITED_TEXT_SOURCE_NAMES[cite.source]],
+  ];
+  if (cite.terminal) {
+    attributes.push(["terminal", cite.terminal.title], ["terminal_id", cite.terminal.id]);
+  }
+  const command = cite.command;
+  if (command) {
+    if (command.status) attributes.push(["status", command.status]);
+    if (command.exitCode !== undefined) attributes.push(["exit_code", String(command.exitCode)]);
+    if (command.actor) attributes.push(["run_by", command.actor]);
+    if (command.commandId) attributes.push(["history_command_match_id", command.commandId]);
+  }
+  // a command block shows the command as typed after a prompt (continuation lines after `> `), then its output
+  const body = command
+    ? [chatCiteCommandTranscript(command.line), ...(cite.text ? [cite.text] : [])].join("\n")
+    : cite.text;
+  const attributeText = attributes
+    .map(([name, value]) => `${name}="${citedTextAttribute(value)}"`)
+    .join(" ");
+  return `<cited_text ${attributeText}>\n${quoteForCitedText(body)}\n</cited_text>`;
 };
 
 /**
  * The model's view of the cites in a request: each cite token becomes the label `[CITE:#n#]` (numbered in order of
  * appearance, set apart from adjacent words by a space) and its text is quoted, in a `<cited_text id="n">` block of
- * the returned details, under CITED_TEXT_TAG. Inside a cited text, end tags of the block are escaped (`<\/`) and start
- * tags broken, so no block can end early or be faked, and protocol tags are made inert (neutralizeProtocolTags), so
- * quoted output cannot pass for a user request. Text without a cite is returned unchanged with empty details.
+ * the returned details (citedTextBlock), under CITED_TEXT_TAG. Text without a cite is returned unchanged with empty
+ * details.
  */
 export const expandCitesForModel = (
   text: string,
@@ -61,16 +111,7 @@ export const expandCitesForModel = (
     text,
     (cite, token, offset) => {
       const id = blocks.length + 1;
-      // any end tag of the block (`</cited_text>`, `</ cited_text >`, `</CITED_TEXT\n>` ...) is escaped (`<\/`) and
-      // a start tag broken, so no block can end early or be faked; protocol tags quoted in it are made inert
-      const quoted = neutralizeProtocolTags(
-        cite.text
-          .replace(/<\/(\s*cited_text)/gi, "<\\/$1")
-          .replace(/<(\s*cited_text)/gi, "<\u200b$1"),
-      );
-      blocks.push(
-        `<cited_text id="${id}" source="${CITED_TEXT_SOURCE_NAMES[cite.source]}">\n${quoted}\n</cited_text>`,
-      );
+      blocks.push(citedTextBlock(id, cite));
       const end = offset + token.length;
       const spaceBefore =
         offset > 0 && offset !== previousEnd && /\S/.test(text[offset - 1]);

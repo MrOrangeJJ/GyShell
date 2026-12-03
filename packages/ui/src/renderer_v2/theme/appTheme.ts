@@ -77,6 +77,7 @@ export function applyAppThemeFromTerminalScheme(scheme: TerminalColorScheme): vo
     root.setProperty('--control-bg-hover', 'rgba(255, 255, 255, 0.09)')
     root.setProperty('--control-bg-active', 'rgba(255, 255, 255, 0.12)')
     root.setProperty('--shadow', '0 10px 30px rgba(0, 0, 0, 0.45)')
+    root.setProperty('--menu-shadow', '0 2px 6px rgba(0, 0, 0, 0.28), 0 14px 34px -6px rgba(0, 0, 0, 0.5)')
   } else {
     root.setProperty('--border', 'rgba(0, 0, 0, 0.10)')
     root.setProperty('--border-strong', 'rgba(0, 0, 0, 0.18)')
@@ -84,6 +85,7 @@ export function applyAppThemeFromTerminalScheme(scheme: TerminalColorScheme): vo
     root.setProperty('--control-bg-hover', 'rgba(0, 0, 0, 0.06)')
     root.setProperty('--control-bg-active', 'rgba(0, 0, 0, 0.09)')
     root.setProperty('--shadow', '0 10px 30px rgba(0, 0, 0, 0.18)')
+    root.setProperty('--menu-shadow', '0 1px 3px rgba(0, 0, 0, 0.1), 0 12px 30px -6px rgba(0, 0, 0, 0.2)')
   }
 
   // Keep danger/success mapped to terminal red/green

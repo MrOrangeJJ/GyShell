@@ -1,6 +1,16 @@
 import React from "react";
 import { observer } from "mobx-react-lite";
-import { Check, Copy, FileText, Folder } from "lucide-react";
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  FileText,
+  Folder,
+  FolderOpen,
+  Link,
+  PanelsTopLeft,
+  Quote,
+} from "lucide-react";
 import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -322,6 +332,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
               kind: "action",
               id: "copy-selection",
               label: t.fileOpen.copySelection,
+              icon: Copy,
               onSelect: () => void copyTextToClipboard(selection),
             },
             ...(cite && citeActions
@@ -330,6 +341,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
                     kind: "action" as const,
                     id: "cite-selection",
                     label: t.chat.cite,
+                    icon: Quote,
                     onSelect: () => citeActions.cite(cite),
                   },
                 ]
@@ -347,6 +359,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
               kind: "action",
               id: "open-link",
               label: t.fileOpen.openLink,
+              icon: ExternalLink,
               onSelect: () =>
                 void window.gyshell.system.openExternal(target.url),
             },
@@ -354,6 +367,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({
               kind: "action",
               id: "copy-link",
               label: t.fileOpen.copyLink,
+              icon: Link,
               onSelect: () => void copyTextToClipboard(target.url),
             },
           ],
@@ -439,6 +453,7 @@ const buildCopyPathItem = (
   kind: "action",
   id: "copy-path",
   label: store.i18n.t.fileOpen.copyPath,
+  icon: Link,
   onSelect: () => void copyTextToClipboard(path),
 });
 
@@ -472,6 +487,7 @@ const buildFileLinkMenuItems = (
       label: resolution.isDirectory
         ? t.fileOpen.showInFilesPanel
         : t.fileOpen.openInGyShell,
+      icon: resolution.isDirectory ? PanelsTopLeft : FileText,
       onSelect: () =>
         void openFileTargetWithFeedback(store, target, { mode: "internal" }),
     },
@@ -482,6 +498,7 @@ const buildFileLinkMenuItems = (
       kind: "action",
       id: "open-system",
       label: t.fileOpen.openWithDefaultApp,
+      icon: ExternalLink,
       onSelect: () =>
         void openFileTargetWithFeedback(store, target, { mode: "system" }),
     });
@@ -491,6 +508,7 @@ const buildFileLinkMenuItems = (
       kind: "action",
       id: "reveal-os",
       label: t.fileOpen[revealInFileManagerLabelKey()],
+      icon: FolderOpen,
       onSelect: () =>
         void store.revealFileInOS(target).then((outcome) => {
           if (!outcome.ok) window.alert(outcome.message);
@@ -502,6 +520,7 @@ const buildFileLinkMenuItems = (
       kind: "action",
       id: "reveal-panel",
       label: t.fileOpen.showInFilesPanel,
+      icon: PanelsTopLeft,
       onSelect: () => {
         const outcome = store.revealInFileSystemPanel(
           resolution.terminalId,

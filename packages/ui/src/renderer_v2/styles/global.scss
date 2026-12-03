@@ -17,12 +17,15 @@
   --accent-2: #7c5cff;
   --danger: #ff5c7a;
   --success: #2ecc71;
+  --warning: #f5c451;
 
   /* Controls */
   --control-bg: rgba(255, 255, 255, 0.06);
   --control-bg-hover: rgba(255, 255, 255, 0.09);
   --control-bg-active: rgba(255, 255, 255, 0.12);
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  /* Floating menus and dropdowns (components/menu.scss): a contact shadow plus a soft ambient one. */
+  --menu-shadow: 0 2px 6px rgba(0, 0, 0, 0.28), 0 14px 34px -6px rgba(0, 0, 0, 0.5);
 
   /* Scrollbars (components/scrollbar.scss): a transparent slot with a
      rounded thumb inset on every side. Derived from --fg, so they follow the
@@ -226,5 +229,6 @@ textarea {
 
 @import './components/scrollbar.scss';
 @import './components/select.scss';
+@import './components/menu.scss';
 @import './platforms/windows.scss';
 @import './platforms/linux.scss';

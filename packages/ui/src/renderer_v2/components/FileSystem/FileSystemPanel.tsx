@@ -1,17 +1,21 @@
 import React from "react";
-import { createPortal } from "react-dom";
 import {
   ArrowUp,
   ArrowUpDown,
   Check,
   Copy,
+  ExternalLink,
+  Eye,
   File,
   FileText,
   Folder,
+  FolderOpen,
   FolderPlus,
   GripVertical,
+  Link,
   MoreVertical,
   Pencil,
+  PencilLine,
   RefreshCw,
   Scissors,
   Trash2,
@@ -26,9 +30,11 @@ import type {
   TerminalTabModel,
 } from "../../stores/AppStore";
 import {
+  resolveFileOpenMode,
   revealInFileManagerLabelKey,
   type FileOpenMode,
 } from "../../lib/fileOpenAction";
+import { formatMenuShortcut } from "../../lib/menuShortcuts";
 import {
   FILESYSTEM_PANEL_DRAG_MIME,
   admitFileSystemPanelDragPayload,
@@ -39,17 +45,20 @@ import {
   hasNativeFileDragType,
 } from "../../lib/filesystemDragDrop";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuAnchor,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
 import { PanelFindBar } from "../Common/PanelFindBar";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
 import {
   resolveFilesystemToolbarMode,
   resolvePanelTabBarMode,
 } from "../Layout/panelHeaderPresentation";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
 import {
   DEFAULT_FILESYSTEM_SORT_MODE,
   filterFileSystemEntriesByHidden,
-  isFileSystemSortMode,
   isHiddenFileSystemEntry,
   sortFileSystemEntries,
   type FileSystemSortMode,
@@ -65,7 +74,6 @@ import {
   isFindShortcutEvent,
   splitTextForHighlights,
 } from "../../lib/textSearch";
-import { isLinux, isWindows } from "../../platform/platform";
 import "./filesystem.scss";
 
 interface FileSystemPanelProps {
@@ -114,9 +122,18 @@ interface InlinePathActionState {
   value: string;
 }
 
+type ToolbarMenuKind = "sort" | "more";
+
+interface ToolbarMenuState {
+  kind: ToolbarMenuKind;
+  /** Below the button that opened it. */
+  anchor: FloatingContextMenuAnchor;
+}
+
 interface FileContextMenuState {
-  anchorX: number;
-  anchorY: number;
+  /** Where the row was right-clicked. */
+  anchor: { x: number; y: number };
+  /** What the menu acts on: the selection, or the clicked row outside it. */
   entries: FileSystemEntry[];
 }
 
@@ -261,17 +278,10 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const [isSameMachineGateway, setSameMachineGateway] = React.useState<
       boolean | null
     >(null);
-    const [openToolbarMenu, setOpenToolbarMenu] = React.useState<
-      "sort" | "more" | null
-    >(null);
-    const [toolbarMenuStyle, setToolbarMenuStyle] = React.useState<
-      React.CSSProperties | undefined
-    >(undefined);
+    const [toolbarMenu, setToolbarMenu] =
+      React.useState<ToolbarMenuState | null>(null);
     const [fileContextMenu, setFileContextMenu] =
       React.useState<FileContextMenuState | null>(null);
-    const [fileContextMenuStyle, setFileContextMenuStyle] = React.useState<
-      React.CSSProperties | undefined
-    >(undefined);
     const pendingOverwriteRef = React.useRef<{
       clipboard: FileSystemClipboardState;
       targetTerminalId: string;
@@ -291,8 +301,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const inlineActionInputRef = React.useRef<HTMLInputElement | null>(null);
     const sortMenuButtonRef = React.useRef<HTMLButtonElement | null>(null);
     const moreMenuButtonRef = React.useRef<HTMLButtonElement | null>(null);
-    const toolbarMenuRef = React.useRef<HTMLDivElement | null>(null);
-    const fileContextMenuRef = React.useRef<HTMLDivElement | null>(null);
     const searchInputRef = React.useRef<HTMLInputElement | null>(null);
     const explorerRowRefs = React.useRef<Record<string, HTMLDivElement | null>>(
       {},
@@ -519,11 +527,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const activeState = activeTerminalId
       ? stateByTabId[activeTerminalId] || createInitialTabState()
       : createInitialTabState();
-    const menuPlatformClassName = React.useMemo(() => {
-      if (isWindows()) return "is-platform-windows";
-      if (isLinux()) return "is-platform-linux";
-      return "";
-    }, []);
     const sortedEntries = React.useMemo(
       () => sortFileSystemEntries(activeState.entries, sortMode),
       [activeState.entries, sortMode],
@@ -559,7 +562,9 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const singleSelectedEntry =
       selectedEntries.length === 1 ? selectedEntries[0] : null;
     const selectedCount = selectedEntries.length;
-    const sortOptions = React.useMemo(
+    const sortOptions = React.useMemo<
+      { value: FileSystemSortMode; label: string }[]
+    >(
       () => [
         { value: "name-asc", label: t.filesystem.sortNameAsc },
         { value: "name-desc", label: t.filesystem.sortNameDesc },
@@ -590,7 +595,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
       setOverwriteConfirmOpen(false);
       setOverwriteConfirmLoading(false);
       pendingOverwriteRef.current = null;
-      setOpenToolbarMenu(null);
+      setToolbarMenu(null);
       setFileContextMenu(null);
     }, [activeTerminalId]);
 
@@ -637,157 +642,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         block: "nearest",
       });
     }, [activeSearchEntry, activeTerminalId, updateTabState]);
-
-    const recomputeToolbarMenuPosition = React.useCallback(() => {
-      const trigger =
-        openToolbarMenu === "sort"
-          ? sortMenuButtonRef.current
-          : openToolbarMenu === "more"
-            ? moreMenuButtonRef.current
-            : null;
-      const menu = toolbarMenuRef.current;
-      if (!trigger || !menu) return;
-
-      const rect = trigger.getBoundingClientRect();
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 4,
-        preferredMaxHeight: 240,
-      });
-
-      setToolbarMenuStyle({
-        position: "fixed",
-        top: placement.top,
-        left: placement.left,
-        maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
-      });
-    }, [openToolbarMenu]);
-
-    React.useEffect(() => {
-      if (!openToolbarMenu) return;
-
-      const onMouseDown = (event: MouseEvent) => {
-        const target = event.target as Node | null;
-        if (!target) return;
-        if (toolbarMenuRef.current?.contains(target)) {
-          return;
-        }
-        if (
-          sortMenuButtonRef.current?.contains(target) ||
-          moreMenuButtonRef.current?.contains(target)
-        ) {
-          return;
-        }
-        setOpenToolbarMenu(null);
-      };
-
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          setOpenToolbarMenu(null);
-        }
-      };
-
-      const onReflow = () => {
-        recomputeToolbarMenuPosition();
-      };
-
-      window.addEventListener("mousedown", onMouseDown);
-      window.addEventListener("keydown", onKeyDown);
-      window.addEventListener("resize", onReflow);
-      window.addEventListener("scroll", onReflow, true);
-      return () => {
-        window.removeEventListener("mousedown", onMouseDown);
-        window.removeEventListener("keydown", onKeyDown);
-        window.removeEventListener("resize", onReflow);
-        window.removeEventListener("scroll", onReflow, true);
-      };
-    }, [openToolbarMenu, recomputeToolbarMenuPosition]);
-
-    React.useLayoutEffect(() => {
-      if (!openToolbarMenu) return;
-      recomputeToolbarMenuPosition();
-    }, [openToolbarMenu, recomputeToolbarMenuPosition]);
-
-    const recomputeFileContextMenuPosition = React.useCallback(() => {
-      const menu = fileContextMenuRef.current;
-      if (!fileContextMenu || !menu) return;
-
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: fileContextMenu.anchorX,
-          top: fileContextMenu.anchorY,
-          width: 0,
-          height: 0,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 4,
-        preferredMaxHeight: 280,
-      });
-
-      setFileContextMenuStyle({
-        position: "fixed",
-        top: placement.top,
-        left: placement.left,
-        maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
-      });
-    }, [fileContextMenu]);
-
-    React.useEffect(() => {
-      if (!fileContextMenu) return;
-
-      const onMouseDown = (event: MouseEvent) => {
-        const target = event.target as Node | null;
-        if (!target) return;
-        if (fileContextMenuRef.current?.contains(target)) {
-          return;
-        }
-        setFileContextMenu(null);
-      };
-
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          setFileContextMenu(null);
-        }
-      };
-
-      const onReflow = () => {
-        recomputeFileContextMenuPosition();
-      };
-
-      window.addEventListener("mousedown", onMouseDown);
-      window.addEventListener("keydown", onKeyDown);
-      window.addEventListener("resize", onReflow);
-      window.addEventListener("scroll", onReflow, true);
-      return () => {
-        window.removeEventListener("mousedown", onMouseDown);
-        window.removeEventListener("keydown", onKeyDown);
-        window.removeEventListener("resize", onReflow);
-        window.removeEventListener("scroll", onReflow, true);
-      };
-    }, [fileContextMenu, recomputeFileContextMenuPosition]);
-
-    React.useLayoutEffect(() => {
-      if (!fileContextMenu) return;
-      recomputeFileContextMenuPosition();
-    }, [fileContextMenu, recomputeFileContextMenuPosition]);
 
     const inlineActionSessionKey = React.useMemo(() => {
       if (!inlinePathAction) return null;
@@ -1053,10 +907,9 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
             statusMessage: null,
           }));
         }
-        setOpenToolbarMenu(null);
+        setToolbarMenu(null);
         setFileContextMenu({
-          anchorX: event.clientX,
-          anchorY: event.clientY,
+          anchor: { x: event.clientX, y: event.clientY },
           entries: menuEntries,
         });
       },
@@ -1068,29 +921,30 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
       ],
     );
 
-    const handleToolbarMenuToggle = React.useCallback(
-      (menu: "sort" | "more"): void => {
-        setOpenToolbarMenu((current) => (current === menu ? null : menu));
+    const closeFileContextMenu = React.useCallback((): void => {
+      setFileContextMenu(null);
+    }, []);
+
+    // A toolbar button opens its menu below it, lined up with its right edge (the
+    // buttons sit at the panel's right edge); pressing it again closes the menu.
+    const toggleToolbarMenu = React.useCallback(
+      (kind: ToolbarMenuKind, button: HTMLElement): void => {
+        const { left, top, width, height } = button.getBoundingClientRect();
+        setToolbarMenu((current) =>
+          current?.kind === kind
+            ? null
+            : {
+                kind,
+                anchor: { rect: { left, top, width, height }, align: "end" },
+              },
+        );
       },
       [],
     );
 
-    const handleSortMenuToggle = React.useCallback((): void => {
-      handleToolbarMenuToggle("sort");
-    }, [handleToolbarMenuToggle]);
-
-    const handleMoreMenuToggle = React.useCallback((): void => {
-      handleToolbarMenuToggle("more");
-    }, [handleToolbarMenuToggle]);
-
-    const handleSortMenuSelect = React.useCallback(
-      (nextValue: string): void => {
-        if (!isFileSystemSortMode(nextValue)) return;
-        setSortMode(nextValue);
-        setOpenToolbarMenu(null);
-      },
-      [],
-    );
+    const closeToolbarMenu = React.useCallback((): void => {
+      setToolbarMenu(null);
+    }, []);
 
     const handleToggleHiddenFiles = React.useCallback((): void => {
       if (!activeTerminalId) return;
@@ -1125,11 +979,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         };
       });
     }, [activeTerminalId, updateTabState]);
-
-    const handleHiddenFilesMenuToggle = React.useCallback((): void => {
-      handleToggleHiddenFiles();
-      setOpenToolbarMenu(null);
-    }, [handleToggleHiddenFiles]);
 
     const navigateDirectory = React.useCallback(
       (targetPath?: string): void => {
@@ -1848,7 +1697,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
       (event: React.KeyboardEvent<HTMLElement>): void => {
         // A row click focuses the panel; Enter on a toolbar or form control belongs to that control.
         if (event.key === "Enter" && event.target === event.currentTarget && singleSelectedEntry) {
-          if (fileContextMenu || openToolbarMenu || deleteConfirmOpen) return;
+          if (fileContextMenu || toolbarMenu || deleteConfirmOpen) return;
           event.preventDefault();
           if (!event.repeat) {
             openEntry(singleSelectedEntry, { invert: event.metaKey || event.ctrlKey });
@@ -1874,7 +1723,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         event.preventDefault();
         handlePasteClipboard();
       },
-      [clipboard, deleteConfirmOpen, fileContextMenu, handlePasteClipboard, openEntry, openToolbarMenu, singleSelectedEntry],
+      [clipboard, deleteConfirmOpen, fileContextMenu, handlePasteClipboard, openEntry, singleSelectedEntry, toolbarMenu],
     );
 
     const focusSearchInput = React.useCallback(() => {
@@ -2023,6 +1872,156 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
       return `${previewNames} ...`;
     }, [overwriteConfirmOpen]);
 
+    const isBusy = activeState.loading || activeState.busy;
+
+    const sortMenuItems = React.useMemo<FloatingContextMenuItem[]>(
+      () =>
+        sortOptions.map(
+          (option): FloatingContextMenuItem => ({
+            kind: "action",
+            id: `sort-${option.value}`,
+            label: option.label,
+            checked: option.value === sortMode,
+            radio: true,
+            onSelect: () => setSortMode(option.value),
+          }),
+        ),
+      [sortMode, sortOptions],
+    );
+
+    const moreMenuItems = React.useMemo<FloatingContextMenuItem[]>(
+      () => [
+        {
+          kind: "action",
+          id: "show-hidden-files",
+          label: t.filesystem.showHiddenFiles,
+          icon: Eye,
+          checked: activeState.showHiddenFiles,
+          onSelect: handleToggleHiddenFiles,
+        },
+      ],
+      [
+        activeState.showHiddenFiles,
+        handleToggleHiddenFiles,
+        t.filesystem.showHiddenFiles,
+      ],
+    );
+
+    // A row's menu: open and reveal (one entry) | clipboard and edit | delete.
+    const fileContextMenuItems = React.useMemo<FloatingContextMenuItem[]>(() => {
+      if (!fileContextMenu) return [];
+      const { entries } = fileContextMenu;
+      const items: FloatingContextMenuItem[] = [];
+      if (entries.length === 1) {
+        const [entry] = entries;
+        // Enter opens the selected entry (folders are listed here, files open the
+        // way the "Open Files With" setting says), Cmd/Ctrl+Enter the other way:
+        // see handlePanelKeyDown.
+        const enterMode: FileOpenMode = entry.isDirectory
+          ? "internal"
+          : resolveFileOpenMode({
+              path: entry.path,
+              size: entry.size,
+              action: store.fileOpenAction,
+            }).mode;
+        const openHint = (mode: FileOpenMode): string =>
+          mode === enterMode
+            ? formatMenuShortcut("enter")
+            : formatMenuShortcut("mod", "enter");
+        items.push({
+          kind: "action",
+          id: "open-internal",
+          label: t.fileOpen.openInGyShell,
+          icon: FileText,
+          hint: openHint("internal"),
+          onSelect: () => openEntry(entry, { mode: "internal" }),
+        });
+        // a remote folder cannot be handed to an app on this computer
+        if (isActiveTerminalLocal || !entry.isDirectory) {
+          items.push({
+            kind: "action",
+            id: "open-system",
+            label: t.fileOpen.openWithDefaultApp,
+            icon: ExternalLink,
+            hint: openHint("system"),
+            onSelect: () => openEntry(entry, { mode: "system" }),
+          });
+        }
+        if (isActiveTerminalLocal && isSameMachineGateway === true) {
+          items.push({
+            kind: "action",
+            id: "reveal-in-file-manager",
+            label: t.fileOpen[revealInFileManagerLabelKey()],
+            icon: FolderOpen,
+            onSelect: () => revealEntryInFileManager(entry),
+          });
+        }
+        items.push({ kind: "separator", id: "open-separator" });
+      }
+      const unavailable = isBusy || entries.length <= 0;
+      items.push(
+        {
+          kind: "action",
+          id: "copy",
+          label: t.filesystem.copyPath,
+          icon: Copy,
+          disabled: unavailable,
+          onSelect: () => setClipboardFromEntries(entries, "copy"),
+        },
+        {
+          kind: "action",
+          id: "cut",
+          label: t.filesystem.cutPath,
+          icon: Scissors,
+          disabled: unavailable,
+          onSelect: () => setClipboardFromEntries(entries, "move"),
+        },
+        {
+          kind: "action",
+          id: "rename",
+          label: t.filesystem.renamePath,
+          icon: PencilLine,
+          disabled: isBusy || entries.length !== 1,
+          onSelect: handleRename,
+        },
+        {
+          kind: "action",
+          id: "copy-full-path",
+          label:
+            entries.length > 1
+              ? t.filesystem.copyFullPaths
+              : t.filesystem.copyFullPath,
+          icon: Link,
+          disabled: unavailable,
+          onSelect: () => copyFullPathsToClipboard(entries),
+        },
+        { kind: "separator", id: "delete-separator" },
+        {
+          kind: "action",
+          id: "delete",
+          label: t.common.delete,
+          icon: Trash2,
+          danger: true,
+          disabled: unavailable,
+          onSelect: handleDelete,
+        },
+      );
+      return items;
+    }, [
+      copyFullPathsToClipboard,
+      fileContextMenu,
+      handleDelete,
+      handleRename,
+      isActiveTerminalLocal,
+      isBusy,
+      isSameMachineGateway,
+      openEntry,
+      revealEntryInFileManager,
+      setClipboardFromEntries,
+      store,
+      t,
+    ]);
+
     if (tabs.length === 0) {
       return (
         <div
@@ -2050,8 +2049,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         </div>
       );
     }
-
-    const isBusy = activeState.loading || activeState.busy;
 
     return (
       <div
@@ -2196,8 +2193,8 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
               title={t.common.showMore}
               aria-label={t.common.showMore}
               aria-haspopup="menu"
-              aria-expanded={openToolbarMenu === "more"}
-              onClick={handleMoreMenuToggle}
+              aria-expanded={toolbarMenu?.kind === "more"}
+              onClick={(event) => toggleToolbarMenu("more", event.currentTarget)}
               disabled={isBusy}
             >
               <MoreVertical size={14} strokeWidth={2} />
@@ -2327,8 +2324,8 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
               title={activeSortOption?.label || t.filesystem.sortNameAsc}
               aria-label={activeSortOption?.label || t.filesystem.sortNameAsc}
               aria-haspopup="menu"
-              aria-expanded={openToolbarMenu === "sort"}
-              onClick={handleSortMenuToggle}
+              aria-expanded={toolbarMenu?.kind === "sort"}
+              onClick={(event) => toggleToolbarMenu("sort", event.currentTarget)}
               disabled={isBusy || activeState.entries.length <= 1}
             >
               <ArrowUpDown size={14} strokeWidth={2} />
@@ -2357,209 +2354,34 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
             disableNavigation={filteredEntries.length <= 0}
           />
         ) : null}
-        {openToolbarMenu
-          ? createPortal(
-              <div
-                className={
-                  menuPlatformClassName
-                    ? `win-select-menu filesystem-toolbar-menu ${menuPlatformClassName}`
-                    : "win-select-menu filesystem-toolbar-menu"
-                }
-                role="menu"
-                ref={toolbarMenuRef}
-                style={toolbarMenuStyle}
-              >
-                {openToolbarMenu === "sort" ? (
-                  sortOptions.map((option) => {
-                    const isSelected = option.value === sortMode;
-                    return (
-                      <button
-                        key={option.value}
-                        className={
-                          isSelected
-                            ? "win-select-option filesystem-toolbar-menu-item is-selected"
-                            : "win-select-option filesystem-toolbar-menu-item"
-                        }
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={isSelected}
-                        onClick={() => handleSortMenuSelect(option.value)}
-                      >
-                        <span
-                          className={
-                            isSelected
-                              ? "filesystem-toolbar-menu-marker is-selected"
-                              : "filesystem-toolbar-menu-marker"
-                          }
-                          aria-hidden="true"
-                        >
-                          <span className="filesystem-toolbar-menu-dot" />
-                        </span>
-                        <span className="filesystem-toolbar-menu-label">
-                          {option.label}
-                        </span>
-                      </button>
-                    );
-                  })
-                ) : (
-                  <button
-                    className={
-                      activeState.showHiddenFiles
-                        ? "win-select-option filesystem-toolbar-menu-item is-selected"
-                        : "win-select-option filesystem-toolbar-menu-item"
-                    }
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={activeState.showHiddenFiles}
-                    onClick={handleHiddenFilesMenuToggle}
-                  >
-                    <span
-                      className={
-                        activeState.showHiddenFiles
-                          ? "filesystem-toolbar-menu-marker is-selected"
-                          : "filesystem-toolbar-menu-marker"
-                      }
-                      aria-hidden="true"
-                    >
-                      <span className="filesystem-toolbar-menu-dot" />
-                    </span>
-                    <span className="filesystem-toolbar-menu-label">
-                      {t.filesystem.showHiddenFiles}
-                    </span>
-                  </button>
-                )}
-              </div>,
-              document.body,
-            )
-          : null}
-        {fileContextMenu
-          ? createPortal(
-              <div
-                className={
-                  menuPlatformClassName
-                    ? `win-select-menu filesystem-context-menu ${menuPlatformClassName}`
-                    : "win-select-menu filesystem-context-menu"
-                }
-                role="menu"
-                ref={fileContextMenuRef}
-                style={fileContextMenuStyle}
-              >
-                {fileContextMenu.entries.length === 1 ? (
-                  <>
-                    <button
-                      className="win-select-option filesystem-context-menu-item"
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        const [entry] = fileContextMenu.entries;
-                        setFileContextMenu(null);
-                        openEntry(entry, { mode: "internal" });
-                      }}
-                    >
-                      {t.fileOpen.openInGyShell}
-                    </button>
-                    {isActiveTerminalLocal ||
-                    !fileContextMenu.entries[0].isDirectory ? (
-                      <button
-                        className="win-select-option filesystem-context-menu-item"
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          const [entry] = fileContextMenu.entries;
-                          setFileContextMenu(null);
-                          openEntry(entry, { mode: "system" });
-                        }}
-                      >
-                        {t.fileOpen.openWithDefaultApp}
-                      </button>
-                    ) : null}
-                    {isActiveTerminalLocal && isSameMachineGateway === true ? (
-                      <button
-                        className="win-select-option filesystem-context-menu-item"
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          const [entry] = fileContextMenu.entries;
-                          setFileContextMenu(null);
-                          revealEntryInFileManager(entry);
-                        }}
-                      >
-                        {t.fileOpen[revealInFileManagerLabelKey()]}
-                      </button>
-                    ) : null}
-                    <div className="filesystem-context-menu-separator" />
-                  </>
-                ) : null}
-                <button
-                  className="win-select-option filesystem-context-menu-item"
-                  type="button"
-                  role="menuitem"
-                  disabled={isBusy || fileContextMenu.entries.length <= 0}
-                  onClick={() => {
-                    const entries = fileContextMenu.entries;
-                    setFileContextMenu(null);
-                    setClipboardFromEntries(entries, "copy");
-                  }}
-                >
-                  {t.filesystem.copyPath}
-                </button>
-                <button
-                  className="win-select-option filesystem-context-menu-item"
-                  type="button"
-                  role="menuitem"
-                  disabled={isBusy || fileContextMenu.entries.length <= 0}
-                  onClick={() => {
-                    const entries = fileContextMenu.entries;
-                    setFileContextMenu(null);
-                    setClipboardFromEntries(entries, "move");
-                  }}
-                >
-                  {t.filesystem.cutPath}
-                </button>
-                <button
-                  className="win-select-option filesystem-context-menu-item"
-                  type="button"
-                  role="menuitem"
-                  disabled={isBusy || fileContextMenu.entries.length !== 1}
-                  onClick={() => {
-                    setFileContextMenu(null);
-                    handleRename();
-                  }}
-                >
-                  {t.filesystem.renamePath}
-                </button>
-                <button
-                  className="win-select-option filesystem-context-menu-item"
-                  type="button"
-                  role="menuitem"
-                  disabled={isBusy || fileContextMenu.entries.length <= 0}
-                  onClick={() => {
-                    const entries = fileContextMenu.entries;
-                    setFileContextMenu(null);
-                    copyFullPathsToClipboard(entries);
-                  }}
-                >
-                  {fileContextMenu.entries.length > 1
-                    ? t.filesystem.copyFullPaths
-                    : t.filesystem.copyFullPath}
-                </button>
-                <div className="filesystem-context-menu-separator" />
-                <button
-                  className="win-select-option filesystem-context-menu-item is-danger"
-                  type="button"
-                  role="menuitem"
-                  disabled={isBusy || fileContextMenu.entries.length <= 0}
-                  onClick={() => {
-                    setFileContextMenu(null);
-                    handleDelete();
-                  }}
-                >
-                  {t.common.delete}
-                </button>
-              </div>,
-              document.body,
-            )
-          : null}
+        {toolbarMenu ? (
+          <FloatingContextMenu
+            key={toolbarMenu.kind}
+            anchor={toolbarMenu.anchor}
+            items={toolbarMenu.kind === "sort" ? sortMenuItems : moreMenuItems}
+            onClose={closeToolbarMenu}
+            ariaLabel={
+              toolbarMenu.kind === "sort"
+                ? activeSortOption?.label
+                : t.common.showMore
+            }
+            triggerRef={
+              toolbarMenu.kind === "sort" ? sortMenuButtonRef : moreMenuButtonRef
+            }
+          />
+        ) : null}
+        {fileContextMenu ? (
+          <FloatingContextMenu
+            anchor={fileContextMenu.anchor}
+            items={fileContextMenuItems}
+            onClose={closeFileContextMenu}
+            ariaLabel={
+              fileContextMenu.entries.length === 1
+                ? fileContextMenu.entries[0].name
+                : undefined
+            }
+          />
+        ) : null}
 
         {inlinePathAction ? (
           <div className="filesystem-inline-action-bar">

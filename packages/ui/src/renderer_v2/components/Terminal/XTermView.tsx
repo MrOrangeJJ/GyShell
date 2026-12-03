@@ -118,10 +118,33 @@ import {
   resolveTerminalFontOptions,
 } from "./terminalFontOptions";
 import {
+  TERMINAL_FOOTER_HEIGHT_PX,
   TERMINAL_REVEAL_FLASH_MS,
   TERMINAL_VIEW_CHROME_STYLE,
 } from "./terminalViewChrome";
+import { TerminalSelectionCiteBar } from "./TerminalSelectionCiteBar";
 import "./terminalViewChrome.scss";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
+import { copyTextToClipboard } from "../Common/useCopyFeedback";
+import {
+  citeIntoChatComposer,
+  useChatComposerAvailable,
+} from "../../lib/chatComposerTargets";
+import { buildTerminalSelectionCite } from "../../lib/terminalCite";
+import {
+  resolveTerminalCommandCite,
+  resolveTerminalCommandText,
+  terminalCommandPreview,
+} from "./terminalCommandCite";
+import {
+  buildTerminalContextMenuItems,
+  type TerminalContextMenuLabels,
+  type TerminalContextMenuTarget,
+} from "./terminalContextMenu";
+import { chatCiteCommandTranscript } from "@gyshell/shared";
 
 const RUNTIME_RELEASE_DELAY = 4000; // ms
 const TERMINAL_WRITE_RECOVERY_DRAIN_TIMEOUT_MS = 10_000;
@@ -201,6 +224,9 @@ interface XTermViewProps {
   sessionTitleLookup?: (sessionId: string) => string | undefined;
   commandSessionTitleLookup?: (sessionId: string) => string | undefined;
   onTerminalViewModeChange?: (mode: TerminalViewMode) => void;
+  /** The tab's title (cites from this terminal name it). */
+  terminalTitle: string;
+  contextMenuLabels: TerminalContextMenuLabels;
 }
 
 interface TerminalRuntime {
@@ -209,7 +235,8 @@ interface TerminalRuntime {
   fit: FitAddon;
   searchAddon: SearchAddon;
   mountEl: HTMLDivElement;
-  contextMenuId: string;
+  /** Opens the panel's context menu (set by the view showing this runtime). */
+  contextMenuHandler?: (event: MouseEvent) => void;
   selectionHandler?: (selectionText: string) => void;
   settings?: TerminalSettings;
   uiOwnershipCheck?: () => boolean;
@@ -233,7 +260,6 @@ interface TerminalRuntime {
   ) => void;
   activityMarkerLayoutListener?: () => void;
   cleanupBackendData: () => void;
-  cleanupContextMenuListener: () => void;
   inputDispose: () => void;
   selectionDispose: () => void;
   removeDomListeners: () => void;
@@ -501,7 +527,6 @@ const disposeRuntime = (runtime: TerminalRuntime): void => {
   runtime.refitFrame = null;
   runtime.settleRefitFrame = null;
   runtime.cleanupBackendData();
-  runtime.cleanupContextMenuListener();
   runtime.inputDispose();
   runtime.selectionDispose();
   runtime.removeDomListeners();
@@ -587,7 +612,7 @@ const createRuntime = (
     fit,
     searchAddon,
     mountEl,
-    contextMenuId: `terminal-${config.id}`,
+    contextMenuHandler: undefined,
     selectionHandler: undefined,
     settings,
     uiOwnershipCheck: undefined,
@@ -605,7 +630,6 @@ const createRuntime = (
     activityMetadataListener: undefined,
     activityMarkerLayoutListener: undefined,
     cleanupBackendData: () => {},
-    cleanupContextMenuListener: () => {},
     inputDispose: () => {},
     selectionDispose: () => {},
     removeDomListeners: () => {},
@@ -711,7 +735,8 @@ const createRuntime = (
   };
 
   const handleContextMenu = (event: MouseEvent) => {
-    if (runtime.settings?.rightClickToPaste) {
+    // "Right click to paste" pastes; Shift+right-click still opens the menu (copy, cite).
+    if (runtime.settings?.rightClickToPaste && !event.shiftKey) {
       event.preventDefault();
       navigator.clipboard
         .readText()
@@ -724,58 +749,13 @@ const createRuntime = (
       return;
     }
     event.preventDefault();
-    const selectionText = term.getSelection();
-    window.gyshell.ui.showContextMenu({
-      id: runtime.contextMenuId,
-      canCopy: selectionText.trim().length > 0,
-      canPaste: true,
-    });
-  };
-
-  const onContextMenuAction = (data: {
-    id: string;
-    action: "copy" | "paste";
-  }) => {
-    if (data.id !== runtime.contextMenuId) return;
-    if (data.action === "copy") {
-      const selectionText = term.getSelection();
-      if (selectionText) {
-        navigator.clipboard.writeText(selectionText).catch(() => {
-          // ignore
-        });
-      }
-      return;
-    }
-    if (data.action === "paste") {
-      const selectionText = term.getSelection();
-      if (selectionText) {
-        navigator.clipboard
-          .writeText(selectionText)
-          .then(() => {
-            term.paste(selectionText);
-          })
-          .catch(() => {
-            term.paste(selectionText);
-          });
-        return;
-      }
-      navigator.clipboard
-        .readText()
-        .then((text) => {
-          if (text) term.paste(text);
-        })
-        .catch(() => {
-          // ignore
-        });
-    }
+    runtime.contextMenuHandler?.(event);
   };
 
   mountEl.addEventListener("paste", handlePaste);
   mountEl.addEventListener("dragover", handleDragOver, true);
   mountEl.addEventListener("drop", handleDrop, true);
   mountEl.addEventListener("contextmenu", handleContextMenu);
-  const removeContextMenuListener =
-    window.gyshell.ui.onContextMenuAction(onContextMenuAction);
 
   let lastBufferOffset = 0;
   let lastCommittedBufferOffset = 0;
@@ -1521,7 +1501,6 @@ const createRuntime = (
       outputConsumerAttached = false;
     }
   };
-  runtime.cleanupContextMenuListener = removeContextMenuListener;
   runtime.inputDispose = () => inputDisposable.dispose();
   runtime.selectionDispose = () => selectionDisposable.dispose();
   runtime.removeDomListeners = () => {
@@ -2387,6 +2366,131 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       };
     }, []);
 
+    // ---------------------------------------------------------------------------------------------------------
+    // Context menu (both views): the clipboard, and the one cite that fits what was right-clicked (text → Cite, a
+    // command → Cite Command, several blocks → Cite All Commands).
+
+    const [contextMenu, setContextMenu] = useState<{
+      anchor: { x: number; y: number };
+      target: TerminalContextMenuTarget;
+    } | null>(null);
+    const closeContextMenu = useCallback(() => setContextMenu(null), []);
+    const chatAvailable = useChatComposerAvailable();
+    const citeTab = { id: props.config.id, title: props.terminalTitle };
+
+    const commandPreviewOf = (activityId: string): string | undefined => {
+      const terminal = runtimeRef.current?.term;
+      const annotation = navigableAnnotations.find((entry) => entry.id === activityId);
+      return terminal && annotation
+        ? terminalCommandPreview(terminal, annotation)
+        : undefined;
+    };
+
+    // The runtime's right-click (outside "right click pastes") opens the Classic view's text menu.
+    const contextMenuHandlerRef = useRef<(event: MouseEvent) => void>();
+    contextMenuHandlerRef.current = (event: MouseEvent) =>
+      setContextMenu({
+        anchor: { x: event.clientX, y: event.clientY },
+        target: {
+          kind: "text",
+          selectionText: runtimeRef.current?.term.getSelection() || "",
+        },
+      });
+    useEffect(() => {
+      const runtime = runtimeRef.current;
+      if (!runtime) return undefined;
+      const handler = (event: MouseEvent) => contextMenuHandlerRef.current?.(event);
+      runtime.contextMenuHandler = handler;
+      return () => {
+        // the runtime may already be shown by another view: only this view's handler goes
+        if (runtime.contextMenuHandler === handler) runtime.contextMenuHandler = undefined;
+      };
+    }, [runtimeTerminal]);
+    // The menu belongs to one view of one shown terminal.
+    useEffect(() => {
+      setContextMenu(null);
+    }, [props.terminalViewMode, props.config.id, props.isActive]);
+
+    /** Cites commands, each with its output, one badge after another. */
+    const citeCommands = (activityIds: readonly string[]) => {
+      const terminal = runtimeRef.current?.term;
+      if (!terminal) return;
+      const cites = activityIds.flatMap((activityId) => {
+        const cite = resolveTerminalCommandCite(
+          terminal,
+          commandAnnotations,
+          activityId,
+          citeTab,
+        );
+        return cite ? [cite] : [];
+      });
+      if (cites.length > 0) citeIntoChatComposer(...cites);
+    };
+    const citeCommand = (activityId: string) => citeCommands([activityId]);
+    const citeSelection = (selectionText: string) => {
+      const cite = buildTerminalSelectionCite(citeTab, selectionText);
+      if (cite) citeIntoChatComposer(cite);
+    };
+    /** Blocks as text: each command after a prompt, then its output; blocks apart by a blank line. */
+    const copyCommands = (activityIds: readonly string[]) => {
+      const terminal = runtimeRef.current?.term;
+      if (!terminal) return;
+      const text = activityIds
+        .flatMap((activityId) => {
+          const block = resolveTerminalCommandText(terminal, commandAnnotations, activityId);
+          if (!block) return [];
+          return [
+            [
+              block.command ? chatCiteCommandTranscript(block.command) : "",
+              block.output.replace(/\s+$/, ""),
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          ];
+        })
+        .join("\n\n");
+      if (text) void copyTextToClipboard(text);
+    };
+
+    const contextMenuItems: FloatingContextMenuItem[] = contextMenu
+      ? (() => {
+          const { target } = contextMenu;
+          const selectionText =
+            target.kind === "text" || target.kind === "block-text"
+              ? target.selectionText
+              : "";
+          const activityIds =
+            target.kind === "blocks"
+              ? target.activityIds
+              : target.kind === "block" || target.kind === "command-mark"
+                ? [target.activityId]
+                : [];
+          return buildTerminalContextMenuItems(target, {
+            labels: props.contextMenuLabels,
+            chatAvailable,
+            actions: {
+              copy: () =>
+                selectionText
+                  ? void copyTextToClipboard(selectionText)
+                  : copyCommands(activityIds),
+              paste: () => {
+                const terminal = runtimeRef.current?.term;
+                void navigator.clipboard
+                  .readText()
+                  .then((text) => {
+                    if (text && terminal) terminal.paste(text);
+                    terminal?.focus();
+                  })
+                  .catch(() => undefined);
+              },
+              selectAll: () => runtimeRef.current?.term.selectAll(),
+              cite: () =>
+                selectionText ? citeSelection(selectionText) : citeCommands(activityIds),
+            },
+          });
+        })()
+      : [];
+
     // Connecting / disconnected state for either footer (Terminal or Block).
     const connectionStatusNode =
       props.runtimeState === "initializing" ? (
@@ -2481,6 +2585,33 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
               selectedId={selectedCommandId}
               labels={blockLabels}
               onInspect={inspectCommand}
+              onContextMenu={(id, event) => {
+                // the menu gives the keyboard back to the terminal, not to the mark
+                runtimeRef.current?.term.focus();
+                setContextMenu({
+                  anchor: { x: event.clientX, y: event.clientY },
+                  target: {
+                    kind: "command-mark",
+                    activityId: id,
+                    commandPreview: commandPreviewOf(id),
+                  },
+                });
+              }}
+            />
+          ) : null}
+          {runtimeTerminal ? (
+            <TerminalSelectionCiteBar
+              terminal={runtimeTerminal}
+              container={shellRef.current}
+              enabled={
+                chatAvailable &&
+                props.isActive !== false &&
+                props.terminalViewMode === "classic" &&
+                !contextMenu
+              }
+              bottomInset={TERMINAL_FOOTER_HEIGHT_PX}
+              label={props.contextMenuLabels.cite}
+              onCite={citeSelection}
             />
           ) : null}
           <TerminalConnectionStatusCard
@@ -2550,6 +2681,23 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
                 props.onTerminalViewModeChange ? switchViewHere : undefined
               }
               onRevealInTerminal={revealCommandInTerminal}
+              onCiteCommand={chatAvailable ? citeCommand : undefined}
+              onContextMenu={(request) =>
+                setContextMenu({
+                  anchor: request.anchor,
+                  target:
+                    request.kind === "text"
+                      ? { kind: "block-text", selectionText: request.selectionText }
+                      : request.activityIds.length === 1
+                        ? {
+                            kind: "block",
+                            activityId: request.activityIds[0],
+                            commandPreview: commandPreviewOf(request.activityIds[0]),
+                          }
+                        : { kind: "blocks", activityIds: request.activityIds },
+                })
+              }
+              onCopyCommands={copyCommands}
               sessionTitleLookup={props.sessionTitleLookup}
               commandSessionTitleLookup={props.commandSessionTitleLookup}
               footerStatus={connectionStatusNode}
@@ -2645,6 +2793,16 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
             setCommandDraftOpen(false);
           }}
         />
+        {contextMenu ? (
+          <FloatingContextMenu
+            anchor={contextMenu.anchor}
+            items={contextMenuItems}
+            onClose={closeContextMenu}
+            ariaLabel={props.terminalTitle}
+            // a click away only closes the menu: it does not also open a block or start a selection
+            outsidePressOnlyCloses
+          />
+        ) : null}
       </>
     );
   },

@@ -1,10 +1,10 @@
 import React from "react";
 import clsx from "clsx";
 import { observer } from "mobx-react-lite";
-import { AlertTriangle, Plus, X } from "lucide-react";
+import { AlertTriangle, Plus, Trash2, X } from "lucide-react";
 import type { AppStore } from "../../stores/AppStore";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
+import { FloatingContextMenu } from "../Common/FloatingContextMenu";
 
 interface AgentSettingRailControlsProps {
   store: AppStore;
@@ -14,6 +14,7 @@ const MAX_AGENT_SETTING_PROFILES = 5;
 
 interface ProfileMenuState {
   profileId: string;
+  slotNumber: number;
   x: number;
   y: number;
 }
@@ -26,12 +27,8 @@ type PendingAgentSettingAction =
 export const AgentSettingRailControls: React.FC<AgentSettingRailControlsProps> =
   observer(({ store }) => {
     const t = store.i18n.t;
-    const menuRef = React.useRef<HTMLDivElement | null>(null);
     const [profileMenu, setProfileMenu] =
       React.useState<ProfileMenuState | null>(null);
-    const [profileMenuStyle, setProfileMenuStyle] = React.useState<
-      React.CSSProperties | undefined
-    >(undefined);
     const [pendingAction, setPendingAction] =
       React.useState<PendingAgentSettingAction | null>(null);
     const [busy, setBusy] = React.useState(false);
@@ -39,67 +36,7 @@ export const AgentSettingRailControls: React.FC<AgentSettingRailControlsProps> =
     const canSave = profiles.length < MAX_AGENT_SETTING_PROFILES;
     const warnings = store.agentSettingWarnings;
 
-    const recomputeMenuStyle = React.useCallback(() => {
-      const menu = menuRef.current;
-      if (!profileMenu || !menu) return;
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: profileMenu.x,
-          top: profileMenu.y,
-          width: 0,
-          height: 0,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 2,
-        preferredMaxHeight: 160,
-      });
-      setProfileMenuStyle({
-        left: placement.left,
-        top: placement.top,
-        maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
-      });
-    }, [profileMenu]);
-
-    React.useEffect(() => {
-      if (!profileMenu) return;
-      const handlePointerDown = (event: MouseEvent) => {
-        const target = event.target as Node | null;
-        if (target && menuRef.current?.contains(target)) return;
-        setProfileMenu(null);
-      };
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          setProfileMenu(null);
-        }
-      };
-      window.addEventListener("mousedown", handlePointerDown);
-      window.addEventListener("keydown", handleKeyDown);
-      window.addEventListener("resize", recomputeMenuStyle);
-      window.addEventListener("scroll", recomputeMenuStyle, true);
-      return () => {
-        window.removeEventListener("mousedown", handlePointerDown);
-        window.removeEventListener("keydown", handleKeyDown);
-        window.removeEventListener("resize", recomputeMenuStyle);
-        window.removeEventListener("scroll", recomputeMenuStyle, true);
-      };
-    }, [profileMenu, recomputeMenuStyle]);
-
-    React.useEffect(() => {
-      if (!profileMenu) {
-        setProfileMenuStyle(undefined);
-      }
-    }, [profileMenu]);
-
-    React.useLayoutEffect(() => {
-      if (!profileMenu) return;
-      recomputeMenuStyle();
-    }, [profileMenu, recomputeMenuStyle]);
+    const closeProfileMenu = React.useCallback(() => setProfileMenu(null), []);
 
     const runBusyAction = React.useCallback(
       async (action: () => Promise<unknown>) => {
@@ -227,6 +164,7 @@ export const AgentSettingRailControls: React.FC<AgentSettingRailControlsProps> =
                 if (busy) return;
                 setProfileMenu({
                   profileId: profile.id,
+                  slotNumber: profile.slotNumber,
                   x: event.clientX,
                   y: event.clientY,
                 });
@@ -274,31 +212,25 @@ export const AgentSettingRailControls: React.FC<AgentSettingRailControlsProps> =
         ) : null}
 
         {profileMenu ? (
-          <div
-            ref={menuRef}
-            className="gyshell-layout-menu settings-agent-slot-menu"
-            style={
-              profileMenuStyle || {
-                left: profileMenu.x,
-                top: profileMenu.y,
-                visibility: "hidden",
-              }
-            }
-          >
-            <button
-              className="gyshell-layout-menu-item is-danger"
-              type="button"
-              onClick={() => {
-                setPendingAction({
-                  type: "delete",
-                  profileId: profileMenu.profileId,
-                });
-                setProfileMenu(null);
-              }}
-            >
-              {t.common.delete}
-            </button>
-          </div>
+          <FloatingContextMenu
+            anchor={{ x: profileMenu.x, y: profileMenu.y }}
+            ariaLabel={t.settings.agentSettingSlot(profileMenu.slotNumber)}
+            items={[
+              {
+                kind: "action",
+                id: "delete",
+                label: t.common.delete,
+                icon: Trash2,
+                danger: true,
+                onSelect: () =>
+                  setPendingAction({
+                    type: "delete",
+                    profileId: profileMenu.profileId,
+                  }),
+              },
+            ]}
+            onClose={closeProfileMenu}
+          />
         ) : null}
 
         {pendingDialog ? (

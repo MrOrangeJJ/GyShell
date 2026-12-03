@@ -5,7 +5,7 @@ import type { TerminalBlockLabels } from "./blockLabels";
 import { isBlockScrolledToBottom } from "./blockFollow";
 import { resolveBlockOutputWindow } from "./blockLayout";
 import { resolveBlockCommand, type BlockRange } from "./blockRange";
-import { BlockRevealButton } from "./BlockActions";
+import { BlockCiteButton, BlockRevealButton } from "./BlockActions";
 import { BlockMeta, BlockTranscriptHead } from "./BlockMeta";
 import { BlockFoldRow, BlockOutputRows } from "./BlockOutputRows";
 import type { TerminalCommandAnnotation } from "./terminalBlockModel";
@@ -25,6 +25,7 @@ export const BlockDetails: React.FC<{
   revision: number;
   onClose: () => void;
   onRevealInTerminal?: (activityId: string) => void;
+  onCite?: (activityId: string) => void;
 }> = ({
   terminal,
   annotation,
@@ -35,6 +36,7 @@ export const BlockDetails: React.FC<{
   revision,
   onClose,
   onRevealInTerminal,
+  onCite,
 }) => {
   const { activity } = annotation;
   const command = resolveBlockCommand(terminal, annotation) || "";
@@ -63,7 +65,11 @@ export const BlockDetails: React.FC<{
     ? () => onRevealInTerminal(annotation.id)
     : undefined;
   return (
-    <div className="terminal-block-details" aria-label={labels.details}>
+    <div
+      className="terminal-block-details"
+      aria-label={labels.details}
+      data-activity-id={annotation.id}
+    >
       <header className="terminal-block-details-head">
         <BlockMeta
           activity={activity}
@@ -71,6 +77,11 @@ export const BlockDetails: React.FC<{
           sessionTitle={sessionTitle}
         />
         <span className="terminal-block-actions">
+          <BlockCiteButton
+            activityId={annotation.id}
+            labels={labels}
+            onCite={onCite}
+          />
           <BlockRevealButton
             activityId={annotation.id}
             labels={labels}

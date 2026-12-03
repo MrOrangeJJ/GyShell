@@ -1,4 +1,5 @@
 import {
+  chatCiteOrigin,
   isChatCiteSource,
   normalizeChatCiteText,
   type ChatCite,
@@ -68,14 +69,41 @@ const selectsTextOf = (range: Range, row: Element): boolean => {
   return !part.collapsed && part.toString().trim().length > 0;
 };
 
+/**
+ * The range cut to the element, when what it covers outside the element is no text: a multi-click on a reply's last
+ * paragraph selects up to the next selectable place after the transcript (the composer), with nothing in between.
+ * Null when the range selects text outside the element, or misses it.
+ */
+const clampRangeTo = (range: Range, element: Element): Range | null => {
+  if (!range.intersectsNode(element)) return null;
+  const inner = document.createRange();
+  inner.selectNodeContents(element);
+  const clamped = range.cloneRange();
+  if (range.compareBoundaryPoints(Range.START_TO_START, inner) < 0) {
+    const outside = document.createRange();
+    outside.setStart(range.startContainer, range.startOffset);
+    outside.setEnd(inner.startContainer, inner.startOffset);
+    if (outside.toString().trim()) return null;
+    clamped.setStart(inner.startContainer, inner.startOffset);
+  }
+  if (range.compareBoundaryPoints(Range.END_TO_END, inner) > 0) {
+    const outside = document.createRange();
+    outside.setStart(inner.endContainer, inner.endOffset);
+    outside.setEnd(range.endContainer, range.endOffset);
+    if (outside.toString().trim()) return null;
+    clamped.setEnd(inner.endContainer, inner.endOffset);
+  }
+  return clamped;
+};
+
 /** The chat transcript an element is part of, if any. */
 export const chatTranscriptOf = (element: Element | null): Element | null =>
   element?.closest(`[${CHAT_TRANSCRIPT_ATTRIBUTE}]`) ?? null;
 
 /**
  * The cite of the current selection in `transcript` (the one whose menu is open: a cite comes from the chat it is
- * put into), or null when it cannot be cited: nothing (or only whitespace) is selected, the selection is not wholly
- * inside that transcript, or it touches no citable row.
+ * put into), or null when it cannot be cited: nothing (or only whitespace) is selected, the selection takes in text
+ * outside that transcript, or it touches no citable row.
  */
 export const readChatCiteSelection = (
   transcript: Element | null,
@@ -84,8 +112,12 @@ export const readChatCiteSelection = (
   if (!transcript || !selection || selection.rangeCount !== 1 || selection.isCollapsed) {
     return null;
   }
-  const range = selection.getRangeAt(0);
-  if (!transcript.contains(range.commonAncestorContainer)) return null;
+  // a selection running past the transcript over no text (a multi-click on the last paragraph) is cut to it
+  const selected = selection.getRangeAt(0);
+  const range = transcript.contains(selected.commonAncestorContainer)
+    ? selected
+    : clampRangeTo(selected, transcript);
+  if (!range) return null;
 
   const sources: ChatCiteSource[] = [];
   // a selection inside one row: that row (its ancestor); otherwise every row it touches
@@ -110,10 +142,24 @@ export const readChatCiteSelection = (
   return text ? { source, text } : null;
 };
 
-/** Tooltip of a cite badge: the cited text, shortened when very long. */
-export const chatCiteTooltip = (text: string): string => {
-  const chars = Array.from(text);
-  return chars.length > CHAT_CITE_TOOLTIP_CHAR_LIMIT
-    ? `${chars.slice(0, CHAT_CITE_TOOLTIP_CHAR_LIMIT).join("")}…`
-    : text;
+/**
+ * Tooltip of a cite badge: where a terminal cite comes from (`Local · $ npm test · exit 1`), then the cited text,
+ * shortened when very long.
+ */
+export const chatCiteTooltip = (cite: ChatCite): string => {
+  const chars = Array.from(cite.text);
+  const text =
+    chars.length > CHAT_CITE_TOOLTIP_CHAR_LIMIT
+      ? `${chars.slice(0, CHAT_CITE_TOOLTIP_CHAR_LIMIT).join("")}…`
+      : cite.text;
+  const origin = chatCiteOrigin(cite);
+  return origin ? (text ? `${origin}\n\n${text}` : origin) : text;
 };
+
+/** Modifier class of a cite badge: terminal and command cites wear the terminal's color (and a command, mono). */
+export const chatCiteBadgeClassName = (cite: ChatCite): string =>
+  cite.source === "command"
+    ? "is-terminal-cite is-command-cite"
+    : cite.source === "terminal"
+      ? "is-terminal-cite"
+      : "";

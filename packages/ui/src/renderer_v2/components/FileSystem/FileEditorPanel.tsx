@@ -1,8 +1,23 @@
 import React from "react";
-import { GripVertical, RefreshCw, Save } from "lucide-react";
+import {
+  ClipboardPaste,
+  Copy,
+  GripVertical,
+  RefreshCw,
+  Save,
+  Scissors,
+  Search,
+  TextSelect,
+} from "lucide-react";
 import { observer } from "mobx-react-lite";
 import type { AppStore } from "../../stores/AppStore";
 import { PanelFindBar } from "../Common/PanelFindBar";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
+import { copyTextToClipboard } from "../Common/useCopyFeedback";
+import { formatMenuShortcut } from "../../lib/menuShortcuts";
 import {
   cycleSearchIndex,
   findTextMatches,
@@ -19,24 +34,6 @@ interface FileEditorPanelProps {
   panelId: string;
   onLayoutHeaderContextMenu?: (event: React.MouseEvent<HTMLElement>) => void;
 }
-
-const replaceSelectionInTextarea = (
-  textarea: HTMLTextAreaElement,
-  text: string,
-  onNextValue: (nextValue: string) => void,
-): void => {
-  const selectionStart = textarea.selectionStart ?? 0;
-  const selectionEnd = textarea.selectionEnd ?? selectionStart;
-  const value = textarea.value || "";
-  const nextValue = `${value.slice(0, selectionStart)}${text}${value.slice(selectionEnd)}`;
-  onNextValue(nextValue);
-
-  const nextCursor = selectionStart + text.length;
-  queueMicrotask(() => {
-    textarea.focus();
-    textarea.setSelectionRange(nextCursor, nextCursor);
-  });
-};
 
 /**
  * Selects [start, end) and scrolls it into view: just enough ("nearest", for
@@ -86,10 +83,17 @@ export const FileEditorPanel: React.FC<FileEditorPanelProps> = observer(
     const isLayoutDragSource =
       store.layout.isDragging && store.layout.draggingPanelId === panelId;
     const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
-    const contextMenuId = React.useMemo(
-      () => `file-editor:${panelId}`,
-      [panelId],
-    );
+    // the editor's context menu, with the selection it acts on as it was when it opened
+    const [contextMenu, setContextMenu] = React.useState<{
+      anchor: { x: number; y: number };
+      start: number;
+      end: number;
+    } | null>(null);
+    const closeContextMenu = React.useCallback(() => setContextMenu(null), []);
+    // the menu acts on the text it was opened over: another file, or the editor leaving text mode, closes it
+    React.useEffect(() => {
+      setContextMenu(null);
+    }, [fileEditor.mode, fileEditor.filePath]);
     const searchInputRef = React.useRef<HTMLInputElement | null>(null);
     const [findOpen, setFindOpen] = React.useState(false);
     const [searchQuery, setSearchQuery] = React.useState("");
@@ -110,50 +114,6 @@ export const FileEditorPanel: React.FC<FileEditorPanelProps> = observer(
     );
     const activeSearchMatch =
       searchResultIndex >= 0 ? searchMatches[searchResultIndex] || null : null;
-
-    React.useEffect(() => {
-      const removeListener = window.gyshell.ui.onContextMenuAction(
-        (payload) => {
-          if (payload.id !== contextMenuId) return;
-          const textarea = textareaRef.current;
-          if (!textarea) return;
-
-          if (payload.action === "copy") {
-            const selectionStart = textarea.selectionStart ?? 0;
-            const selectionEnd = textarea.selectionEnd ?? selectionStart;
-            if (selectionEnd <= selectionStart) return;
-            const selectedText = textarea.value.slice(
-              selectionStart,
-              selectionEnd,
-            );
-            if (!selectedText) return;
-            navigator.clipboard.writeText(selectedText).catch(() => {
-              // ignore
-            });
-            return;
-          }
-
-          navigator.clipboard
-            .readText()
-            .then((clipboardText) => {
-              if (!clipboardText) return;
-              replaceSelectionInTextarea(
-                textarea,
-                clipboardText,
-                (nextValue) => {
-                  fileEditor.updateContent(nextValue);
-                },
-              );
-            })
-            .catch(() => {
-              // ignore
-            });
-        },
-      );
-      return () => {
-        removeListener();
-      };
-    }, [contextMenuId, fileEditor]);
 
     React.useEffect(() => {
       if (!normalizedSearchQuery) {
@@ -238,6 +198,84 @@ export const FileEditorPanel: React.FC<FileEditorPanelProps> = observer(
       },
       [normalizedSearchQuery, searchMatches.length],
     );
+
+    /** Runs an edit on the textarea with the selection the menu was opened on (the menu took the focus). */
+    const editAtMenuSelection =
+      (edit: (textarea: HTMLTextAreaElement, start: number, end: number) => void) => () => {
+        const textarea = textareaRef.current;
+        if (!textarea || !contextMenu) return;
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(contextMenu.start, contextMenu.end);
+        edit(textarea, contextMenu.start, contextMenu.end);
+      };
+    const contextMenuItems: FloatingContextMenuItem[] = contextMenu
+      ? (() => {
+          const hasSelection = contextMenu.end > contextMenu.start;
+          const readOnly = fileEditor.busy;
+          const selectedText = () =>
+            (textareaRef.current?.value || "").slice(contextMenu.start, contextMenu.end);
+          return [
+            {
+              kind: "action",
+              id: "cut",
+              label: t.common.textEditing.cut,
+              icon: Scissors,
+              hint: formatMenuShortcut("mod", "X"),
+              disabled: !hasSelection || readOnly,
+              // the editor's own commands: undoable, and the textarea's input event updates the file
+              onSelect: editAtMenuSelection(() => {
+                document.execCommand("cut");
+              }),
+            },
+            {
+              kind: "action",
+              id: "copy",
+              label: t.common.textEditing.copy,
+              icon: Copy,
+              hint: formatMenuShortcut("mod", "C"),
+              disabled: !hasSelection,
+              onSelect: editAtMenuSelection(() => void copyTextToClipboard(selectedText())),
+            },
+            {
+              kind: "action",
+              id: "paste",
+              label: t.common.textEditing.paste,
+              icon: ClipboardPaste,
+              hint: formatMenuShortcut("mod", "V"),
+              disabled: readOnly,
+              onSelect: editAtMenuSelection((textarea, start, end) => {
+                void navigator.clipboard
+                  .readText()
+                  .then((clipboardText) => {
+                    if (!clipboardText || !textarea.isConnected) return;
+                    // the clipboard read took a moment: paste over the selection the menu was opened on
+                    textarea.focus({ preventScroll: true });
+                    textarea.setSelectionRange(start, end);
+                    document.execCommand("insertText", false, clipboardText);
+                  })
+                  .catch(() => undefined);
+              }),
+            },
+            { kind: "separator", id: "select-separator" },
+            {
+              kind: "action",
+              id: "select-all",
+              label: t.common.textEditing.selectAll,
+              icon: TextSelect,
+              hint: formatMenuShortcut("mod", "A"),
+              onSelect: editAtMenuSelection((textarea) => textarea.select()),
+            },
+            {
+              kind: "action",
+              id: "find",
+              label: t.fileEditor.find,
+              icon: Search,
+              hint: formatMenuShortcut("mod", "F"),
+              onSelect: () => openFind(),
+            },
+          ];
+        })()
+      : [];
 
     const handlePanelKeyDownCapture = React.useCallback(
       (event: React.KeyboardEvent<HTMLElement>) => {
@@ -384,12 +422,10 @@ export const FileEditorPanel: React.FC<FileEditorPanelProps> = observer(
               onContextMenu={(event) => {
                 event.preventDefault();
                 const textarea = textareaRef.current;
-                const selectionStart = textarea?.selectionStart ?? 0;
-                const selectionEnd = textarea?.selectionEnd ?? selectionStart;
-                void window.gyshell.ui.showContextMenu({
-                  id: contextMenuId,
-                  canCopy: selectionEnd > selectionStart,
-                  canPaste: true,
+                setContextMenu({
+                  anchor: { x: event.clientX, y: event.clientY },
+                  start: textarea?.selectionStart ?? 0,
+                  end: textarea?.selectionEnd ?? textarea?.selectionStart ?? 0,
                 });
               }}
               onKeyDown={(event) => {
@@ -405,6 +441,13 @@ export const FileEditorPanel: React.FC<FileEditorPanelProps> = observer(
             />
           )}
         </div>
+        {contextMenu && fileEditor.mode === "text" ? (
+          <FloatingContextMenu
+            anchor={contextMenu.anchor}
+            items={contextMenuItems}
+            onClose={closeContextMenu}
+          />
+        ) : null}
       </div>
     );
   },

@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowUpRight, Check } from "lucide-react";
+import { ArrowUpRight, Check, MessageSquareQuote } from "lucide-react";
 import {
   copyTextToClipboard,
   useCopyFeedback,
@@ -74,6 +74,27 @@ export const CopyOutputIcon: React.FC = () => (
     <path d="M12 18h3.5" />
   </CopyGlyph>
 );
+
+/** Cites the block's command with its output into the chat (shown when a chat can take it). */
+export const BlockCiteButton: React.FC<{
+  activityId: string;
+  labels: TerminalBlockLabels;
+  onCite?: (activityId: string) => void;
+}> = ({ activityId, labels, onCite }) =>
+  onCite ? (
+    <button
+      type="button"
+      className="terminal-block-icon-btn"
+      title={labels.citeCommand}
+      aria-label={labels.citeCommand}
+      onClick={(event) => {
+        event.stopPropagation();
+        onCite(activityId);
+      }}
+    >
+      <MessageSquareQuote size={13} aria-hidden="true" />
+    </button>
+  ) : null;
 
 export const BlockRevealButton: React.FC<{
   activityId: string;

@@ -893,18 +893,6 @@ export interface GyShellAPI {
     ) => () => void;
   };
 
-  // UI
-  ui: {
-    showContextMenu: (payload: {
-      id: string;
-      canCopy: boolean;
-      canPaste: boolean;
-    }) => Promise<void>;
-    onContextMenuAction: (
-      callback: (data: { id: string; action: "copy" | "paste" }) => void,
-    ) => () => void;
-  };
-
   // Agent
   agent: {
     registerSession: (sessionId: string) => Promise<void>;
@@ -1475,19 +1463,6 @@ const api: GyShellAPI = {
       const handler = (_: IpcRendererEvent, data: any) => callback(data);
       ipcRenderer.on("monitor:snapshot", handler);
       return () => ipcRenderer.off("monitor:snapshot", handler);
-    },
-  },
-
-  ui: {
-    showContextMenu: (payload) =>
-      ipcRenderer.invoke("ui:showContextMenu", payload),
-    onContextMenuAction: (callback) => {
-      const handler = (
-        _: IpcRendererEvent,
-        data: { id: string; action: "copy" | "paste" },
-      ) => callback(data);
-      ipcRenderer.on("ui:contextMenuAction", handler);
-      return () => ipcRenderer.off("ui:contextMenuAction", handler);
     },
   },
 

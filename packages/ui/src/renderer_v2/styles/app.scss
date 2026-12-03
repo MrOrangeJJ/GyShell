@@ -147,62 +147,6 @@
   z-index: 24;
 }
 
-.gyshell-layout-menu {
-  position: fixed;
-  display: inline-flex;
-  flex-direction: column;
-  align-items: stretch;
-  width: max-content;
-  min-width: max-content;
-  max-width: min(420px, calc(100vw - 24px));
-  max-height: min(320px, calc(100vh - 24px));
-  border-radius: 2px;
-  border: 1px solid var(--border-strong);
-  background: var(--panel-bg);
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.46);
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 4px;
-  z-index: 80;
-}
-
-.gyshell-layout-menu-item {
-  display: flex;
-  align-items: center;
-  width: auto;
-  min-width: 0;
-  box-sizing: border-box;
-  min-height: 24px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  text-align: left;
-  padding: 3px 10px;
-  cursor: pointer;
-  border-radius: 1px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: none;
-  letter-spacing: 0;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-
-.gyshell-layout-menu-item:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--fg) 8%, transparent);
-}
-
-.gyshell-layout-menu-item.is-danger {
-  color: var(--danger);
-}
-
-.gyshell-layout-menu-item:disabled,
-.gyshell-layout-menu-item.is-disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
 .gyshell-layout-drop-actions {
   position: absolute;
   right: 16px;

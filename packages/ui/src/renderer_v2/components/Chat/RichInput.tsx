@@ -9,10 +9,9 @@ import { createPortal } from "react-dom";
 import { observer } from "mobx-react-lite";
 import { X } from "lucide-react";
 import {
-  chatCiteDisplayText,
+  chatCiteLabel,
   encodeChatCiteMentionToken,
   encodePassChatMentionToken,
-  isChatCiteSource,
   parseChatCiteMentionToken,
   parsePassChatMentionToken,
   readOpaqueNonBlankWellFormedString,
@@ -20,7 +19,7 @@ import {
   type ChatCite,
 } from "@gyshell/shared";
 import { AppStore } from "../../stores/AppStore";
-import { chatCiteTooltip } from "../../lib/chatCite";
+import { chatCiteBadgeClassName, chatCiteTooltip } from "../../lib/chatCite";
 import {
   createImagePreviewDataUrl,
   isRecognizedImageFile,
@@ -80,6 +79,10 @@ export interface RichInputHandle {
    * composer and puts the caret after the badge. False when the composer is disabled or the cite cannot be encoded.
    */
   insertCite: (cite: ChatCite) => boolean;
+  /** The editable element (the panel's context menu edits its text). */
+  getEditorElement: () => HTMLElement | null;
+  /** Attaches pasted images, like a keyboard paste of images (the panel's context menu pastes with it). */
+  attachImages: (files: File[]) => void;
 }
 
 interface RichInputProps {
@@ -97,7 +100,7 @@ type RichMentionItem =
       id?: string;
       preview?: string;
     }
-  | { type: "cite"; cite: ChatCite };
+  | { type: "cite"; cite: ChatCite; token: string };
 
 type SuggestionItem = Exclude<RichMentionItem, { type: "cite" }>;
 
@@ -234,25 +237,21 @@ const appendRestoredMentionToken = (
   const cite = parseChatCiteMentionToken(token);
   if (!cite) return false;
   const span = document.createElement("span");
-  span.className = getMentionTagClassName("cite");
+  span.className = `${getMentionTagClassName("cite")} ${chatCiteBadgeClassName(cite)}`;
   span.contentEditable = "false";
   span.dataset.type = "cite";
-  span.dataset.citeSource = cite.source;
-  span.dataset.citeText = cite.text;
-  span.textContent = truncateMentionDisplayText(chatCiteDisplayText(cite.text));
-  span.title = chatCiteTooltip(cite.text);
+  span.dataset.citeToken = token;
+  span.textContent = truncateMentionDisplayText(chatCiteLabel(cite));
+  span.title = chatCiteTooltip(cite);
   editor.appendChild(span);
   return true;
 };
 
-/** The cite a cite badge of the composer stands for, or undefined for any other element. */
-const readCiteTag = (element: HTMLElement): ChatCite | undefined => {
+/** The cite token a cite badge of the composer stands for (the whole cite), or undefined for any other element. */
+const readCiteTagToken = (element: HTMLElement): string | undefined => {
   if (element.dataset.type !== "cite") return undefined;
-  const source = element.dataset.citeSource;
-  const text = element.dataset.citeText;
-  return isChatCiteSource(source) && typeof text === "string" && text.trim()
-    ? { source, text }
-    : undefined;
+  const token = element.dataset.citeToken;
+  return token && parseChatCiteMentionToken(token) ? token : undefined;
 };
 
 const isCiteTag = (element: unknown): element is HTMLElement =>
@@ -278,6 +277,8 @@ export const RichInput = observer(
   forwardRef<RichInputHandle, RichInputProps>(
     ({ store, placeholder, onSend, onInput, disabled }, ref) => {
       const editorRef = useRef<HTMLDivElement>(null);
+      // the latest image attachment (the handle's attachImages runs it)
+      const attachLocalImagesRef = React.useRef<((files: File[]) => Promise<void>) | null>(null);
       const suggestionMenuRef = useRef<HTMLDivElement>(null);
       const suggestionItemRefs = useRef<Array<HTMLDivElement | null>>([]);
       const [showSuggestions, setShowSuggestions] = useState(false);
@@ -702,17 +703,14 @@ export const RichInput = observer(
       const buildMentionHtml = (item: RichMentionItem, uid: string): string => {
         if (item.type === "cite") {
           const citeAttributes = [
-            `class="${escapeHtml(getMentionTagClassName("cite"))}"`,
+            `class="${escapeHtml(`${getMentionTagClassName("cite")} ${chatCiteBadgeClassName(item.cite)}`)}"`,
             `contenteditable="false"`,
-            `title="${escapeHtml(chatCiteTooltip(item.cite.text))}"`,
+            `title="${escapeHtml(chatCiteTooltip(item.cite))}"`,
             `data-insert-id="${escapeHtml(uid)}"`,
             `data-type="cite"`,
-            `data-cite-source="${escapeHtml(item.cite.source)}"`,
-            `data-cite-text="${escapeHtml(item.cite.text)}"`,
+            `data-cite-token="${escapeHtml(item.token)}"`,
           ].join(" ");
-          const citeLabel = truncateMentionDisplayText(
-            chatCiteDisplayText(item.cite.text),
-          );
+          const citeLabel = truncateMentionDisplayText(chatCiteLabel(item.cite));
           return `<span ${citeAttributes}>${escapeHtml(citeLabel)}</span>${cursorMarker}`;
         }
         const fileName = getFileMentionDisplayName(item.name) || item.name;
@@ -916,12 +914,7 @@ export const RichInput = observer(
                   encodePassChatMentionToken(id, name || "Chat") ||
                   `@Pass Chat: ${name || "Chat"}`;
               } else if (type === "cite") {
-                const cite = readCiteTag(el);
-                if (cite) {
-                  result +=
-                    encodeChatCiteMentionToken(cite) ||
-                    chatCiteDisplayText(cite.text);
-                }
+                result += readCiteTagToken(el) ?? "";
               }
             } else if (el.tagName === "BR") {
               result += "\n";
@@ -976,11 +969,16 @@ export const RichInput = observer(
           if (editorRef.current) editorRef.current.innerHTML = "";
           updateImageAttachments(() => []);
         },
+        getEditorElement: () => editorRef.current,
+        attachImages: (files: File[]) => {
+          void attachLocalImagesRef.current?.(files);
+        },
         insertCite: (cite: ChatCite) => {
           if (disabled || !editorRef.current) return false;
-          if (encodeChatCiteMentionToken(cite) === undefined) return false;
+          const token = encodeChatCiteMentionToken(cite);
+          if (token === undefined) return false;
           insertMention(
-            { type: "cite", cite },
+            { type: "cite", cite, token },
             { atCaret: true, fallbackRange: readLastCaretRange() },
           );
           return true;
@@ -1289,6 +1287,8 @@ export const RichInput = observer(
           updateImageAttachments((current) => [...current, ...createdImages]);
         }
       };
+
+      attachLocalImagesRef.current = attachLocalImages;
 
       const handlePaste = (e: React.ClipboardEvent) => {
         const paste = resolveRichInputClipboardPaste(e.clipboardData);

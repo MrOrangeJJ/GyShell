@@ -135,42 +135,43 @@
   }
 }
 
+// The same surface and rows as every other menu (styles/components/menu.scss).
 .mention-suggestions {
   box-sizing: border-box;
   width: min(280px, calc(100vw - 16px));
-  background: var(--panel-bg);
+  background: color-mix(in srgb, var(--panel-bg) 96%, var(--fg) 4%);
   border: 1px solid var(--border-strong);
-  border-radius: 2px;
-  box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.4),
-    0 0 0 1px rgba(255, 255, 255, 0.05);
+  border-radius: 4px;
+  box-shadow: var(--menu-shadow);
   min-width: 180px;
   max-width: min(360px, calc(100vw - 16px));
   max-height: 200px;
   overflow-y: auto;
   overscroll-behavior: contain;
   z-index: 10001 !important; /* Ensure it's above settings/connections overlays */
-  padding: 2px;
+  padding: 4px;
+  font-family: var(--font-ui);
 
   .suggestion-item {
     display: flex;
     align-items: center;
     min-width: 0;
-    padding: 4px 8px;
-    border-radius: 2px;
+    min-height: 26px;
+    padding: 0 8px;
+    border-radius: 3px;
     cursor: pointer;
     font-size: 12px;
+    font-weight: 500;
     color: var(--fg-muted);
-    transition: all 0.1s;
-    margin-bottom: 1px;
+    margin-bottom: 0;
 
-    &:last-child {
-      margin-bottom: 0;
+    &:hover {
+      background: color-mix(in srgb, var(--fg) 6%, transparent);
     }
 
     &.active {
-      background: color-mix(in srgb, var(--accent) 10%, transparent);
-      color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+      color: var(--fg);
     }
 
     .item-content {

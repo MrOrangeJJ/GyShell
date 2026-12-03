@@ -68,10 +68,11 @@
   min-height: 0;
   overflow: hidden;
   box-sizing: border-box;
-  border: 1px solid var(--border);
-  border-radius: 2px;
+  // the menu surface (styles/components/menu.scss), over the terminal's own background
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
   background: var(--app-bg);
-  box-shadow: var(--shadow);
+  box-shadow: var(--menu-shadow);
   color: var(--fg);
   font: 11px/1.4 var(--font-mono);
   text-align: left;

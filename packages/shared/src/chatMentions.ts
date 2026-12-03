@@ -1,4 +1,4 @@
-import { chatCiteDisplayText, parseChatCiteMentionToken } from "./chatCites";
+import { chatCiteLabel, parseChatCiteMentionToken } from "./chatCites";
 import { getFileMentionDisplayName } from "./fileMentionPath";
 import { parsePassChatMentionToken } from "./passChatMentions";
 
@@ -68,7 +68,7 @@ export const mentionTokenToText = (token: string): string | null => {
 
   const cite = parseChatCiteMentionToken(token);
   if (cite) {
-    return chatCiteDisplayText(cite.text);
+    return chatCiteLabel(cite);
   }
 
   return null;

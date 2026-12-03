@@ -11,6 +11,7 @@
 }
 
 .gy-confirm-card {
+  outline: none; /* focused only to hold the keyboard while the dialog works */
   width: 100%;
   max-width: 420px;
   background: var(--panel-bg);

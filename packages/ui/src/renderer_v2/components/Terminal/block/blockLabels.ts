@@ -29,6 +29,8 @@ export interface TerminalBlockLabels {
   openBlock: string;
   outputUnavailable: string;
   showInTerminal: string;
+  /** Action of an open block: cite the command with its output into the chat. */
+  citeCommand: string;
   hiddenRows: (count: number) => string;
   hiddenRowsInTerminal: (count: number) => string;
   outputRows: (count: number) => string;

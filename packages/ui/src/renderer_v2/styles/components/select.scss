@@ -46,69 +46,7 @@
   min-width: 0;
 }
 
-// Popup menu (custom, consistent across platforms)
-.win-select-menu {
-  position: fixed; // positioned by JS
-  width: max-content; // Fit the widest option, then all options fill this width
-  min-width: 0;
-  max-width: 320px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 4px;
-  border-radius: 4px;
-  background: var(--panel-bg);
-  border: 1px solid var(--border-strong);
-  box-shadow:
-    0 10px 40px rgba(0, 0, 0, 0.5),
-    0 0 0 1px rgba(255, 255, 255, 0.05);
-  z-index: 2000;
-  animation: win-select-fade-in 0.1s ease-out;
-}
-
-@keyframes win-select-fade-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.win-select-option {
-  display: block;
-  width: 100%; // Fill parent width so all options have same width
-  text-align: left;
-  border: none;
-  background: transparent;
-  color: var(--fg);
-  padding: 4px 10px;
-  border-radius: 3px;
-  cursor: pointer;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: none;
-  letter-spacing: 0;
-  line-height: 1.25;
-  margin-bottom: 0;
-  white-space: nowrap; // keep one-line so width can fit longest option
-}
-
-.win-select-option:last-child {
-  margin-bottom: 0;
-}
-
-.win-select-option:hover {
-  background: var(--control-bg-hover);
-}
-
-.win-select-option.is-selected {
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
-  color: var(--accent);
-  font-weight: 500;
-}
+// The popup list and its options are styled with every other menu (menu.scss).
 
 // Settings language row trigger: keep it visually identical to native <select> in settings.scss
 // (but rendered as a button)

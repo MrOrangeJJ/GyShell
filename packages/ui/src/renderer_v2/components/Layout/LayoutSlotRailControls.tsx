@@ -1,10 +1,10 @@
 import React from 'react'
 import clsx from 'clsx'
 import { observer } from 'mobx-react-lite'
-import { Plus } from 'lucide-react'
+import { Plus, Trash2 } from 'lucide-react'
 import type { AppStore } from '../../stores/AppStore'
 import { ConfirmDialog } from '../Common/ConfirmDialog'
-import { resolveFloatingMenuPlacement } from '../../lib/menuPlacement'
+import { FloatingContextMenu } from '../Common/FloatingContextMenu'
 
 interface LayoutSlotRailControlsProps {
   store: AppStore
@@ -12,6 +12,7 @@ interface LayoutSlotRailControlsProps {
 
 interface SlotMenuState {
   slotId: string
+  slotNumber: number
   x: number
   y: number
 }
@@ -22,78 +23,11 @@ type PendingLayoutSlotAction =
 
 export const LayoutSlotRailControls: React.FC<LayoutSlotRailControlsProps> = observer(({ store }) => {
   const t = store.i18n.t
-  const menuRef = React.useRef<HTMLDivElement | null>(null)
   const [slotMenu, setSlotMenu] = React.useState<SlotMenuState | null>(null)
-  const [slotMenuStyle, setSlotMenuStyle] = React.useState<React.CSSProperties | undefined>(undefined)
   const [pendingAction, setPendingAction] = React.useState<PendingLayoutSlotAction | null>(null)
   const [busy, setBusy] = React.useState(false)
 
-  const recomputeMenuStyle = React.useCallback(() => {
-    const menu = menuRef.current
-    if (!slotMenu || !menu) return
-
-    const measured = menu.getBoundingClientRect()
-    const placement = resolveFloatingMenuPlacement({
-      anchorRect: {
-        left: slotMenu.x,
-        top: slotMenu.y,
-        width: 0,
-        height: 0
-      },
-      menuWidth: Math.ceil(measured.width),
-      menuHeight: Math.ceil(measured.height),
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
-      margin: 8,
-      gap: 2,
-      preferredMaxHeight: 160
-    })
-
-    setSlotMenuStyle({
-      left: placement.left,
-      top: placement.top,
-      maxHeight: placement.maxHeight,
-      maxWidth: placement.maxWidth
-    })
-  }, [slotMenu])
-
-  React.useEffect(() => {
-    if (!slotMenu) return
-
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null
-      if (target && menuRef.current?.contains(target)) return
-      setSlotMenu(null)
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setSlotMenu(null)
-      }
-    }
-
-    window.addEventListener('mousedown', handlePointerDown)
-    window.addEventListener('keydown', handleKeyDown)
-    window.addEventListener('resize', recomputeMenuStyle)
-    window.addEventListener('scroll', recomputeMenuStyle, true)
-    return () => {
-      window.removeEventListener('mousedown', handlePointerDown)
-      window.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener('resize', recomputeMenuStyle)
-      window.removeEventListener('scroll', recomputeMenuStyle, true)
-    }
-  }, [slotMenu, recomputeMenuStyle])
-
-  React.useEffect(() => {
-    if (!slotMenu) {
-      setSlotMenuStyle(undefined)
-    }
-  }, [slotMenu])
-
-  React.useLayoutEffect(() => {
-    if (!slotMenu) return
-    recomputeMenuStyle()
-  }, [slotMenu, recomputeMenuStyle])
+  const closeSlotMenu = React.useCallback(() => setSlotMenu(null), [])
 
   const runBusyAction = React.useCallback(
     async (action: () => Promise<unknown>) => {
@@ -192,6 +126,7 @@ export const LayoutSlotRailControls: React.FC<LayoutSlotRailControlsProps> = obs
             if (busy) return
             setSlotMenu({
               slotId: slot.id,
+              slotNumber: slot.slotNumber,
               x: event.clientX,
               y: event.clientY
             })
@@ -215,28 +150,21 @@ export const LayoutSlotRailControls: React.FC<LayoutSlotRailControlsProps> = obs
       ) : null}
 
       {slotMenu ? (
-        <div
-          ref={menuRef}
-          className="gyshell-layout-menu gyshell-layout-slot-menu"
-          style={
-            slotMenuStyle || {
-              left: slotMenu.x,
-              top: slotMenu.y,
-              visibility: 'hidden'
+        <FloatingContextMenu
+          anchor={{ x: slotMenu.x, y: slotMenu.y }}
+          ariaLabel={t.layout.savedLayoutSlot(slotMenu.slotNumber)}
+          items={[
+            {
+              kind: 'action',
+              id: 'delete',
+              label: t.common.delete,
+              icon: Trash2,
+              danger: true,
+              onSelect: () => setPendingAction({ type: 'delete', slotId: slotMenu.slotId })
             }
-          }
-        >
-          <button
-            className="gyshell-layout-menu-item is-danger"
-            type="button"
-            onClick={() => {
-              setPendingAction({ type: 'delete', slotId: slotMenu.slotId })
-              setSlotMenu(null)
-            }}
-          >
-            {t.common.delete}
-          </button>
-        </div>
+          ]}
+          onClose={closeSlotMenu}
+        />
       ) : null}
 
       {pendingDialog ? (

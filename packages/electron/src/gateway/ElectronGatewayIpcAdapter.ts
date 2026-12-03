@@ -1,7 +1,6 @@
 import {
   ipcMain,
   shell,
-  Menu,
   BrowserWindow,
   app,
   nativeImage,
@@ -1452,42 +1451,6 @@ export class ElectronGatewayIpcAdapter {
       this.agentService.updateSettings(this.settingsService.getSettings());
       return { ok: true };
     });
-
-    ipcMain.handle(
-      "ui:showContextMenu",
-      async (
-        event: any,
-        payload: { id: string; canCopy: boolean; canPaste: boolean },
-      ) => {
-        const window = BrowserWindow.fromWebContents(event.sender);
-        if (!window) return;
-
-        const menu = Menu.buildFromTemplate([
-          {
-            label: "Copy",
-            enabled: payload.canCopy,
-            click: () => {
-              window.webContents.send("ui:contextMenuAction", {
-                id: payload.id,
-                action: "copy",
-              });
-            },
-          },
-          {
-            label: "Paste",
-            enabled: payload.canPaste,
-            click: () => {
-              window.webContents.send("ui:contextMenuAction", {
-                id: payload.id,
-                action: "paste",
-              });
-            },
-          },
-        ]);
-
-        menu.popup({ window });
-      },
-    );
   }
 
   private async applyWsGatewayConfig(ws: {

@@ -5,7 +5,7 @@ import type { TerminalCommandAnnotation } from "./block/terminalBlockModel";
 import { useTerminalRowHeight } from "./terminalFontOptions";
 import "./terminalCommandMarks.scss";
 
-/** Gutter marks on command rows in the Classic view; a click opens the block. */
+/** Gutter marks on command rows in the Classic view; a click opens the block, a right-click the command's menu. */
 
 export function TerminalCommandMarks({
   terminal,
@@ -13,12 +13,14 @@ export function TerminalCommandMarks({
   selectedId,
   labels,
   onInspect,
+  onContextMenu,
 }: {
   terminal: Terminal;
   annotations: readonly TerminalCommandAnnotation[];
   selectedId?: string;
   labels: TerminalBlockLabels;
   onInspect: (id: string) => void;
+  onContextMenu?: (id: string, event: React.MouseEvent) => void;
 }) {
   const [, refresh] = React.useReducer((value) => value + 1, 0);
   const rowHeight = useTerminalRowHeight(terminal);
@@ -62,7 +64,17 @@ export function TerminalCommandMarks({
             style={{ top: row * rowHeight, height: rowHeight }}
             title={description}
             aria-label={description}
+            // the terminal keeps the keyboard: a press (either button) does not focus the mark
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => onInspect(id)}
+            onContextMenu={
+              onContextMenu
+                ? (event) => {
+                    event.preventDefault();
+                    onContextMenu(id, event);
+                  }
+                : undefined
+            }
           >
             <span
               style={{ height: Math.max(1, Math.min(11, rowHeight - 4)) }}

@@ -1,12 +1,13 @@
 import React from "react";
-import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { observer } from "mobx-react-lite";
 import {
   Check,
   GripVertical,
   MessageSquare,
+  PencilLine,
   Plus,
+  RotateCw,
   SquareTerminal,
   X,
 } from "lucide-react";
@@ -16,8 +17,12 @@ import {
   getTerminalConnectionIconKind,
   resolveTerminalRuntimeIndicatorState,
 } from "../../lib/terminalConnectionModel";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
 import { normalizeSessionTitleText } from "../../lib/sessionTitleDisplay";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuAnchor,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
 import { TerminalAddButton } from "../Terminal/TerminalAddButton";
 import { resolveTerminalTabIcon } from "../Terminal/terminalTabIcons";
 import {
@@ -44,8 +49,8 @@ interface ListPanelProps {
 interface ListPanelRowContextMenuState {
   rowId: string;
   action: ListPanelRowContextAction;
-  x: number;
-  y: number;
+  /** At the pointer, or along the row when opened from the keyboard. */
+  anchor: FloatingContextMenuAnchor;
 }
 
 interface ListPanelChatRenameState {
@@ -114,11 +119,9 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
     const [mode, setMode] = React.useState<ListPanelTabKind>("terminal");
     const [rowContextMenu, setRowContextMenu] =
       React.useState<ListPanelRowContextMenuState | null>(null);
-    const [rowContextMenuStyle, setRowContextMenuStyle] =
-      React.useState<React.CSSProperties>();
     const [chatRename, setChatRename] =
       React.useState<ListPanelChatRenameState | null>(null);
-    const rowContextMenuRef = React.useRef<HTMLDivElement | null>(null);
+    // the row the menu was opened on: focus goes back to it after a rename
     const rowContextMenuTriggerRef = React.useRef<HTMLElement | null>(null);
     const t = store.i18n.t;
     const isLayoutDragSource =
@@ -182,34 +185,6 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
       [store],
     );
 
-    const recomputeRowContextMenuStyle = React.useCallback(() => {
-      const menu = rowContextMenuRef.current;
-      if (!rowContextMenu || !menu) return;
-
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: rowContextMenu.x,
-          top: rowContextMenu.y,
-          width: 0,
-          height: 0,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 2,
-        preferredMaxHeight: 320,
-      });
-      setRowContextMenuStyle({
-        left: placement.left,
-        top: placement.top,
-        maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
-      });
-    }, [rowContextMenu]);
-
     const restoreRowContextTriggerFocus = React.useCallback(() => {
       const trigger = rowContextMenuTriggerRef.current;
       if (trigger) {
@@ -217,62 +192,9 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
       }
     }, []);
 
-    const closeRowContextMenu = React.useCallback(
-      (restoreFocus = false) => {
-        setRowContextMenu(null);
-        if (restoreFocus) {
-          restoreRowContextTriggerFocus();
-        }
-      },
-      [restoreRowContextTriggerFocus],
-    );
-
-    React.useEffect(() => {
-      if (!rowContextMenu) return;
-
-      const handlePointerDown = (event: MouseEvent) => {
-        const target = event.target as Node | null;
-        if (target && rowContextMenuRef.current?.contains(target)) return;
-        closeRowContextMenu();
-      };
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          closeRowContextMenu(true);
-        }
-      };
-
-      window.addEventListener("mousedown", handlePointerDown);
-      window.addEventListener("keydown", handleKeyDown);
-      window.addEventListener("resize", recomputeRowContextMenuStyle);
-      window.addEventListener("scroll", recomputeRowContextMenuStyle, true);
-      return () => {
-        window.removeEventListener("mousedown", handlePointerDown);
-        window.removeEventListener("keydown", handleKeyDown);
-        window.removeEventListener("resize", recomputeRowContextMenuStyle);
-        window.removeEventListener(
-          "scroll",
-          recomputeRowContextMenuStyle,
-          true,
-        );
-      };
-    }, [closeRowContextMenu, recomputeRowContextMenuStyle, rowContextMenu]);
-
-    React.useEffect(() => {
-      if (rowContextMenu) return;
-      setRowContextMenuStyle(undefined);
-    }, [rowContextMenu]);
-
-    React.useLayoutEffect(() => {
-      if (!rowContextMenu) return;
-      recomputeRowContextMenuStyle();
-    }, [recomputeRowContextMenuStyle, rowContextMenu]);
-
-    React.useEffect(() => {
-      if (!rowContextMenu || !rowContextMenuStyle) return;
-      rowContextMenuRef.current
-        ?.querySelector<HTMLButtonElement>('button[role="menuitem"]')
-        ?.focus();
-    }, [rowContextMenu, rowContextMenuStyle]);
+    const closeRowContextMenu = React.useCallback(() => {
+      setRowContextMenu(null);
+    }, []);
 
     React.useEffect(() => {
       if (rowContextMenu) {
@@ -384,21 +306,16 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
       (
         row: ListPanelRow,
         trigger: HTMLElement,
-        x: number,
-        y: number,
+        anchor: FloatingContextMenuAnchor,
       ): boolean => {
         const action = resolveRowContextAction(row);
         if (!action) {
           return false;
         }
         rowContextMenuTriggerRef.current = trigger;
-        setRowContextMenuStyle(undefined);
-        setRowContextMenu({
-          rowId: row.id,
-          action,
-          x,
-          y,
-        });
+        // The menu gives focus back to what had it when it opened: make that the row, for a pointer too.
+        trigger.focus({ preventScroll: true });
+        setRowContextMenu({ rowId: row.id, action, anchor });
         return true;
       },
       [resolveRowContextAction],
@@ -414,12 +331,10 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
           return;
         }
         if (
-          !openRowContextMenu(
-            row,
-            event.currentTarget,
-            event.clientX,
-            event.clientY,
-          )
+          !openRowContextMenu(row, event.currentTarget, {
+            x: event.clientX,
+            y: event.clientY,
+          })
         ) {
           return;
         }
@@ -489,22 +404,31 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
       t.chat.history.renameSessionFailed,
     ]);
 
-    const runRowContextMenuAction = React.useCallback(() => {
-      const menu = rowContextMenu;
-      if (!menu) return;
-      setRowContextMenu(null);
-      if (menu.action === "reconnect") {
-        void store.reconnectTerminal(menu.rowId);
-        restoreRowContextTriggerFocus();
-        return;
+    // Reconnect leaves focus on the row (the menu gives it back); rename moves it into the title field.
+    const rowContextMenuItems = ((): FloatingContextMenuItem[] => {
+      if (!rowContextMenu) return [];
+      const { rowId } = rowContextMenu;
+      if (rowContextMenu.action === "reconnect") {
+        return [
+          {
+            kind: "action",
+            id: "reconnect",
+            label: t.layout.reconnectTab,
+            icon: RotateCw,
+            onSelect: () => void store.reconnectTerminal(rowId),
+          },
+        ];
       }
-      startChatRename(menu.rowId);
-    }, [
-      restoreRowContextTriggerFocus,
-      rowContextMenu,
-      startChatRename,
-      store,
-    ]);
+      return [
+        {
+          kind: "action",
+          id: "rename-session",
+          label: t.chat.history.renameSession,
+          icon: PencilLine,
+          onSelect: () => startChatRename(rowId),
+        },
+      ];
+    })();
 
     const changeMode = React.useCallback(
       (nextMode: ListPanelTabKind) => {
@@ -562,12 +486,14 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
             ) {
               const rect = event.currentTarget.getBoundingClientRect();
               if (
-                openRowContextMenu(
-                  row,
-                  event.currentTarget,
-                  rect.left + Math.min(24, rect.width / 2),
-                  rect.top + Math.min(rect.height, 28),
-                )
+                openRowContextMenu(row, event.currentTarget, {
+                  rect: {
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                  },
+                })
               ) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -775,35 +701,16 @@ export const ListPanel: React.FC<ListPanelProps> = observer(
             <div className="list-panel-empty">{emptyLabel}</div>
           )}
         </div>
-        {rowContextMenu
-          ? createPortal(
-              <div
-                ref={rowContextMenuRef}
-                className="gyshell-layout-menu list-panel-row-context-menu"
-                role="menu"
-                style={
-                  rowContextMenuStyle || {
-                    left: rowContextMenu.x,
-                    top: rowContextMenu.y,
-                    visibility: "hidden",
-                  }
-                }
-                onContextMenu={(event) => event.preventDefault()}
-              >
-                <button
-                  type="button"
-                  className="gyshell-layout-menu-item"
-                  role="menuitem"
-                  onClick={runRowContextMenuAction}
-                >
-                  {rowContextMenu.action === "reconnect"
-                    ? t.layout.reconnectTab
-                    : t.chat.history.renameSession}
-                </button>
-              </div>,
-              document.body,
-            )
-          : null}
+        {rowContextMenu ? (
+          <FloatingContextMenu
+            anchor={rowContextMenu.anchor}
+            items={rowContextMenuItems}
+            onClose={closeRowContextMenu}
+            ariaLabel={
+              rows.find((row) => row.id === rowContextMenu.rowId)?.title
+            }
+          />
+        ) : null}
       </div>
     );
   },

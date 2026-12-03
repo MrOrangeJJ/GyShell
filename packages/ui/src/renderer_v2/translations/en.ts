@@ -1,5 +1,12 @@
 export const en = {
   common: {
+    // text editing commands of context menus (composer, file editor)
+    textEditing: {
+      cut: "Cut",
+      copy: "Copy",
+      paste: "Paste",
+      selectAll: "Select All",
+    },
     back: "Back",
     cancel: "Cancel",
     allow: "Allow",
@@ -397,7 +404,7 @@ export const en = {
       copyOnSelect:
         "When enabled, selecting text with the mouse will automatically copy it to the clipboard.",
       rightClickToPaste:
-        "When enabled, right-clicking in the terminal will paste clipboard content. When disabled, it shows a context menu.",
+        "When enabled, right-clicking in the terminal will paste clipboard content; Shift+right-click still shows the context menu (copy, cite into chat). When disabled, right-clicking shows the context menu.",
       commandDraftShortcut:
         "Click the shortcut field to record a binding for opening Command Draft in terminal tabs. Press Esc while recording to disable the shortcut entirely.",
       cursorStyle: "The visual appearance of the terminal cursor.",
@@ -496,6 +503,7 @@ export const en = {
     newTab: "New Tab",
     searchPlaceholder: "Find in terminal...",
     commandDraftTitle: "Command Draft",
+    find: "Find in Terminal",
     commandDraftPlaceholder: "Describe the command for this tab...",
     commandDraftSend: "Generate",
     commandDraftShortcutHint: (shortcut: string) => `Open with ${shortcut}`,
@@ -503,6 +511,14 @@ export const en = {
     commandDraftPending: "Drafting Command",
     commandDraftFailed: "Draft Failed",
     commandDraftNoProfile: "No Profile",
+    contextMenu: {
+      copy: "Copy",
+      paste: "Paste",
+      selectAll: "Select All",
+      cite: "Cite",
+      citeCommand: "Cite Command",
+      citeAllCommands: "Cite All Commands",
+    },
     viewModes: {
       label: "Terminal view",
       classic: "Classic",
@@ -536,6 +552,7 @@ export const en = {
       openBlock: "Inspect command output",
       outputUnavailable: "Output boundary is no longer retained",
       showInTerminal: "View in Terminal",
+      citeCommand: "Cite command in chat",
       hiddenRows: (count: number) => `${count} earlier ${count === 1 ? "row" : "rows"}`,
       hiddenRowsInTerminal: (count: number) =>
         `${count} earlier ${count === 1 ? "row" : "rows"} · View in Terminal`,
@@ -708,6 +725,7 @@ export const en = {
   fileEditor: {
     title: "File Editor",
     searchPlaceholder: "Find in file...",
+    find: "Find in File",
     emptyHint: "Double-click a file in the Files panel to open it here.",
     loadingPreview: "Loading file...",
     previewErrorFallback: "File preview is unavailable.",
@@ -896,7 +914,7 @@ export const en = {
     reconnectTab: "Reconnect",
     closePanel: "Close Panel",
     closeTab: "Close",
-    closeOtherTabs: "Close Other",
+    closeOtherTabs: "Close Others",
     closeAllTabs: "Close All",
     detachToWindow: "Detach to Window",
     mergeToMain: "Merge to Main Window",

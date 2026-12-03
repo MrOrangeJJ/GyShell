@@ -13,7 +13,7 @@ import {
   type BlockDetailsPlacement,
 } from "./blockLayout";
 import { resolveBlockCommand, type BlockRange } from "./blockRange";
-import { BlockRevealButton } from "./BlockActions";
+import { BlockCiteButton, BlockRevealButton } from "./BlockActions";
 import {
   BlockMeta,
   BlockStatusIcon,
@@ -44,6 +44,8 @@ interface BlockItemProps {
   inspected: boolean;
   /** Target of a jump from the terminal: flashes once so the eye lands. */
   targeted: boolean;
+  /** Picked (with others) by dragging over the stream: cited or copied as a whole. */
+  selected: boolean;
   placement: BlockDetailsPlacement;
   registerBlock: (id: string, element: HTMLLIElement | null) => void;
   registerHeader: (id: string, element: HTMLDivElement | null) => void;
@@ -54,6 +56,7 @@ interface BlockItemProps {
   onHeaderKeyDown: (id: string, event: React.KeyboardEvent) => void;
   onExpand: (id: string) => void;
   onRevealInTerminal?: (activityId: string) => void;
+  onCite?: (activityId: string) => void;
 }
 
 /**
@@ -63,7 +66,8 @@ interface BlockItemProps {
  * command on a single line. Duration and status sit on the right of the first
  * line. Success is a quiet check; failure/abort get a red pill and a red left
  * rule. Folded output is counted by a passive "+N" on the header rather than
- * costing a row.
+ * costing a row. A closed block is picked whole (a click opens it, a drag
+ * across blocks selects them); only an open block's output is text to select.
  */
 export const BlockItem: React.FC<BlockItemProps> = ({
   terminal,
@@ -78,6 +82,7 @@ export const BlockItem: React.FC<BlockItemProps> = ({
   expanded,
   inspected,
   targeted,
+  selected,
   placement,
   registerBlock,
   registerHeader,
@@ -87,6 +92,7 @@ export const BlockItem: React.FC<BlockItemProps> = ({
   onHeaderKeyDown,
   onExpand,
   onRevealInTerminal,
+  onCite,
 }) => {
   const { activity } = annotation;
   const wasInspected = React.useRef(false);
@@ -134,6 +140,9 @@ export const BlockItem: React.FC<BlockItemProps> = ({
         `terminal-block is-${activity.actor} is-${activity.status}` +
         (expanded ? " is-expanded" : "") +
         (inspected ? " is-inspected" : "") +
+        // open in place: its output is text to read and select (a closed block is picked whole)
+        (inlineDetails ? " is-open" : "") +
+        (selected ? " is-selected" : "") +
         (targeted ? " is-targeted" : "")
       }
       onPointerDown={() => {
@@ -227,6 +236,11 @@ export const BlockItem: React.FC<BlockItemProps> = ({
             activity={activity}
             labels={labels}
             sessionTitle={sessionTitle}
+          />
+          <BlockCiteButton
+            activityId={annotation.id}
+            labels={labels}
+            onCite={onCite}
           />
           <BlockRevealButton
             activityId={annotation.id}

@@ -1,3 +1,6 @@
+/** The widest a menu gets (styles/components/menu.scss, `max-width`); longer rows are cut with an ellipsis. */
+export const MENU_MAX_WIDTH = 340;
+
 interface MenuAnchorRect {
   left: number;
   top: number;

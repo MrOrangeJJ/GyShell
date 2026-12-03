@@ -1,8 +1,10 @@
 import React, { forwardRef, useImperativeHandle, useLayoutEffect } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown } from "lucide-react";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
-import { isLinux, isWindows } from "../platform";
+import { Check, ChevronDown } from "lucide-react";
+import {
+  MENU_MAX_WIDTH,
+  resolveFloatingMenuPlacement,
+} from "../../lib/menuPlacement";
 
 export interface SelectOption {
   value: string;
@@ -62,15 +64,9 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
       React.CSSProperties | undefined
     >(undefined);
     const active = options.find((o) => o.value === value);
-    const platformMenuClassName = React.useMemo(() => {
-      if (isWindows()) {
-        return "is-platform-windows";
-      }
-      if (isLinux()) {
-        return "is-platform-linux";
-      }
-      return "";
-    }, []);
+    const [placementDirection, setPlacementDirection] = React.useState<
+      "above" | "below"
+    >("below");
 
     useImperativeHandle(
       ref,
@@ -99,7 +95,8 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
       const margin = 8;
       const gap = 4;
 
-      const measured = menu.getBoundingClientRect();
+      // layout size: the opening animation scales the list, which a bounding rect would include
+      const measured = { width: menu.offsetWidth, height: menu.offsetHeight };
       const placement = resolveFloatingMenuPlacement({
         anchorRect: {
           left: rect.left,
@@ -121,9 +118,19 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
         top: placement.top,
         left: placement.left,
         maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
+        // the stylesheet's cap, measured against (menu.scss)
+        maxWidth: Math.min(placement.maxWidth, MENU_MAX_WIDTH),
       });
+      setPlacementDirection(placement.direction);
     }, []);
+
+    /** Options of the open list as rendered (keyboard navigation moves focus between them). */
+    const optionButtons = (): HTMLButtonElement[] =>
+      Array.from(
+        menuRef.current?.querySelectorAll<HTMLButtonElement>(
+          ".win-select-option:not(:disabled)",
+        ) ?? [],
+      );
 
     useLayoutEffect(() => {
       if (!open) return;
@@ -141,11 +148,59 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
         }
       };
       const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key !== "Escape") return;
+        // typing in a field elsewhere (a find box opened by a shortcut) is not for the list: it closes, and the key
+        // (Escape too) goes to the field; from anywhere else (a pill that opened the list) the keys move through it
+        const active = document.activeElement as HTMLElement | null;
+        const typingElsewhere =
+          !!active &&
+          !rootRef.current?.contains(active) &&
+          !menuRef.current?.contains(active) &&
+          (active.isContentEditable ||
+            active instanceof HTMLInputElement ||
+            active instanceof HTMLTextAreaElement ||
+            active instanceof HTMLSelectElement);
+        if (typingElsewhere) {
+          setOpen(false);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+          triggerRef.current?.focus();
+          return;
+        }
+        // Tab leaves the list: it closes, and Tab goes on from the trigger
+        if (e.key === "Tab") {
+          if (menuRef.current?.contains(document.activeElement)) {
+            triggerRef.current?.focus();
+          }
+          setOpen(false);
+          return;
+        }
+        // Arrows, Home and End move through the options; from outside the list, the chosen one comes first.
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+        const buttons = optionButtons();
+        if (buttons.length === 0) return;
         e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
+        const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const selected = buttons.findIndex((button) =>
+          button.classList.contains("is-selected"),
+        );
+        const next =
+          e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? buttons.length - 1
+              : current < 0
+                ? selected >= 0
+                  ? selected
+                  : e.key === "ArrowDown"
+                    ? 0
+                    : buttons.length - 1
+                : (current + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) %
+                  buttons.length;
+        buttons[next]?.focus({ preventScroll: false });
       };
       document.addEventListener("mousedown", onDocMouseDown);
       document.addEventListener("keydown", onKeyDown);
@@ -200,11 +255,8 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
           createPortal(
             <div
               ref={menuRef}
-              className={
-                platformMenuClassName
-                  ? `win-select-menu ${platformMenuClassName}${menuClassName ? ` ${menuClassName}` : ""}`
-                  : `win-select-menu${menuClassName ? ` ${menuClassName}` : ""}`
-              }
+              className={`win-select-menu${menuClassName ? ` ${menuClassName}` : ""}`}
+              data-placement={placementDirection}
               role="listbox"
               style={
                 menuZIndex
@@ -223,12 +275,19 @@ export const WindowsSelect = forwardRef<SelectHandle, WindowsSelectProps>(
                     e.stopPropagation();
                     onChange(o.value);
                     setOpen(false);
+                    // the chosen option goes away with the list: the keyboard returns to the trigger
+                    triggerRef.current?.focus({ preventScroll: true });
                   }}
                   role="option"
                   aria-selected={o.value === value}
                   title={o.label}
                 >
-                  {o.label}
+                  <span className="win-select-option-label">{o.label}</span>
+                  {o.value === value ? (
+                    <span className="win-select-option-check" aria-hidden="true">
+                      <Check size={13} strokeWidth={2.2} />
+                    </span>
+                  ) : null}
                 </button>
               ))}
             </div>,

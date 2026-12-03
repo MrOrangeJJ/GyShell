@@ -216,20 +216,6 @@ body.chat-drag-selection-suppressed * {
   max-width: 100%;
 }
 
-.chat-export-menu {
-  min-width: 170px;
-  z-index: 3000;
-  padding: 3px;
-}
-
-.chat-export-menu .win-select-option {
-  text-transform: none;
-  letter-spacing: 0;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 8px;
-}
-
 /* Panel Body */
 .panel-body {
   flex: 1;

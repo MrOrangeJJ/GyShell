@@ -109,7 +109,34 @@ interface Props {
   commandSessionTitleLookup?: (sessionId: string) => string | undefined;
   onRevealInTerminal?: (activityId: string) => void;
   onSelectActivity?: (activityId: string) => void;
+  /** Cites a command with its output into the chat; absent when no chat can take it. */
+  onCiteCommand?: (activityId: string) => void;
+  /**
+   * Right-click on what the view offers to act on: text selected in an open block (or the details pane), or blocks
+   * (the selected ones when the click is on one of them, else the block clicked). Elsewhere there is no menu.
+   */
+  onContextMenu?: (
+    request:
+      | { anchor: { x: number; y: number }; kind: "text"; selectionText: string }
+      | { anchor: { x: number; y: number }; kind: "blocks"; activityIds: string[] },
+  ) => void;
+  /** Copies blocks (their commands with their output): Cmd/Ctrl+C on selected blocks. */
+  onCopyCommands?: (activityIds: string[]) => void;
 }
+
+/** Movement (px) after which a press on the stream is a drag selecting blocks, not a click. */
+const BLOCK_DRAG_THRESHOLD_PX = 4;
+/** Distance (px) from the stream's top or bottom edge within which a drag scrolls the stream. */
+const BLOCK_DRAG_SCROLL_EDGE_PX = 24;
+
+/** Text to read and select: an open block's output, the details pane, the latest output. */
+const isTextRegion = (element: Element): boolean =>
+  !!element.closest(
+    ".terminal-block.is-open .terminal-block-output, .terminal-block-details, .terminal-block-latest",
+  );
+
+const isControl = (element: Element): boolean =>
+  !!element.closest("button, a[href], input, textarea");
 
 const prefersReducedMotion = (): boolean =>
   typeof window !== "undefined" &&
@@ -161,6 +188,9 @@ export const TerminalBlockView: React.FC<Props> = ({
   commandSessionTitleLookup,
   onRevealInTerminal,
   onSelectActivity,
+  onCiteCommand,
+  onContextMenu,
+  onCopyCommands,
   footerStatus,
   sessionState,
 }) => {
@@ -248,6 +278,29 @@ export const TerminalBlockView: React.FC<Props> = ({
   React.useEffect(() => {
     dispatchFocus({ type: "prune", ids: blockIds });
   }, [blockIds]);
+
+  // Blocks picked by dragging over the stream (or the one right-clicked), in stream order.
+  const [selectedIds, setSelectedIds] = React.useState<readonly string[]>([]);
+  React.useEffect(() => {
+    setSelectedIds((ids) => {
+      const kept = ids.filter((id) => blockIds.includes(id));
+      return kept.length === ids.length ? ids : kept;
+    });
+  }, [blockIds]);
+  React.useEffect(() => {
+    if (!visible) setSelectedIds([]);
+  }, [visible]);
+  /** A press that may become a drag selecting blocks (until the button is released). */
+  const blockDrag = React.useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    anchorId: string;
+    lastY: number;
+    dragging: boolean;
+  } | null>(null);
+  /** Set by a drag: the click its release produces is not a click on a block. */
+  const suppressClick = React.useRef(false);
 
   // The side pane keeps showing the last inspected block while it slides closed.
   const [shownDetailsId, setShownDetailsId] = React.useState<string>();
@@ -488,8 +541,126 @@ export const TerminalBlockView: React.FC<Props> = ({
     };
   }, [anchorBlock, dispatchFollow, focusRequest, visible]);
 
+  /** The block at a height of the stream: the one there, else the nearest. */
+  const blockIdAtY = React.useCallback(
+    (clientY: number): string | undefined => {
+      let nearest: string | undefined;
+      let nearestDistance = Number.POSITIVE_INFINITY;
+      for (const id of blockIds) {
+        const rect = blockElements.current.get(id)?.getBoundingClientRect();
+        if (!rect) continue;
+        if (clientY >= rect.top && clientY < rect.bottom) return id;
+        const distance = clientY < rect.top ? rect.top - clientY : clientY - rect.bottom;
+        if (distance < nearestDistance) {
+          nearestDistance = distance;
+          nearest = id;
+        }
+      }
+      return nearest;
+    },
+    [blockIds],
+  );
+
+  // A drag that started on blocks (not on text of an open one) selects the blocks from where it started to the one
+  // under the pointer, scrolling the stream at its edges; a press released without moving stays a click.
+  React.useEffect(() => {
+    if (!visible) return undefined;
+    let frame = 0;
+    const select = (clientY: number) => {
+      const drag = blockDrag.current;
+      const current = blockIdAtY(clientY);
+      if (!drag || !current) return;
+      const from = blockIds.indexOf(drag.anchorId);
+      const to = blockIds.indexOf(current);
+      if (from < 0 || to < 0) return;
+      setSelectedIds(blockIds.slice(Math.min(from, to), Math.max(from, to) + 1));
+    };
+    const scrollAtEdges = () => {
+      frame = 0;
+      const drag = blockDrag.current;
+      const stream = streamRef.current;
+      if (!drag?.dragging || !stream) return;
+      const rect = stream.getBoundingClientRect();
+      const above = rect.top + BLOCK_DRAG_SCROLL_EDGE_PX - drag.lastY;
+      const below = drag.lastY - (rect.bottom - BLOCK_DRAG_SCROLL_EDGE_PX);
+      const step = above > 0 ? -Math.min(above, 48) / 3 : below > 0 ? Math.min(below, 48) / 3 : 0;
+      if (step === 0) return;
+      noteUserIntent();
+      if (step < 0) noteScrollUpIntent();
+      stream.scrollTop += step;
+      select(drag.lastY);
+      frame = requestAnimationFrame(scrollAtEdges);
+    };
+    const onMove = (event: PointerEvent) => {
+      const drag = blockDrag.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      if (!drag.dragging) {
+        if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < BLOCK_DRAG_THRESHOLD_PX) return;
+        drag.dragging = true;
+        // the keyboard follows (Escape clears the selection, Cmd/Ctrl+C copies it)
+        if (!boardRef.current?.contains(document.activeElement)) focusStream();
+      }
+      drag.lastY = event.clientY;
+      select(event.clientY);
+      if (!frame) frame = requestAnimationFrame(scrollAtEdges);
+    };
+    const onUp = (event: PointerEvent) => {
+      const drag = blockDrag.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      blockDrag.current = null;
+      setPointerHeld(false);
+      cancelAnimationFrame(frame);
+      frame = 0;
+      if (drag.dragging) {
+        suppressClick.current = true;
+        window.setTimeout(() => {
+          suppressClick.current = false;
+        }, 0);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- focusStream and the follow notes act on refs
+  }, [blockIdAtY, blockIds, visible]);
+
   const handleBoardKeyDown = (event: React.KeyboardEvent) => {
     if (event.defaultPrevented || isEditableTarget(event.target)) return;
+    // selected blocks: Escape lets them go, Cmd/Ctrl+C copies them (text selected in an open block copies itself)
+    if (selectedIds.length > 0) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSelectedIds([]);
+        return;
+      }
+      const platform = resolveKeyboardPlatform();
+      const mod = platform === "macos" ? event.metaKey : event.ctrlKey;
+      // text selected where text is read (an open block, the details pane) copies itself; anything else copies the
+      // selected blocks, as the menu's Copy does
+      const selection = window.getSelection();
+      const range =
+        selection && selection.rangeCount > 0 && !selection.isCollapsed
+          ? selection.getRangeAt(0)
+          : null;
+      const ancestor = range?.commonAncestorContainer;
+      const ancestorElement =
+        ancestor instanceof Element ? ancestor : ancestor?.parentElement;
+      const copiesText =
+        !!range?.toString().trim() &&
+        !!ancestorElement &&
+        isTextRegion(ancestorElement);
+      if (mod && !event.altKey && event.key.toLowerCase() === "c" && !copiesText) {
+        event.preventDefault();
+        onCopyCommands?.([...selectedIds]);
+        return;
+      }
+    }
     if (event.key === "Escape") {
       if (focus.expandedId || focus.inspectedId) {
         event.preventDefault();
@@ -669,6 +840,7 @@ export const TerminalBlockView: React.FC<Props> = ({
         revision={revision}
         onClose={releaseFocus}
         onRevealInTerminal={onRevealInTerminal}
+        onCite={onCiteCommand}
       />
     ) : null;
 
@@ -690,6 +862,40 @@ export const TerminalBlockView: React.FC<Props> = ({
         } as React.CSSProperties
       }
       onKeyDown={handleBoardKeyDown}
+      onContextMenu={(event) => {
+        if (!onContextMenu) return;
+        const target = event.target as HTMLElement;
+        // the footer's own controls keep the default (none)
+        if (target.closest(".terminal-block-footer")) return;
+        event.preventDefault();
+        const anchor = { x: event.clientX, y: event.clientY };
+        // text selected in this view, right-clicked where text is read: the text
+        const selection = window.getSelection();
+        const selectedText =
+          selection &&
+          selection.rangeCount > 0 &&
+          !selection.isCollapsed &&
+          event.currentTarget.contains(
+            selection.getRangeAt(0).commonAncestorContainer,
+          )
+            ? selection.toString()
+            : "";
+        if (selectedText.trim() && isTextRegion(target)) {
+          onContextMenu({ anchor, kind: "text", selectionText: selectedText });
+          return;
+        }
+        // a block: the selected ones when it is one of them, else that block (selected, so it shows what the menu
+        // acts on); anywhere else nothing is offered
+        const blockId =
+          target.closest("[data-activity-id]")?.getAttribute("data-activity-id") ??
+          undefined;
+        if (!blockId || !blockIds.includes(blockId)) return;
+        const activityIds = selectedIds.includes(blockId)
+          ? [...selectedIds]
+          : [blockId];
+        if (!selectedIds.includes(blockId)) setSelectedIds([blockId]);
+        onContextMenu({ anchor, kind: "blocks", activityIds });
+      }}
       {...trackKeyboard}
     >
       <div className="terminal-block-main">
@@ -720,12 +926,48 @@ export const TerminalBlockView: React.FC<Props> = ({
             onTouchMove={noteUserIntent}
             onPointerDown={(event) => {
               setPointerHeld(true);
+              const target = event.target as HTMLElement;
               // Reading or selecting rows (a block's or the latest output)
               // is not a press on empty stream space.
-              pressInBlock.current = !!(event.target as HTMLElement).closest(
+              pressInBlock.current = !!target.closest(
                 ".terminal-block, .terminal-block-latest",
               );
               noteUserIntent();
+              if (event.button !== 0 || !event.isPrimary) return;
+              // A left press lets selected blocks go; on blocks (not on an
+              // open block's text, nor a control) it may become a drag that
+              // selects blocks, and any text selection goes.
+              if (selectedIds.length > 0) setSelectedIds([]);
+              if (isControl(target) || isTextRegion(target)) return;
+              window.getSelection()?.removeAllRanges();
+              const anchorId = blockIdAtY(event.clientY);
+              if (!anchorId) return;
+              blockDrag.current = {
+                pointerId: event.pointerId,
+                x: event.clientX,
+                y: event.clientY,
+                anchorId,
+                lastY: event.clientY,
+                dragging: false,
+              };
+            }}
+            onMouseDown={(event) => {
+              // A header opens on a left click, never on a press (focus
+              // would open it): a left press may start a drag that selects
+              // blocks, and a right press only brings the menu.
+              if (
+                (event.target as HTMLElement).closest(".terminal-block-header") &&
+                !isControl(event.target as HTMLElement)
+              ) {
+                event.preventDefault();
+              }
+            }}
+            onClickCapture={(event) => {
+              // the release of a drag is not a click on a block
+              if (!suppressClick.current) return;
+              suppressClick.current = false;
+              event.preventDefault();
+              event.stopPropagation();
             }}
             onPointerUp={() => {
               setPointerHeld(false);
@@ -763,6 +1005,7 @@ export const TerminalBlockView: React.FC<Props> = ({
                       expanded={annotation.id === focus.expandedId}
                       inspected={annotation.id === focus.inspectedId}
                       targeted={annotation.id === targetedId}
+                      selected={selectedIds.includes(annotation.id)}
                       placement={placement}
                       registerBlock={(id, element) => {
                         if (element) blockElements.current.set(id, element);
@@ -778,6 +1021,7 @@ export const TerminalBlockView: React.FC<Props> = ({
                       onHeaderKeyDown={handleHeaderKeyDown}
                       onExpand={expandBlock}
                       onRevealInTerminal={onRevealInTerminal}
+                      onCite={onCiteCommand}
                     />
                   );
                 })}

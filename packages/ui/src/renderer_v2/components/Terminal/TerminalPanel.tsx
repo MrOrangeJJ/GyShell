@@ -1,6 +1,13 @@
 import React from "react";
-import { createPortal } from "react-dom";
-import { GripVertical, MoreVertical, X } from "lucide-react";
+import {
+  GripVertical,
+  MoreVertical,
+  Rows3,
+  Search,
+  SquareTerminal,
+  WandSparkles,
+  X,
+} from "lucide-react";
 import { observer } from "mobx-react-lite";
 import type { AppStore, TerminalTabModel } from "../../stores/AppStore";
 import type { TerminalViewMode } from "../../lib/ipcTypes";
@@ -8,19 +15,23 @@ import "./terminal.scss";
 import { PanelFindBar } from "../Common/PanelFindBar";
 import { XTermView } from "./XTermView";
 import type { XTermSearchHandle } from "./terminalSearchHandle";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
+import { formatMenuShortcut } from "../../lib/menuShortcuts";
 import {
   getTerminalConnectionIconKind,
   canReconnectTerminalRuntime,
   resolveTerminalRuntimeIndicatorState,
 } from "../../lib/terminalConnectionModel";
-import { isLinux, isWindows } from "../../platform/platform";
 import { useTerminalSessionTitles } from "./useTerminalSessionTitles";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
 import { TerminalAddButton } from "./TerminalAddButton";
 import { resolvePanelTabBarMode } from "../Layout/panelHeaderPresentation";
 import { resolveTerminalTabIcon } from "./terminalTabIcons";
 import {
+  commandDraftShortcutKeys,
   formatCommandDraftShortcut,
   getDefaultCommandDraftShortcut,
   resolveCommandDraftShortcut,
@@ -65,10 +76,6 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
       Record<string, XTermSearchHandle | null>
     >({});
     const moreMenuButtonRef = React.useRef<HTMLButtonElement | null>(null);
-    const moreMenuRef = React.useRef<HTMLDivElement | null>(null);
-    const [menuStyle, setMenuStyle] = React.useState<
-      React.CSSProperties | undefined
-    >(undefined);
     const t = store.i18n.t;
     const { all: sessionTitleMap, active: activeSessionTitleMap } =
       useTerminalSessionTitles(store.chat?.sessions || []);
@@ -118,87 +125,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
       (mode: TerminalViewMode) => store.setTerminalViewMode(mode),
       [store],
     );
-    const menuPlatformClassName = React.useMemo(() => {
-      if (isWindows()) return "is-platform-windows";
-      if (isLinux()) return "is-platform-linux";
-      return "";
-    }, []);
     const normalizedSearchQuery = React.useMemo(
       () => searchQuery.trim(),
       [searchQuery],
     );
-
-    const recomputeMenuPosition = React.useCallback(() => {
-      const trigger = moreMenuButtonRef.current;
-      const menu = moreMenuRef.current;
-      if (!trigger || !menu) return;
-
-      const rect = trigger.getBoundingClientRect();
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 4,
-        preferredMaxHeight: 300,
-      });
-
-      setMenuStyle({
-        position: "fixed",
-        top: placement.top,
-        left: placement.left,
-        maxHeight: placement.maxHeight,
-        maxWidth: placement.maxWidth,
-      });
-    }, []);
-
-    React.useEffect(() => {
-      if (openMenu !== "more") return;
-
-      const onMouseDown = (event: MouseEvent) => {
-        const target = event.target as Node | null;
-        if (!target) return;
-        if (moreMenuRef.current?.contains(target)) {
-          return;
-        }
-        if (moreMenuButtonRef.current?.contains(target)) {
-          return;
-        }
-        setOpenMenu(null);
-      };
-
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") setOpenMenu(null);
-      };
-
-      const onReflow = () => {
-        recomputeMenuPosition();
-      };
-
-      window.addEventListener("mousedown", onMouseDown);
-      window.addEventListener("keydown", onKeyDown);
-      window.addEventListener("resize", onReflow);
-      window.addEventListener("scroll", onReflow, true);
-      return () => {
-        window.removeEventListener("mousedown", onMouseDown);
-        window.removeEventListener("keydown", onKeyDown);
-        window.removeEventListener("resize", onReflow);
-        window.removeEventListener("scroll", onReflow, true);
-      };
-    }, [openMenu, recomputeMenuPosition]);
-
-    React.useLayoutEffect(() => {
-      if (openMenu !== "more") return;
-      recomputeMenuPosition();
-    }, [openMenu, recomputeMenuPosition]);
 
     const focusSearchInput = React.useCallback(() => {
       requestAnimationFrame(() => {
@@ -244,6 +174,65 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
       },
       [activeTab?.id, normalizedSearchQuery],
     );
+
+    const closeMenu = React.useCallback(() => setOpenMenu(null), []);
+    const commandDraftKeys = commandDraftShortcutKeys(resolvedCommandDraftShortcut);
+    const openCommandDraft = () => {
+      if (!activeTab) return;
+      // Ids only grow: a handled request is cleared, and the view ignores an
+      // id it has already handled.
+      commandDraftRequestSeqRef.current += 1;
+      setCommandDraftOpenRequest({
+        id: commandDraftRequestSeqRef.current,
+        placement: "center",
+        terminalId: activeTab.id,
+      });
+    };
+    // The panel's ⋮ menu: the active tab's tools, then how terminals are shown.
+    const moreMenuItems: FloatingContextMenuItem[] = [
+      {
+        kind: "action",
+        id: "command-draft",
+        label: t.terminal.commandDraftTitle,
+        icon: WandSparkles,
+        hint: commandDraftKeys ? formatMenuShortcut(...commandDraftKeys) : undefined,
+        disabled: !activeTab,
+        onSelect: openCommandDraft,
+      },
+      {
+        kind: "action",
+        id: "find",
+        label: t.terminal.find,
+        icon: Search,
+        hint: formatMenuShortcut("mod", "F"),
+        disabled: !activeTab,
+        onSelect: () => openFind(),
+      },
+      { kind: "separator", id: "view-separator" },
+      { kind: "label", id: "view-label", label: t.terminal.viewModes.label },
+      {
+        kind: "action",
+        id: "view-classic",
+        label: t.terminal.viewModes.classic,
+        icon: SquareTerminal,
+        checked: terminalViewMode === "classic",
+        radio: true,
+        // Find works in the Classic view: an open search stays
+        onSelect: () => setTerminalViewMode("classic"),
+      },
+      {
+        kind: "action",
+        id: "view-block",
+        label: t.terminal.viewModes.block,
+        icon: Rows3,
+        checked: terminalViewMode === "block",
+        radio: true,
+        onSelect: () => {
+          closeFind();
+          setTerminalViewMode("block");
+        },
+      },
+    ];
 
     const handlePanelKeyDownCapture = React.useCallback(
       (event: React.KeyboardEvent<HTMLElement>) => {
@@ -451,44 +440,23 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
               <MoreVertical size={14} strokeWidth={2} />
             </button>
           </div>
-          {openMenu === "more"
-            ? createPortal(
-                <div
-                  className={
-                    menuPlatformClassName
-                      ? `win-select-menu terminal-more-menu ${menuPlatformClassName}`
-                      : "win-select-menu terminal-more-menu"
-                  }
-                  role="menu"
-                  ref={moreMenuRef}
-                  style={menuStyle}
-                >
-                  <button
-                    className="win-select-option"
-                    type="button"
-                    role="menuitem"
-                    disabled={!activeTab}
-                    onClick={() => {
-                      if (!activeTab) {
-                        return;
-                      }
-                      // Ids only grow: a handled request is cleared, and the
-                      // view ignores an id it has already handled.
-                      commandDraftRequestSeqRef.current += 1;
-                      setCommandDraftOpenRequest({
-                        id: commandDraftRequestSeqRef.current,
-                        placement: "center",
-                        terminalId: activeTab.id,
-                      });
-                      setOpenMenu(null);
-                    }}
-                  >
-                    {t.terminal.commandDraftTitle}
-                  </button>
-                </div>,
-                document.body,
-              )
-            : null}
+          {openMenu === "more" ? (
+            <FloatingContextMenu
+              anchor={{
+                rect: moreMenuButtonRef.current?.getBoundingClientRect() ?? {
+                  left: 0,
+                  top: 0,
+                  width: 0,
+                  height: 0,
+                },
+                align: "end",
+              }}
+              items={moreMenuItems}
+              triggerRef={moreMenuButtonRef}
+              ariaLabel={t.common.showMore}
+              onClose={closeMenu}
+            />
+          ) : null}
         </div>
 
         {findOpen ? (
@@ -610,6 +578,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                         setSearchResultIndex(payload.resultIndex);
                       }}
                       terminalViewMode={terminalViewMode}
+                      terminalTitle={tab.title}
+                      contextMenuLabels={t.terminal.contextMenu}
                       blockLabels={t.terminal.block}
                       commandNavigatorLabels={t.terminal.commandNavigator}
                       viewModeLabels={t.terminal.viewModes}

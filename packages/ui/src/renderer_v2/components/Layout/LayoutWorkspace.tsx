@@ -4,7 +4,20 @@ import { observer } from "mobx-react-lite";
 import clsx from "clsx";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import type { ImperativePanelGroupHandle } from "react-resizable-panels";
-import { ExternalLink, Trash2 } from "lucide-react";
+import {
+  CopyX,
+  ExternalLink,
+  ListX,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
+  PanelTop,
+  RotateCw,
+  SquareX,
+  Trash2,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import type { AppStore } from "../../stores/AppStore";
 import {
   MAX_LAYOUT_PANELS,
@@ -15,14 +28,20 @@ import {
   makeLayoutId,
   normalizePanelTabBinding,
   readWindowingTabId,
+  type DropDirection,
   type LayoutNode,
   type LayoutPanelTabBinding,
   type LayoutRect,
   type LayoutSplitNode,
   type PanelKind,
+  type SplitDirection,
   type TabDragPayload,
 } from "../../layout";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
+import {
+  FloatingContextMenu,
+  type FloatingContextMenuItem,
+} from "../Common/FloatingContextMenu";
 import { renderPanelByKind } from "./panelRenderRegistry";
 import { PanelTypeRail } from "./PanelTypeRail";
 import type { RailClickIntent, RailPanelKind } from "./panelKindUiRegistry";
@@ -56,40 +75,16 @@ import {
   type WindowingMessage,
 } from "../../lib/windowing";
 import type { FileEditorSnapshot } from "../../lib/fileEditorSnapshot";
-import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
 
 interface LayoutWorkspaceProps {
   store: AppStore;
 }
 
-type LayoutMenuMode = "tab" | "bar";
-
-type LayoutMenuAction =
-  | "reconnect-terminal"
-  | "close-tab"
-  | "close-other-tabs"
-  | "close-all-tabs"
-  | "split-left"
-  | "split-right"
-  | "split-up"
-  | "split-down"
-  | "close-panel";
-
-type LayoutMenuLabelKey =
-  | "reconnectTab"
-  | "closeTab"
-  | "closeOtherTabs"
-  | "closeAllTabs"
-  | "splitLeft"
-  | "splitRight"
-  | "splitUp"
-  | "splitDown"
-  | "closePanel";
-
+/** The panel header's context menu, opened at the pointer. */
 interface LayoutMenuState {
   panelId: string;
   panelKind: PanelKind;
-  mode: LayoutMenuMode;
+  /** The tab it was opened on; null on the header's empty space (no tab rows then). */
   targetTabId: string | null;
   x: number;
   y: number;
@@ -477,43 +472,65 @@ const LayoutNodeView: React.FC<{
   );
 };
 
-const splitActions: Array<{
-  action: LayoutMenuAction;
-  labelKey: LayoutMenuLabelKey;
-  direction: "horizontal" | "vertical";
+/** The tab menu's split rows: each moves the tab into a new panel on that side of its panel. */
+const splitMenuEntries: ReadonlyArray<{
+  id: string;
+  labelKey: "splitUp" | "splitDown" | "splitLeft" | "splitRight";
+  icon: LucideIcon;
+  direction: SplitDirection;
   position: "before" | "after";
+  dropDirection: Exclude<DropDirection, "center">;
 }> = [
   {
-    action: "split-up",
+    id: "split-up",
     labelKey: "splitUp",
+    icon: PanelTop,
     direction: "vertical",
     position: "before",
+    dropDirection: "top",
   },
   {
-    action: "split-down",
+    id: "split-down",
     labelKey: "splitDown",
+    icon: PanelBottom,
     direction: "vertical",
     position: "after",
+    dropDirection: "bottom",
   },
   {
-    action: "split-left",
+    id: "split-left",
     labelKey: "splitLeft",
+    icon: PanelLeft,
     direction: "horizontal",
     position: "before",
+    dropDirection: "left",
   },
   {
-    action: "split-right",
+    id: "split-right",
     labelKey: "splitRight",
+    icon: PanelRight,
     direction: "horizontal",
     position: "after",
+    dropDirection: "right",
   },
 ];
+
+/** A menu's rows in groups: empty groups are left out and a separator goes between two groups. */
+const joinMenuGroups = (
+  groups: FloatingContextMenuItem[][],
+): FloatingContextMenuItem[] =>
+  groups
+    .filter((group) => group.length > 0)
+    .flatMap((group, index): FloatingContextMenuItem[] =>
+      index === 0
+        ? group
+        : [{ kind: "separator", id: `separator-${index}` }, ...group],
+    );
 
 export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
   ({ store }) => {
     const rootRef = React.useRef<HTMLDivElement | null>(null);
     const canvasRef = React.useRef<HTMLDivElement | null>(null);
-    const menuRef = React.useRef<HTMLDivElement | null>(null);
     const trashRef = React.useRef<HTMLDivElement | null>(null);
     const detachRef = React.useRef<HTMLDivElement | null>(null);
     const isTrashHoverRef = React.useRef(false);
@@ -546,54 +563,12 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     const [layoutMenu, setLayoutMenu] = React.useState<LayoutMenuState | null>(
       null,
     );
-    const [layoutMenuStyle, setLayoutMenuStyle] = React.useState<
-      React.CSSProperties | undefined
-    >(undefined);
     const [isTrashHover, setIsTrashHover] = React.useState(false);
     const [isDetachHover, setIsDetachHover] = React.useState(false);
     const [pendingTerminalCloseRequest, setPendingTerminalCloseRequest] =
       React.useState<PendingTerminalCloseRequest | null>(null);
     const [tabInsertIndicatorRect, setTabInsertIndicatorRect] =
       React.useState<LayoutRect | null>(null);
-
-    const recomputeLayoutMenuStyle = React.useCallback(() => {
-      const menu = menuRef.current;
-      if (!layoutMenu || !menu) return;
-
-      const measured = menu.getBoundingClientRect();
-      const placement = resolveFloatingMenuPlacement({
-        anchorRect: {
-          left: layoutMenu.x,
-          top: layoutMenu.y,
-          width: 0,
-          height: 0,
-        },
-        menuWidth: Math.ceil(measured.width),
-        menuHeight: Math.ceil(measured.height),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 8,
-        gap: 2,
-        preferredMaxHeight: 320,
-      });
-
-      setLayoutMenuStyle((current) => {
-        if (
-          current?.left === placement.left &&
-          current?.top === placement.top &&
-          current?.maxHeight === placement.maxHeight &&
-          current?.maxWidth === placement.maxWidth
-        ) {
-          return current;
-        }
-        return {
-          left: placement.left,
-          top: placement.top,
-          maxHeight: placement.maxHeight,
-          maxWidth: placement.maxWidth,
-        };
-      });
-    }, [layoutMenu]);
 
     const setSelectionSuppressed = React.useCallback((suppressed: boolean) => {
       document.body?.classList.toggle(
@@ -1240,38 +1215,6 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
         window.removeEventListener("resize", updateViewport);
       };
     }, [store.layout]);
-
-    React.useEffect(() => {
-      if (!layoutMenu) return;
-
-      const handlePointerDown = (event: MouseEvent) => {
-        const target = event.target as Node | null;
-        if (target && menuRef.current?.contains(target)) return;
-        setLayoutMenu(null);
-      };
-
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          setLayoutMenu(null);
-        }
-      };
-
-      window.addEventListener("mousedown", handlePointerDown);
-      window.addEventListener("keydown", handleKeyDown);
-      window.addEventListener("resize", recomputeLayoutMenuStyle);
-      window.addEventListener("scroll", recomputeLayoutMenuStyle, true);
-      return () => {
-        window.removeEventListener("mousedown", handlePointerDown);
-        window.removeEventListener("keydown", handleKeyDown);
-        window.removeEventListener("resize", recomputeLayoutMenuStyle);
-        window.removeEventListener("scroll", recomputeLayoutMenuStyle, true);
-      };
-    }, [layoutMenu, recomputeLayoutMenuStyle]);
-
-    React.useEffect(() => {
-      if (layoutMenu) return;
-      setLayoutMenuStyle(undefined);
-    }, [layoutMenu]);
 
     const isPointerOnTrash = React.useCallback(
       (
@@ -2650,19 +2593,19 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
           tabElement?.getAttribute("data-layout-tab-id") || null;
         const targetTabPanelId =
           tabElement?.getAttribute("data-layout-tab-panel-id") || null;
-        const mode: LayoutMenuMode =
-          targetTabId && targetTabPanelId === panelId ? "tab" : "bar";
         setLayoutMenu({
           panelId,
           panelKind,
-          mode,
-          targetTabId: mode === "tab" ? targetTabId : null,
+          targetTabId:
+            targetTabId && targetTabPanelId === panelId ? targetTabId : null,
           x: event.clientX,
           y: event.clientY,
         });
       },
       [store.layout],
     );
+
+    const closeLayoutMenu = React.useCallback(() => setLayoutMenu(null), []);
 
     React.useEffect(() => {
       return () => {
@@ -2680,61 +2623,51 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
       store.layout,
     ]);
 
-    const menuTabIds = layoutMenu
-      ? store.layout.getPanelTabIds(layoutMenu.panelId)
-      : [];
-    const menuItems: Array<{
-      action: LayoutMenuAction;
-      labelKey: LayoutMenuLabelKey;
-      danger?: boolean;
-      disabled?: boolean;
-    }> = (() => {
+    // The header menu. On a tab: [reconnect] | close, close others, close all | splits | close panel; on the
+    // header's empty space: [close all] | close panel. Only the rows that discard several things are destructive.
+    const layoutMenuItems = ((): FloatingContextMenuItem[] => {
       if (!layoutMenu) return [];
-      const canSplit = store.layout.panelCount < MAX_LAYOUT_PANELS;
-      const canClosePanel = store.layout.canRemovePanel(layoutMenu.panelId);
+      const { panelId, panelKind, targetTabId } = layoutMenu;
+      const panelTabIds = store.layout.getPanelTabIds(panelId);
       const canCloseTabs =
-        getPanelKindAdapter(layoutMenu.panelKind).supportsTabs &&
-        layoutMenu.panelKind !== "filesystem";
+        getPanelKindAdapter(panelKind).supportsTabs &&
+        panelKind !== "filesystem";
+      const closeAllItem: FloatingContextMenuItem = {
+        kind: "action",
+        id: "close-all-tabs",
+        label: t.layout.closeAllTabs,
+        icon: CopyX,
+        danger: true,
+        disabled: !canCloseTabs || panelTabIds.length === 0,
+        onSelect: () =>
+          requestCloseTabsByKind(
+            panelKind,
+            store.layout.getPanelTabIds(panelId),
+          ),
+      };
+      const closePanelItem: FloatingContextMenuItem = {
+        kind: "action",
+        id: "close-panel",
+        label: t.layout.closePanel,
+        icon: SquareX,
+        danger: true,
+        disabled: !store.layout.canRemovePanel(panelId),
+        onSelect: () => requestClosePanel(panelId),
+      };
 
-      if (layoutMenu.mode === "bar") {
-        const items: Array<{
-          action: LayoutMenuAction;
-          labelKey: LayoutMenuLabelKey;
-          danger?: boolean;
-          disabled?: boolean;
-        }> = [
-          {
-            action: "close-panel",
-            labelKey: "closePanel",
-            danger: true,
-            disabled: !canClosePanel,
-          },
-        ];
-        if (canCloseTabs) {
-          items.push({
-            action: "close-all-tabs",
-            labelKey: "closeAllTabs",
-            danger: true,
-            disabled: menuTabIds.length === 0,
-          });
-        }
-        return items;
+      if (!targetTabId) {
+        return joinMenuGroups([
+          canCloseTabs ? [closeAllItem] : [],
+          [closePanelItem],
+        ]);
       }
 
-      const hasTargetTab =
-        !!layoutMenu.targetTabId && menuTabIds.includes(layoutMenu.targetTabId);
+      const hasTargetTab = panelTabIds.includes(targetTabId);
       const targetTerminalTab =
-        layoutMenu.panelKind === "terminal" && layoutMenu.targetTabId
-          ? store.terminalTabs.find(
-              (tab) => tab.id === layoutMenu.targetTabId,
-            ) || null
+        panelKind === "terminal"
+          ? store.terminalTabs.find((tab) => tab.id === targetTabId) || null
           : null;
-      const reconnectItems: Array<{
-        action: LayoutMenuAction;
-        labelKey: LayoutMenuLabelKey;
-        danger?: boolean;
-        disabled?: boolean;
-      }> =
+      const reconnectGroup: FloatingContextMenuItem[] =
         targetTerminalTab &&
         canReconnectTerminalRuntime(
           targetTerminalTab.config,
@@ -2742,138 +2675,72 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
         )
           ? [
               {
-                action: "reconnect-terminal",
-                labelKey: "reconnectTab",
+                kind: "action",
+                id: "reconnect-terminal",
+                label: t.layout.reconnectTab,
+                icon: RotateCw,
                 disabled: !hasTargetTab,
+                onSelect: () => void store.reconnectTerminal(targetTabId),
               },
             ]
           : [];
-      const closeItems: Array<{
-        action: LayoutMenuAction;
-        labelKey: LayoutMenuLabelKey;
-        danger?: boolean;
-        disabled?: boolean;
-      }> = [
+      const closeGroup: FloatingContextMenuItem[] = [
         {
-          action: "close-tab",
-          labelKey: "closeTab",
-          danger: true,
+          kind: "action",
+          id: "close-tab",
+          label: t.layout.closeTab,
+          icon: X,
           disabled: !canCloseTabs || !hasTargetTab,
+          onSelect: () => requestCloseTabsByKind(panelKind, [targetTabId]),
         },
         {
-          action: "close-other-tabs",
-          labelKey: "closeOtherTabs",
-          danger: true,
-          disabled: !canCloseTabs || !hasTargetTab || menuTabIds.length <= 1,
+          kind: "action",
+          id: "close-other-tabs",
+          label: t.layout.closeOtherTabs,
+          icon: ListX,
+          disabled: !canCloseTabs || !hasTargetTab || panelTabIds.length <= 1,
+          onSelect: () =>
+            requestCloseTabsByKind(
+              panelKind,
+              store.layout
+                .getPanelTabIds(panelId)
+                .filter((tabId) => tabId !== targetTabId),
+            ),
         },
-        {
-          action: "close-all-tabs",
-          labelKey: "closeAllTabs",
-          danger: true,
-          disabled: !canCloseTabs || menuTabIds.length === 0,
-        },
+        closeAllItem,
       ];
-
-      const splitItems = splitActions.map((entry) => ({
-        action: entry.action,
-        labelKey: entry.labelKey,
-        disabled:
-          !canSplit ||
-          !hasTargetTab ||
-          !store.layout.canSplitPanel(
-            layoutMenu.panelId,
-            layoutMenu.panelKind,
-            entry.direction,
-            entry.position,
-          ),
-      }));
-
-      return [
-        ...reconnectItems,
-        ...closeItems,
-        ...splitItems,
-        {
-          action: "close-panel",
-          labelKey: "closePanel",
-          danger: true,
-          disabled: !canClosePanel,
-        },
-      ];
-    })();
-
-    const runMenuAction = React.useCallback(
-      (action: LayoutMenuAction) => {
-        if (!layoutMenu) return;
-        const panelTabIds = store.layout.getPanelTabIds(layoutMenu.panelId);
-
-        if (
-          action === "reconnect-terminal" &&
-          layoutMenu.panelKind === "terminal" &&
-          layoutMenu.targetTabId
-        ) {
-          void store.reconnectTerminal(layoutMenu.targetTabId);
-          setLayoutMenu(null);
-          return;
-        }
-
-        if (action === "close-tab" && layoutMenu.targetTabId) {
-          requestCloseTabsByKind(layoutMenu.panelKind, [
-            layoutMenu.targetTabId,
-          ]);
-          setLayoutMenu(null);
-          return;
-        }
-
-        if (action === "close-other-tabs" && layoutMenu.targetTabId) {
-          requestCloseTabsByKind(
-            layoutMenu.panelKind,
-            panelTabIds.filter((tabId) => tabId !== layoutMenu.targetTabId),
-          );
-          setLayoutMenu(null);
-          return;
-        }
-
-        if (action === "close-all-tabs") {
-          requestCloseTabsByKind(layoutMenu.panelKind, panelTabIds);
-          setLayoutMenu(null);
-          return;
-        }
-
-        const splitEntry = splitActions.find(
-          (entry) => entry.action === action,
-        );
-        if (splitEntry) {
-          const dropDirection =
-            splitEntry.direction === "horizontal"
-              ? splitEntry.position === "before"
-                ? "left"
-                : "right"
-              : splitEntry.position === "before"
-                ? "top"
-                : "bottom";
-
-          if (layoutMenu.mode === "tab" && layoutMenu.targetTabId) {
+      const canSplit = store.layout.panelCount < MAX_LAYOUT_PANELS;
+      const splitGroup = splitMenuEntries.map(
+        (entry): FloatingContextMenuItem => ({
+          kind: "action",
+          id: entry.id,
+          label: t.layout[entry.labelKey],
+          icon: entry.icon,
+          disabled:
+            !canSplit ||
+            !hasTargetTab ||
+            !store.layout.canSplitPanel(
+              panelId,
+              panelKind,
+              entry.direction,
+              entry.position,
+            ),
+          onSelect: () =>
             store.layout.splitTabToDirection(
-              {
-                tabId: layoutMenu.targetTabId,
-                kind: layoutMenu.panelKind,
-                sourcePanelId: layoutMenu.panelId,
-              },
-              layoutMenu.panelId,
-              dropDirection,
-            );
-          }
-          setLayoutMenu(null);
-          return;
-        }
+              { tabId: targetTabId, kind: panelKind, sourcePanelId: panelId },
+              panelId,
+              entry.dropDirection,
+            ),
+        }),
+      );
 
-        if (action === "close-panel") {
-          requestClosePanel(layoutMenu.panelId);
-          setLayoutMenu(null);
-        }
-      },
-      [layoutMenu, requestClosePanel, requestCloseTabsByKind, store],
-    );
+      return joinMenuGroups([
+        reconnectGroup,
+        closeGroup,
+        splitGroup,
+        [closePanelItem],
+      ]);
+    })();
 
     const targetRect = store.layout.dropTargetPanelId
       ? store.layout.getPanelRect(store.layout.dropTargetPanelId)
@@ -2881,11 +2748,6 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
 
     const pendingTerminalCloseCount =
       pendingTerminalCloseRequest?.tabIds.length || 0;
-
-    React.useLayoutEffect(() => {
-      if (!layoutMenu) return;
-      recomputeLayoutMenuStyle();
-    }, [layoutMenu, menuItems.length, recomputeLayoutMenuStyle]);
 
     return (
       <div ref={rootRef} className="gyshell-layout-root">
@@ -2981,31 +2843,11 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
           ) : null}
 
           {layoutMenu ? (
-            <div
-              ref={menuRef}
-              className="gyshell-layout-menu"
-              style={
-                layoutMenuStyle || {
-                  left: layoutMenu.x,
-                  top: layoutMenu.y,
-                  visibility: "hidden",
-                }
-              }
-            >
-              {menuItems.map((item) => (
-                <button
-                  key={item.action}
-                  className={clsx("gyshell-layout-menu-item", {
-                    "is-danger": item.danger,
-                    "is-disabled": item.disabled,
-                  })}
-                  disabled={item.disabled}
-                  onClick={() => runMenuAction(item.action)}
-                >
-                  {t.layout[item.labelKey]}
-                </button>
-              ))}
-            </div>
+            <FloatingContextMenu
+              anchor={{ x: layoutMenu.x, y: layoutMenu.y }}
+              items={layoutMenuItems}
+              onClose={closeLayoutMenu}
+            />
           ) : null}
         </div>
       </div>

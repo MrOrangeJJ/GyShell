@@ -120,10 +120,6 @@
   line-height: 1;
 }
 
-.settings-agent-slot-menu {
-  min-width: 214px;
-}
-
 .settings-agent-warning {
   display: flex;
   align-items: flex-start;
@@ -227,10 +223,6 @@
   padding: 18px 20px;
   position: relative;
   z-index: 1;
-
-  .win-select-menu {
-    z-index: 10002 !important; /* Higher than any overlay */
-  }
 }
 
 .settings-section-header {

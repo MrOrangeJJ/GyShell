@@ -131,6 +131,8 @@ export const App: React.FC = observer(() => {
               )
         }\n\n${t.settings.versionCheckNote}`}
         confirmText={t.settings.goToDownload}
+        // opens by itself after a startup check: the keyboard stays where the user is typing
+        initialFocus="none"
         cancelText={t.common.close}
         onCancel={() => store.closeVersionUpdateDialog()}
         onConfirm={() => {
@@ -144,6 +146,8 @@ export const App: React.FC = observer(() => {
         title={t.settings.macOSFullDiskAccessTitle}
         message={t.settings.macOSFullDiskAccessMessage}
         confirmText={t.settings.openFullDiskAccessSettings}
+        // opens by itself after a startup check: the keyboard stays where the user is typing
+        initialFocus="none"
         cancelText={t.settings.skipFullDiskAccess}
         onCancel={() => store.closeMacOSFullDiskAccessPrompt()}
         onConfirm={() => {
