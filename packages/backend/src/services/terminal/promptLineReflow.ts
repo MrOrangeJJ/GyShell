@@ -44,11 +44,15 @@ export const buildPromptContinuationClear = (
   const cursor = buffer.baseY + buffer.cursorY
   let start = cursor
   while (start > 0 && buffer.getLine(start)?.isWrapped) start -= 1
+  // Bounded by the viewport, not only by the line: with a full scrollback
+  // xterm wraps around past its last row, so a line that fills all of it
+  // (minified code without a newline) would never end.
+  const viewportEnd = buffer.baseY + viewportRows - 1
   let end = cursor
-  while (buffer.getLine(end + 1)?.isWrapped) end += 1
+  while (end < viewportEnd && buffer.getLine(end + 1)?.isWrapped) end += 1
   // Viewport-relative rows; relative motions cannot reach scrollback.
   const first = Math.max(start + 1, buffer.baseY) - buffer.baseY
-  const last = Math.min(end, buffer.baseY + viewportRows - 1) - buffer.baseY
+  const last = Math.min(end, viewportEnd) - buffer.baseY
   if (last < first) return ''
 
   const move = (from: number, to: number): string =>

@@ -50,6 +50,9 @@ export const App: React.FC = () => {
   const { locale, setLocale, t } = useMobileI18n();
   const { state, actions } = useMobileController();
   const [activeTab, setActiveTab] = React.useState<MobileTabKey>("sessions");
+  const [hiddenNotices, setHiddenNotices] = React.useState<
+    Record<string, number | undefined>
+  >({});
   const [sessionSubView, setSessionSubView] =
     React.useState<SessionSubView>("sessions");
   const [settingsSubPage, setSettingsSubPage] =
@@ -564,6 +567,10 @@ export const App: React.FC = () => {
             onClearReconnectError={actions.clearReconnectError}
             reconnectingId={state.reconnectingTerminalId}
             reconnectError={state.reconnectError}
+            hiddenNotices={hiddenNotices}
+            onHideNotice={(terminalId, updatedAt) =>
+              setHiddenNotices((all) => ({ ...all, [terminalId]: updatedAt }))
+            }
           />
         ) : null}
 

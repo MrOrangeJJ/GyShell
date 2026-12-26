@@ -19,6 +19,10 @@ export class SshSessionRegistry {
     return this.live.get(ptyId);
   }
 
+  liveIds(): string[] {
+    return [...this.live.keys()];
+  }
+
   /** For subscribers, who may arrive after a short session has already ended. */
   getIncludingCompleted(ptyId: string): SshSession | undefined {
     return this.live.get(ptyId) || this.completed.get(ptyId);

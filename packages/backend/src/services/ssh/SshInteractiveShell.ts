@@ -152,10 +152,14 @@ export class SshInteractiveShell {
     } catch {}
   }
 
-  /** Asks the remote shell to finish. */
+  /**
+   * Ends the remote shell. The end of input alone does not: OpenSSH keeps an
+   * interactive shell running until its channel is closed.
+   */
   end(): void {
     try {
       this.stream?.end();
+      this.stream?.close();
     } catch {}
   }
 

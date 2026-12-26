@@ -1,4 +1,6 @@
 import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type * as ssh2 from "ssh2";
 import { buildPowerShellInitializationReadySequence } from "../terminal/CommandStreamProtocol";
 import {
   buildWindowsPowerShellBootstrapLoaderEncodedCommand,
@@ -20,6 +22,7 @@ import {
 import { joinRemotePath, normalizeRemotePath } from "./remotePath";
 import type { RemoteShell } from "./RemoteShell";
 import {
+  isSftpNotFoundError,
   sftpReaddir,
   sftpRmdir,
   sftpUnlink,
@@ -30,6 +33,8 @@ import type { SshSftpChannel } from "./SshSftpChannel";
 import type { SshSystemInfoState } from "./SshSystemInfo";
 
 const WINDOWS_POWERSHELL_BOOTSTRAP_FILE_PREFIX = "gyshell-bootstrap-";
+const MAX_DELETE_ATTEMPTS = 8;
+const DELETE_RETRY_DELAY_MS = 200;
 
 interface WindowsBootstrapInfo {
   Version?: string;
@@ -119,6 +124,10 @@ export class WindowsPowerShellSidecar {
   private promptMarkerState: WindowsPromptMarkerState | undefined;
   private bootstrapPath: string | undefined;
   private buildNumber: number | undefined;
+  private staging: Promise<void> | undefined;
+  private cleanup: Promise<void> | undefined;
+  /** The session is over: nothing may be written on the host any more. */
+  private released = false;
 
   constructor(
     private readonly commandProtocolToken: string,
@@ -178,18 +187,7 @@ export class WindowsPowerShellSidecar {
           fallbackTempPath,
           runtimeSidecarId,
         );
-        const bootstrapDirectory = this.remote.normalizePowerShellPath(
-          dirname(this.bootstrapPath),
-        );
-        const createDirectoryScript = `[IO.Directory]::CreateDirectory('${escapePowerShellSingleQuotedString(bootstrapDirectory)}')|Out-Null`;
-        const createDirectoryEncoded = Buffer.from(
-          createDirectoryScript,
-          "utf16le",
-        ).toString("base64");
-        await this.exec(
-          this.remote.buildPowerShellEncodedInvocation(createDirectoryEncoded),
-          6000,
-        );
+        await this.createDirectory(dirname(this.bootstrapPath));
         const bootstrapScript = buildSidecarBootstrapScript({
           commandTrackingMode: "windows-powershell-sidecar",
           promptMarkerPath: this.promptMarkerPath,
@@ -198,14 +196,19 @@ export class WindowsPowerShellSidecar {
           commandProtocolToken: this.commandProtocolToken,
         });
         const sftp = await this.sftp.open();
-        await sftpWriteFile(
+        if (this.released) {
+          this.forgetFiles();
+          return;
+        }
+        this.staging = this.writeBootstrap(
           sftp,
-          normalizeRemotePath(this.bootstrapPath),
+          this.bootstrapPath,
           Buffer.concat([
             Buffer.from([0xef, 0xbb, 0xbf]),
             Buffer.from(bootstrapScript, "utf8"),
           ]),
         );
+        await this.staging;
       } else {
         this.forgetFiles();
       }
@@ -213,6 +216,32 @@ export class WindowsPowerShellSidecar {
     } catch {
       this.commandTrackingMode = "shell-integration";
       this.forgetFiles();
+    }
+  }
+
+  private async createDirectory(directory: string): Promise<void> {
+    const directoryPath = this.remote.normalizePowerShellPath(directory);
+    const script = `[IO.Directory]::CreateDirectory('${escapePowerShellSingleQuotedString(directoryPath)}')|Out-Null`;
+    const encoded = Buffer.from(script, "utf16le").toString("base64");
+    await this.exec(
+      this.remote.buildPowerShellEncodedInvocation(encoded),
+      6000,
+    );
+  }
+
+  private async writeBootstrap(
+    sftp: ssh2.SFTPWrapper,
+    bootstrapPath: string,
+    content: Buffer,
+  ): Promise<void> {
+    const remotePath = normalizeRemotePath(bootstrapPath);
+    try {
+      await sftpWriteFile(sftp, remotePath, content);
+    } catch (error) {
+      if (this.released || !isSftpNotFoundError(error)) throw error;
+      // Another session on the host ended and removed the folder they share.
+      await this.createDirectory(dirname(bootstrapPath));
+      await sftpWriteFile(sftp, remotePath, content);
     }
   }
 
@@ -316,71 +345,67 @@ export class WindowsPowerShellSidecar {
     }
   }
 
-  /** Deletes the sidecar files. Best effort: stale files are swept by the next bootstrap. */
-  async release(): Promise<void> {
-    const markerPath = this.promptMarkerPath;
-    const requestPath = this.commandRequestPath;
-    const outputPath = this.commandOutputPath;
-    const bootstrapPath = this.bootstrapPath;
-    if (!markerPath) {
-      this.forgetFiles();
-      return;
-    }
-    const sftp = this.sftp.current;
-    if (!sftp) {
+  /** True while the host may hold files of this session. */
+  get needsCleanup(): boolean {
+    return Boolean(this.promptMarkerPath || this.cleanup);
+  }
+
+  /** Deletes everything this session wrote on the host. Needs the SFTP channel. */
+  release(): Promise<void> {
+    this.released = true;
+    this.cleanup ??= this.deleteFiles().finally(() => {
+      this.cleanup = undefined;
       this.forgetFiles();
       this.promptMarkerState = undefined;
-      return;
+    });
+    return this.cleanup;
+  }
+
+  private async deleteFiles(): Promise<void> {
+    if (this.staging) await this.staging.catch(() => {});
+    const sftp = this.sftp.current;
+    if (!this.promptMarkerPath || !sftp) return;
+    const directory = normalizeRemotePath(dirname(this.promptMarkerPath));
+
+    // Until none is left: Windows refuses to delete the output file while the
+    // ending shell has it open, and that shell may write a last marker.
+    for (let attempt = 1; attempt <= MAX_DELETE_ATTEMPTS; attempt += 1) {
+      const files = await this.listFiles(sftp, directory);
+      if (files.length === 0) break;
+      if (attempt > 1) await delay(DELETE_RETRY_DELAY_MS);
+      await Promise.all(
+        files.map((file) => sftpUnlink(sftp, file).catch(() => {})),
+      );
     }
     try {
-      await sftpUnlink(sftp, normalizeRemotePath(markerPath));
-      const normalizedMarkerPath = normalizeRemotePath(markerPath);
-      const markerDir = normalizeRemotePath(dirname(markerPath));
-      const markerBaseName = normalizedMarkerPath.slice(
-        normalizedMarkerPath.lastIndexOf("/") + 1,
-      );
-      try {
-        const entries = await sftpReaddir(sftp, markerDir);
-        for (const entry of entries) {
-          if (
-            entry.filename.startsWith(`${markerBaseName}.`) &&
-            /^[a-f0-9]{32}(?:\.tmp)?$/i.test(
-              entry.filename.slice(markerBaseName.length + 1),
-            )
-          ) {
-            await sftpUnlink(
-              sftp,
-              joinRemotePath(markerDir, entry.filename),
-            ).catch(() => {});
-          }
-        }
-      } catch {}
-      if (requestPath) {
-        try {
-          await sftpUnlink(sftp, normalizeRemotePath(requestPath));
-        } catch {}
-      }
-      if (outputPath) {
-        try {
-          await sftpUnlink(sftp, normalizeRemotePath(outputPath));
-        } catch {}
-      }
-      if (bootstrapPath) {
-        try {
-          await sftpUnlink(sftp, normalizeRemotePath(bootstrapPath));
-        } catch {}
-      }
-      try {
-        await sftpRmdir(sftp, markerDir);
-      } catch {}
-      try {
-        await sftpRmdir(sftp, normalizeRemotePath(dirname(markerDir)));
-      } catch {}
+      await sftpRmdir(sftp, directory);
+      await sftpRmdir(sftp, normalizeRemotePath(dirname(directory)));
     } catch {
-      // ignore best-effort cleanup failures
-    } finally {
-      this.forgetFiles();
-      this.promptMarkerState = undefined;
+      // Another session still uses the folder.
+    }
+  }
+
+  /**
+   * Every file of the session has its token in the name: marker, request, output
+   * and bootstrap, the input revision, and one marker per command request.
+   */
+  private async listFiles(
+    sftp: ssh2.SFTPWrapper,
+    directory: string,
+  ): Promise<string[]> {
+    try {
+      const entries = await sftpReaddir(sftp, directory);
+      return entries
+        .filter(({ filename }) => filename.includes(this.commandProtocolToken))
+        .map(({ filename }) => joinRemotePath(directory, filename));
+    } catch (error) {
+      if (isSftpNotFoundError(error)) return [];
+      return [
+        this.promptMarkerPath,
+        this.commandRequestPath,
+        this.commandOutputPath,
+        this.bootstrapPath,
+      ].flatMap((file) => (file ? [normalizeRemotePath(file)] : []));
     }
   }
 

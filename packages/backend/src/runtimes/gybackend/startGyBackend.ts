@@ -1,6 +1,7 @@
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import process from "node:process";
+import { SSH_KNOWN_HOSTS_FILE_NAME } from "../../services/ssh/SshHostKeys";
 import { TerminalService } from "../../services/TerminalService";
 import { FileSystemService } from "../../services/FileSystemService";
 import { FileTransferService } from "../../services/FileTransferService";
@@ -97,6 +98,7 @@ export async function startGyBackend(): Promise<void> {
   const terminalService = new TerminalService({
     terminalStateStore,
     terminalPersistenceStore,
+    sshKnownHostsPath: path.join(dataDir, SSH_KNOWN_HOSTS_FILE_NAME),
   });
   const fileSystemService = new FileSystemService(terminalService);
   const fileTransferService = new FileTransferService(
@@ -245,6 +247,7 @@ export async function startGyBackend(): Promise<void> {
     for (const terminal of terminalService.getDisplayTerminals()) {
       terminalService.kill(terminal.id);
     }
+    await terminalService.closeBackends();
 
     process.exit(0);
   };

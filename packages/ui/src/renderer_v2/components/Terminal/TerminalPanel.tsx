@@ -502,9 +502,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                       runtimeState={tab.runtimeState || "initializing"}
                       connectionStatusLabel={t.terminal.connecting}
                       connectionStatus={tab.connectionStatus}
+                      hiddenConnectionCardAt={tab.hiddenConnectionCardAt}
+                      onHiddenConnectionCardChange={(updatedAt) =>
+                        store.setHiddenConnectionCardAt(tab.id, updatedAt)
+                      }
                       disconnectedStatusLabel={t.terminal.disconnected}
                       connectionCardLabels={{
                         connecting: t.terminal.connecting,
+                        notice: t.terminal.connectionNotice,
                         failed: t.terminal.connectionFailed,
                         reconnect: t.layout.reconnectTab,
                         hide: t.terminal.connectionHide,

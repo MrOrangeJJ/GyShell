@@ -33,6 +33,8 @@ export class SshSession implements CompletedRuntimeWithEviction {
   readonly sshConfig: SSHConnectionConfig | undefined;
   readonly commandProtocolToken: string;
   observedHostKey: Buffer | undefined;
+  /** The keys of the jump hosts it goes through, by hostKeyName(). */
+  readonly jumpHostKeys = new Map<string, Buffer>();
 
   readonly events = new SshSessionEvents();
   readonly shell: SshInteractiveShell;
@@ -52,6 +54,8 @@ export class SshSession implements CompletedRuntimeWithEviction {
 
   transportShutdownStarted = false;
   fatalCloseStarted = false;
+  /** The host closed the connection: nothing on it can be cleaned up any more. */
+  connectionLost = false;
   discardOnExit = false;
   completedRuntimeEvictionTimer: ReturnType<typeof setTimeout> | undefined;
 

@@ -499,6 +499,7 @@ export const en = {
     connecting: "Connecting",
     disconnected: "Disconnected",
     connectionFailed: "Connection failed",
+    connectionNotice: "Notice",
     connectionHide: "Hide",
     newTab: "New Tab",
     searchPlaceholder: "Find in terminal...",

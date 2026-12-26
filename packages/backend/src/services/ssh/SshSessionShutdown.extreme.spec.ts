@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import * as net from "node:net";
+import * as path from "node:path";
 import { PortForwardType, type SSHConnectionConfig } from "../../types";
 import { SftpChunkWrites } from "./SftpChunkWrites";
 import { SshSession } from "./SshSession";
@@ -12,6 +13,8 @@ import { SshSystemInfo } from "./SshSystemInfo";
 
 const ID = "terminal";
 const TOKEN = "0123456789abcdef0123456789abcdef";
+/** Of another session on the same host. */
+const FOREIGN_FILE = `C:/T/GyShell/prompt-markers/gyshell-prompt-${"f".repeat(32)}.log`;
 const TUNNELS: SSHConnectionConfig["tunnels"] = [
   {
     id: "local",
@@ -51,12 +54,20 @@ class FakeHost extends EventEmitter {
   readonly openHandles = new Set<string>();
   readonly remoteForwards = new Set<string>();
   readonly closed: string[] = [];
+  /** Files that cannot be deleted yet, as one a Windows process has open. */
+  readonly locked = new Set<string>();
+  readonly commands: string[] = [];
   private sftpEnded = false;
 
   readonly shell = Object.assign(new EventEmitter(), {
     setWindow: () => {},
     pause: () => {},
-    end: () => this.closed.push("shell"),
+    // As OpenSSH: only closing the channel ends the shell and what it runs.
+    end: () => {},
+    close: () => {
+      this.closed.push("shell");
+      setTimeout(() => this.locked.clear(), 250);
+    },
     destroy: () => this.closed.push("shell"),
   });
 
@@ -66,14 +77,26 @@ class FakeHost extends EventEmitter {
       rest.at(-1)();
     },
     chmod: (_file: string, _mode: number, callback: () => void) => callback(),
-    unlink: (file: string, callback: () => void) => {
+    unlink: (file: string, callback: (error?: Error) => void) => {
       // As ssh2: a request made after the channel ended is never answered.
       if (this.sftpEnded) return;
+      if (this.locked.has(file)) return callback(new Error("in use"));
       this.files.delete(file);
       callback();
     },
-    readdir: (_path: string, callback: (e: null, l: []) => void) =>
-      callback(null, []),
+    readdir: (
+      directory: string,
+      callback: (error: null, list: Array<{ filename: string }>) => void,
+    ) => {
+      if (this.sftpEnded) return;
+      const inside = [...this.files].filter(
+        (file) => path.posix.dirname(file) === directory,
+      );
+      callback(
+        null,
+        inside.map((file) => ({ filename: path.posix.basename(file) })),
+      );
+    },
     rmdir: (_path: string, callback: () => void) => callback(),
     open: (
       file: string,
@@ -99,6 +122,7 @@ class FakeHost extends EventEmitter {
   }
 
   exec(command: string, callback: (error?: Error, stream?: any) => void): void {
+    this.commands.push(command);
     if (!command.includes("-EncodedCommand")) {
       callback(new Error("exec is refused"));
       return;
@@ -133,6 +157,21 @@ const releasableParts = (session: SshSession): string[] =>
   Object.keys(session).filter(
     (name) => typeof (session as any)[name]?.release === "function",
   );
+
+/** A session that has only just connected. */
+const createStartingSession = async () => {
+  const host = new FakeHost();
+  const sessions = new SshSessionRegistry();
+  const shutdown = new SshSessionShutdown(sessions, () => {});
+  const session = new SshSession({
+    id: ID,
+    client: host as any,
+    commandProtocolToken: TOKEN,
+  });
+  sessions.activate(session);
+  await session.sftp.open();
+  return { host, shutdown, session };
+};
 
 const createWorld = async (shellKind: ShellKind = "unix") => {
   const host = new FakeHost();
@@ -182,6 +221,19 @@ const createWorld = async (shellKind: ShellKind = "unix") => {
   assert.ok(listener.listening);
   assert.deepEqual([...host.remoteForwards], ["0.0.0.0:9000"]);
   assert.equal(host.files.size, 1, "the bootstrap file should be staged");
+  if (shellKind === "powershell") {
+    // What the remote shell and the tracking write during a session.
+    const marker = session.sidecar.promptMarkerPath!;
+    for (const file of [
+      marker,
+      session.sidecar.commandRequestPath!,
+      session.sidecar.commandOutputPath!,
+      `${marker}.input-revision`,
+      `${marker}.${"ab".repeat(16)}`,
+    ])
+      host.files.add(file);
+  }
+  host.files.add(FOREIGN_FILE);
   assert.equal(host.openHandles.size, 1);
   assert.ok(session.systemInfo.retryTimer, "a system info retry should wait");
 
@@ -224,14 +276,14 @@ for (const [name, end] of Object.entries(waysToEnd)) {
         assert.ok(session.initializationAbortController.signal.aborted);
         assert.equal(session.initializationState, "failed");
         assert.equal(sessions.get(ID), undefined);
+        await world.shutdown.whenClosed();
         await settle();
         const parts = releasableParts(session);
-        // The staged Unix script: only a Unix session has one, and a broken
-        // transport has no channel left through which to delete it.
+        // A broken transport has no channel left through which to delete files.
         const expected = parts.filter(
           (part) =>
-            part !== "unixBootstrap" ||
-            (shellKind === "unix" && name !== "broken transport"),
+            name !== "broken transport" ||
+            !["unixBootstrap", "sidecar"].includes(part),
         );
         assert.deepEqual(
           expected.filter((part) => !released.has(part)),
@@ -245,14 +297,7 @@ for (const [name, end] of Object.entries(waysToEnd)) {
           "shell",
         ]);
         if (name !== "broken transport") {
-          // Sidecar files are deleted best effort only: nothing waits for it.
-          if (shellKind === "unix") {
-            assert.deepEqual(
-              [...host.files],
-              [],
-              "the staged script must be deleted",
-            );
-          }
+          assert.deepEqual([...host.files], [FOREIGN_FILE], "files left");
           assert.ok(
             host.closed.lastIndexOf("client") === host.closed.length - 1,
             "the connection must outlive the cleanup that needs it",
@@ -280,11 +325,114 @@ for (const [name, end] of Object.entries(waysToEnd)) {
 }
 
 await runCase(
+  "a file that is still in use is deleted once the ending shell lets go of it",
+  async () => {
+    const { host, shutdown, session } = await createWorld("powershell");
+    const output = session.sidecar.commandOutputPath!;
+    host.locked.add(output);
+
+    shutdown.kill(ID);
+    await settle();
+    assert.deepEqual([...host.files], [output, FOREIGN_FILE]);
+    assert.ok(!host.closed.includes("client"));
+    await shutdown.whenClosed();
+    assert.deepEqual([...host.files], [FOREIGN_FILE]);
+    assert.equal(host.closed.at(-1), "client");
+  },
+);
+
+for (const shellKind of ["unix", "powershell"] as const) {
+  await runCase(
+    `a ${shellKind} bootstrap file still being written when the session ends is deleted too`,
+    async () => {
+      const { host, shutdown, session } = await createStartingSession();
+      let finishWriting!: () => void;
+      const { writeFile } = host.sftpChannel;
+      host.sftpChannel.writeFile = (file, data, ...rest) => {
+        finishWriting = () => writeFile(file, data, ...rest);
+      };
+      const staging =
+        shellKind === "unix"
+          ? session.unixBootstrap.stage()
+          : session.sidecar.bootstrap();
+      await settle();
+
+      shutdown.kill(ID);
+      await settle();
+      assert.ok(!host.closed.includes("client"), "the write must be awaited");
+      finishWriting();
+      await staging;
+      await shutdown.whenClosed();
+      assert.deepEqual([...host.files], []);
+      assert.equal(host.closed.at(-1), "client");
+    },
+  );
+}
+
+await runCase(
+  "a Unix bootstrap that cannot be written over SFTP is not written another way once the session ended",
+  async () => {
+    const { host, shutdown, session } = await createStartingSession();
+    let failWriting!: () => void;
+    host.sftpChannel.writeFile = (_file, _data, ...rest) => {
+      failWriting = () => rest.at(-1)(new Error("denied"));
+    };
+    const staging = session.unixBootstrap.stage();
+    await settle();
+    shutdown.kill(ID);
+    failWriting();
+    await assert.rejects(staging, /ended while/);
+    await shutdown.whenClosed();
+    assert.deepEqual(host.commands, []);
+  },
+);
+
+await runCase(
+  "a bootstrap survives another session removing the folder they share",
+  async () => {
+    const { host, session } = await createStartingSession();
+    const { writeFile } = host.sftpChannel;
+    let attempts = 0;
+    host.sftpChannel.writeFile = (file, data, ...rest) => {
+      attempts += 1;
+      if (attempts > 1) return writeFile(file, data, ...rest);
+      rest.at(-1)(Object.assign(new Error("No such file"), { code: 2 }));
+    };
+    await session.sidecar.bootstrap();
+    assert.equal(attempts, 2);
+    assert.equal(host.files.size, 1);
+    assert.equal(
+      session.sidecar.commandTrackingMode,
+      "windows-powershell-sidecar",
+    );
+  },
+);
+
+await runCase(
+  "a session that ended while its bootstrap was prepared writes nothing more",
+  async () => {
+    const { host, session } = await createStartingSession();
+    const bootstrap = session.sidecar.bootstrap();
+    await session.sidecar.release();
+    await bootstrap;
+    assert.deepEqual([...host.files], []);
+    assert.equal(session.sidecar.needsCleanup, false);
+  },
+);
+
+await runCase(
   "a setup step that finishes after the end is closed by its own check",
   async () => {
     const { host, sessions, shutdown, session } = await createWorld();
     assert.equal(shutdown.stopIfInactive(session), false);
     shutdown.exitOnce(session, 0);
+    assert.equal(shutdown.stopIfInactive(session), true);
+    assert.ok(
+      !host.closed.includes("sftp"),
+      "the channel that deletes the staged file must stay open until then",
+    );
+    await shutdown.whenClosed();
+    assert.deepEqual([...host.files], [FOREIGN_FILE]);
 
     // Simulates a listener whose listen() completed during the shutdown.
     const late = net.createServer();

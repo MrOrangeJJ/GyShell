@@ -619,7 +619,7 @@ export class TerminalRuntimeLauncher {
     if (!tab || !event?.text) return
     const next = reduceConnectionStatus(
       tab.connectionStatus,
-      { level: event.level, text: event.text, at: Date.now() },
+      { ...event, at: Date.now() },
       tab.runtimeState === 'ready',
     )
     if (next === tab.connectionStatus) return

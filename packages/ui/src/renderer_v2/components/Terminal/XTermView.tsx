@@ -186,6 +186,9 @@ interface XTermViewProps {
   runtimeState?: "initializing" | "ready" | "exited";
   connectionStatusLabel: string;
   connectionStatus?: TerminalConnectionStatus;
+  /** `updatedAt` of the connection card the user hid; kept with the tab, which outlives this view. */
+  hiddenConnectionCardAt?: number;
+  onHiddenConnectionCardChange?: (updatedAt?: number) => void;
   disconnectedStatusLabel: string;
   connectionCardLabels?: TerminalConnectionCardLabels;
   onReconnect?: () => void;
@@ -1603,8 +1606,6 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     const commandDraftFailureTimerRef = useRef<number | null>(null);
     const lastHandledDraftRequestIdRef = useRef(0);
     const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
-    const [hiddenConnectionFailureAt, setHiddenConnectionFailureAt] =
-      useState<number | null>(null);
     const [commandDraftOpen, setCommandDraftOpen] = useState(false);
     const [commandDraftInput, setCommandDraftInput] = useState("");
     const [commandDraftPending, setCommandDraftPending] = useState(false);
@@ -2178,7 +2179,10 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     const blockLabels = props.blockLabels;
     const connectionFailureReason =
       props.connectionStatus?.phase === "failed"
-        ? props.connectionStatus.lines.map((line) => line.text).join(" · ")
+        ? props.connectionStatus.lines
+            .filter((line) => line.level === "error")
+            .map((line) => line.text)
+            .join(" · ")
         : "";
     const usesNormalBuffer =
       runtimeRef.current?.term.buffer.active.type === "normal";
@@ -2506,7 +2510,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
             type="button"
             className="terminal-connection-status is-exited is-failed"
             title={connectionFailureReason}
-            onClick={() => setHiddenConnectionFailureAt(null)}
+            onClick={() => props.onHiddenConnectionCardChange?.()}
           >
             <span>{props.disconnectedStatusLabel}</span>
             <span className="terminal-connection-status-reason">
@@ -2617,16 +2621,24 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
           <TerminalConnectionStatusCard
             status={props.connectionStatus}
             hidden={
-              props.connectionStatus?.phase === "failed" &&
-              hiddenConnectionFailureAt === props.connectionStatus.updatedAt
+              props.connectionStatus !== undefined &&
+              props.connectionStatus.phase !== "connecting" &&
+              props.hiddenConnectionCardAt === props.connectionStatus.updatedAt
             }
             labels={props.connectionCardLabels}
             onReconnect={props.onReconnect}
-            onHide={() =>
-              setHiddenConnectionFailureAt(
-                props.connectionStatus?.updatedAt ?? null,
-              )
-            }
+            onHide={() => {
+              props.onHiddenConnectionCardChange?.(
+                props.connectionStatus?.updatedAt,
+              );
+              // The button that had the focus is gone; typing goes on.
+              if (
+                props.connectionStatus?.phase === "notice" &&
+                props.terminalViewMode === "classic"
+              ) {
+                runtimeRef.current?.term.focus();
+              }
+            }}
           />
           {runtimeTerminal && props.terminalViewMode === "classic" ? (
             <TerminalSessionDividerOverlay

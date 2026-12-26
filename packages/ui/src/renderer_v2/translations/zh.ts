@@ -487,6 +487,7 @@ export const zh = {
     connecting: "连接中",
     disconnected: "已断开",
     connectionFailed: "连接失败",
+    connectionNotice: "提示",
     connectionHide: "隐藏",
     newTab: "新标签页",
     searchPlaceholder: "在终端中查找...",

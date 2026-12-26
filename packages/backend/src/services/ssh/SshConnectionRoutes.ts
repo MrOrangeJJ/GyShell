@@ -2,10 +2,13 @@ import * as fs from "fs";
 import * as net from "net";
 import { SocksClient } from "socks";
 import * as ssh2 from "ssh2";
+import type { TerminalConnectionStatusFlags } from "@gyshell/shared";
 import type {
   SSHConnectionConfig,
   TerminalConnectionStatusLevel,
 } from "../../types";
+import { connectViaHttpProxy } from "./httpProxyTunnel";
+import { hostKeyName, requireHostKey, type SshHostKeys } from "./SshHostKeys";
 
 const SSH_CONNECT_READY_TIMEOUT_MS = 20_000;
 const SSH_KEEPALIVE_INTERVAL_MS = 30_000;
@@ -15,18 +18,24 @@ const SSH_DIRECT_CONTROL_READY_TIMEOUT_MS = 4_000;
 type SshStatusReporter = (
   level: TerminalConnectionStatusLevel,
   text: string,
+  flags?: TerminalConnectionStatusFlags,
 ) => void;
 
 interface SshRouteConnectOptions {
   signal?: AbortSignal;
   readyTimeoutMs?: number;
   forwardTimeoutMs?: number;
+  /** Told the key of each jump host that was accepted, by hostKeyName(). */
+  onJumpHostKey?: (name: string, key: Buffer) => void;
+  /** Accepts these keys only, whatever is stored: the route of a running session. */
+  requiredJumpHostKeys?: ReadonlyMap<string, Buffer>;
 }
 
 /** What an executor connection needs to know about the session it repeats. */
 interface SshExecutorTarget {
   sshConfig?: SSHConnectionConfig;
   observedHostKey?: Buffer;
+  jumpHostKeys?: ReadonlyMap<string, Buffer>;
 }
 
 export const createRouteAbortError = (): Error => {
@@ -105,40 +114,6 @@ async function connectViaSocks5Proxy(opts: {
   return info.socket;
 }
 
-async function connectViaHttpProxy(opts: {
-  proxyHost: string;
-  proxyPort: number;
-  proxyUsername?: string;
-  proxyPassword?: string;
-  dstHost: string;
-  dstPort: number;
-}): Promise<net.Socket> {
-  // socks library also supports HTTP proxies via type: 1 (or we can use it for CONNECT)
-  // However, for maximum compatibility with standard HTTP proxies, we'll use SocksClient's HTTP support
-  const info = await SocksClient.createConnection({
-    proxy: {
-      host: opts.proxyHost,
-      port: opts.proxyPort,
-      type: 5, // Default to 5, but we will check if socks supports HTTP directly or if we need another approach
-      userId: opts.proxyUsername,
-      password: opts.proxyPassword,
-    },
-    command: "connect",
-    destination: {
-      host: opts.dstHost,
-      port: opts.dstPort,
-    },
-    timeout: 10000,
-  }).catch(async (err) => {
-    // If socks library fails or doesn't support the specific HTTP proxy,
-    // we could fallback to a specialized HTTP tunnel library if needed.
-    // But for now, let's stick to the most robust way.
-    throw err;
-  });
-
-  return info.socket;
-}
-
 async function awaitRouteSocketWithCancellation(
   socketPromise: Promise<net.Socket>,
   signal?: AbortSignal,
@@ -177,10 +152,12 @@ interface JumpConnection {
   jumpClient: ssh2.Client;
   jumpSock?: net.Socket;
   signal?: AbortSignal;
+  /** Checks the jump host's own key. */
+  guardHostKey: (connectConfig: ssh2.ConnectConfig) => void;
 }
 
 function connectJumpClient(
-  { jumpId, jumpClient, jumpSock, signal }: JumpConnection,
+  { jumpId, jumpClient, jumpSock, signal, guardHostKey }: JumpConnection,
   jumpHost: SSHConnectionConfig,
   readyTimeoutMs: number,
 ): Promise<void> {
@@ -210,6 +187,7 @@ function connectJumpClient(
     const onAbort = (): void => finish(createRouteAbortError());
     const jumpConnectConfig = buildBaseConnectConfig(jumpHost, jumpSock);
     jumpConnectConfig.readyTimeout = readyTimeoutMs;
+    guardHostKey(jumpConnectConfig);
 
     const keyFileError = applyAuthentication(jumpConnectConfig, jumpHost);
     if (keyFileError) {
@@ -340,6 +318,8 @@ function forwardThroughJumpClient(
  * returned, or here when the route fails or is cancelled.
  */
 export class SshConnectionRoutes {
+  constructor(private readonly hostKeys: SshHostKeys) {}
+
   createSshClient(): ssh2.Client {
     return new ssh2.Client();
   }
@@ -356,7 +336,8 @@ export class SshConnectionRoutes {
       options.forwardTimeoutMs ?? routeReadyTimeoutMs;
     // 1. Handle Jump Host (Recursive)
     if (sshConfig.jumpHost) {
-      const jumpId = `[Jump:${sshConfig.jumpHost.host}]`;
+      const { jumpHost } = sshConfig;
+      const jumpId = `[Jump:${jumpHost.host}]`;
       console.log(`${jumpId} Starting jump host connection flow...`);
       status(
         "info",
@@ -377,8 +358,24 @@ export class SshConnectionRoutes {
         );
       }
 
-      const jump = { jumpId, jumpClient, jumpSock, signal: options.signal };
-      await connectJumpClient(jump, sshConfig.jumpHost, routeReadyTimeoutMs);
+      const jump: JumpConnection = {
+        jumpId,
+        jumpClient,
+        jumpSock,
+        signal: options.signal,
+        guardHostKey: (connectConfig) => {
+          const name = hostKeyName(jumpHost);
+          if (options.requiredJumpHostKeys) {
+            const key = options.requiredJumpHostKeys.get(name);
+            requireHostKey(connectConfig, key);
+            return;
+          }
+          this.hostKeys.guard(connectConfig, jumpHost, status, (key) =>
+            options.onJumpHostKey?.(name, key),
+          );
+        },
+      };
+      await connectJumpClient(jump, jumpHost, routeReadyTimeoutMs);
 
       status(
         "success",
@@ -415,14 +412,7 @@ export class SshConnectionRoutes {
     }
     if (proxy.type === "http") {
       return await awaitRouteSocketWithCancellation(
-        connectViaHttpProxy({
-          proxyHost: proxy.host,
-          proxyPort: proxy.port,
-          proxyUsername: proxy.username,
-          proxyPassword: proxy.password,
-          dstHost: sshConfig.host,
-          dstPort: sshConfig.port,
-        }),
+        connectViaHttpProxy(proxy, sshConfig, options.signal),
         options.signal,
       );
     }
@@ -462,6 +452,7 @@ export class SshConnectionRoutes {
       const routedSocket = await this.openDirectControlRouteSocket(
         sshConfig,
         signal,
+        target.jumpHostKeys,
       );
       if (!routedSocket) return null;
       controlSocket = routedSocket;
@@ -471,8 +462,7 @@ export class SshConnectionRoutes {
     connectConfig.readyTimeout = SSH_DIRECT_CONTROL_READY_TIMEOUT_MS;
     connectConfig.agent = agentSocketPath;
     connectConfig.agentForward = true;
-    connectConfig.hostVerifier = (hostKey: Buffer) =>
-      Buffer.from(hostKey).equals(expectedHostKey);
+    requireHostKey(connectConfig, expectedHostKey);
 
     if (sshConfig.authMethod === "password") {
       connectConfig.password = sshConfig.password;
@@ -539,6 +529,7 @@ export class SshConnectionRoutes {
   private async openDirectControlRouteSocket(
     sshConfig: SSHConnectionConfig,
     signal?: AbortSignal,
+    jumpHostKeys: ReadonlyMap<string, Buffer> = new Map(),
   ): Promise<net.Socket | null> {
     if (signal?.aborted) throw createRouteAbortError();
     return await new Promise<net.Socket | null>((resolve, reject) => {
@@ -567,6 +558,7 @@ export class SshConnectionRoutes {
         signal,
         readyTimeoutMs: SSH_DIRECT_CONTROL_READY_TIMEOUT_MS,
         forwardTimeoutMs: SSH_DIRECT_CONTROL_READY_TIMEOUT_MS,
+        requiredJumpHostKeys: jumpHostKeys,
       })
         .then((socket) => finish(socket ?? null))
         .catch((error: unknown) => {

@@ -449,6 +449,8 @@ export interface TerminalTabModel {
   monitorIdentity?: string;
   /** Transient runtime metadata from the backend; never persisted. */
   connectionStatus?: TerminalListEntry["connectionStatus"];
+  /** `updatedAt` of the connection card the user hid. */
+  hiddenConnectionCardAt?: number;
 }
 type TerminalListPayload = Awaited<
   ReturnType<Window["gyshell"]["terminal"]["list"]>
@@ -683,6 +685,7 @@ export class AppStore {
       reconnectTerminal: action,
       closeTab: action,
       setActiveTerminal: action,
+      setHiddenConnectionCardAt: action,
       setTerminalViewMode: action,
       setTerminalSelection: action,
       setFileSystemClipboard: action,
@@ -4189,6 +4192,11 @@ export class AppStore {
   setTerminalViewMode(viewMode: TerminalViewMode): void {
     if (this.settings?.terminal?.viewMode === viewMode) return;
     void this.setTerminalSettings({ viewMode });
+  }
+
+  setHiddenConnectionCardAt(tabId: string, updatedAt?: number): void {
+    const tab = this.terminalTabs.find((entry) => entry.id === tabId);
+    if (tab) tab.hiddenConnectionCardAt = updatedAt;
   }
 
   setActiveTerminal(id: string): void {

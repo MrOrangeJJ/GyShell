@@ -2,6 +2,7 @@
 // strong border, panel surface, theme shadow, mono 11px chrome text. All
 // colors come from the runtime theme tokens so light and dark schemes match.
 .terminal-connection-card {
+  --card-tone: var(--danger);
   position: absolute;
   top: 8px;
   right: 8px;
@@ -24,10 +25,20 @@
     pointer-events: none;
   }
 
+  &.is-notice {
+    --card-tone: var(--accent);
+  }
+
+  &.is-notice,
   &.is-failed {
+    display: flex;
+    flex-direction: column;
     width: min(420px, calc(100% - 16px));
-    border-color: color-mix(in srgb, var(--danger) 45%, var(--border-strong));
-    border-left: 2px solid var(--danger);
+    // The last line can be the one that says what to do: scroll only when the
+    // panel is too low to show the whole text.
+    max-height: min(320px, calc(100% - 16px));
+    border-color: color-mix(in srgb, var(--card-tone) 45%, var(--border-strong));
+    border-left: 2px solid var(--card-tone);
   }
 }
 
@@ -75,23 +86,24 @@
 
 .terminal-connection-card-head {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   height: 26px;
   padding: 0 4px 0 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--danger) 20%, transparent);
-  background: color-mix(in srgb, var(--danger) 8%, var(--panel-bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--card-tone) 20%, transparent);
+  background: color-mix(in srgb, var(--card-tone) 8%, var(--panel-bg));
 
   > svg {
     flex: none;
-    color: var(--danger);
+    color: var(--card-tone);
   }
 }
 
 .terminal-connection-card-title {
   flex: 1;
   min-width: 0;
-  color: var(--danger);
+  color: var(--card-tone);
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.6px;
@@ -144,7 +156,7 @@
 }
 
 .terminal-connection-card-body {
-  max-height: 132px;
+  min-height: 0;
   overflow: auto;
   padding: 6px 8px 7px 10px;
   user-select: text;

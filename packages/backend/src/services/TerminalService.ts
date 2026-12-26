@@ -105,6 +105,8 @@ interface TerminalServiceOptions {
   terminalStateStore?: TerminalStateStore | null
   terminalPersistenceStore?: TerminalPersistenceStore | null
   terminalHistoryEnabled?: boolean
+  /** Where the keys of known SSH hosts are kept. Without it, only in memory. */
+  sshKnownHostsPath?: string
 }
 
 /**
@@ -148,7 +150,10 @@ export class TerminalService {
   constructor(options?: TerminalServiceOptions) {
     const { backends, terminals, screens, shell, events, metadata } = this
     backends.set('local', new NodePtyBackend())
-    backends.set('ssh', new SSHBackend())
+    backends.set(
+      'ssh',
+      new SSHBackend({ knownHostsPath: options?.sshKnownHostsPath })
+    )
 
     // State owners. All of them except the self-releasing operation queues
     // (lifecycle, promptFileIo) belong in `stateOwners` below.
@@ -290,6 +295,14 @@ export class TerminalService {
 
   closePersistedState(): void {
     this.persistence.close()
+  }
+
+  /**
+   * The last thing before the process exits: ends the backends' sessions and
+   * waits, for a few seconds at most, until SSH hosts are left clean.
+   */
+  closeBackends(): Promise<void> {
+    return this.backends.closeAll()
   }
 
   restorePersistedTerminals(): Promise<RestoreTerminalResult> {

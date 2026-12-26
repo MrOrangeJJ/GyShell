@@ -1,7 +1,8 @@
 import type { SshSession } from "./SshSession";
 import type { SshSessionRegistry } from "./SshSessionRegistry";
 
-const SSH_TRANSPORT_CLEANUP_GRACE_MS = 1_000;
+/** How long a connection may stay open to delete the files staged on the host. */
+const REMOTE_CLEANUP_GRACE_MS = 3_000;
 
 /**
  * Every way a session can end: killed, exited, broken transport, or found dead
@@ -9,6 +10,9 @@ const SSH_TRANSPORT_CLEANUP_GRACE_MS = 1_000;
  * the setup step closes what it just opened itself (`stopIfInactive`).
  */
 export class SshSessionShutdown {
+  /** Ended sessions whose connection is still deleting their files on the host. */
+  private readonly cleaningUp = new Map<SshSession, Promise<void>>();
+
   constructor(
     private readonly sessions: SshSessionRegistry,
     private readonly closeChunkWrites: (ptyId: string) => void,
@@ -20,8 +24,6 @@ export class SshSessionShutdown {
     if (session) {
       session.discardOnExit = true;
       session.cancelInitialization();
-      // Before the SFTP channel ends, so at least the first request gets out.
-      this.releaseSidecarFiles(session);
       this.releaseResources(session);
     }
     this.sessions.discard(ptyId);
@@ -36,9 +38,6 @@ export class SshSessionShutdown {
     session.cancelInitialization();
     this.releaseResources(session);
     this.sessions.retire(session);
-    // The SFTP channel has ended by now, so this mostly forgets the files; the
-    // next bootstrap on the host sweeps stale ones.
-    this.releaseSidecarFiles(session);
     session.events.notifyExit();
   }
 
@@ -58,17 +57,22 @@ export class SshSessionShutdown {
 
   /**
    * Checked by setup after every step. True means the session is over and
-   * the forwards, shell and SFTP channel it may have opened are closed again. A
-   * bootstrap script still being written then stays on the host.
+   * the forwards, shell and SFTP channel it may have opened are closed again,
+   * the channel only once the session's files on the host are deleted.
    */
   stopIfInactive(session: SshSession): boolean {
     if (this.isActive(session)) return false;
     session.portForwards.releaseLate();
     if (session.fatalCloseStarted || session.events.hasExited) {
       session.shell.destroy();
-      session.sftp.release();
+      if (!this.cleaningUp.has(session)) session.sftp.release();
     }
     return true;
+  }
+
+  /** Settles once no ended session has work left on its host. */
+  async whenClosed(): Promise<void> {
+    await Promise.all(this.cleaningUp.values());
   }
 
   private isActive(session: SshSession): boolean {
@@ -95,16 +99,11 @@ export class SshSessionShutdown {
   }
 
   /**
-   * Separate from the list only because kill and exit run it at different points.
-   * Best effort: nothing waits for it, and requests still queued when the SFTP
-   * channel ends are dropped. What stays on the host is removed by a later
-   * bootstrap there, once it is stale.
+   * Shell, SFTP channel and client. The files staged on the host need the
+   * connection to be deleted, so it stays open for that, within a limit. When
+   * the connection itself is gone they stay; a later PowerShell bootstrap on the
+   * host removes stale ones.
    */
-  private releaseSidecarFiles(session: SshSession): void {
-    void session.sidecar.release().catch(() => {});
-  }
-
-  /** Shell, SFTP channel and client; first the file that needs them to go away. */
   private closeTransport(session: SshSession): void {
     if (session.transportShutdownStarted) return;
     session.transportShutdownStarted = true;
@@ -119,6 +118,7 @@ export class SshSessionShutdown {
       return;
     }
 
+    // First, so that the remote shell stops writing the files being deleted.
     session.shell.end();
 
     const closeConnection = (): void => {
@@ -127,19 +127,29 @@ export class SshSessionShutdown {
         session.client.end();
       } catch {}
     };
-    if (!session.unixBootstrap.needsCleanup) {
+    const { unixBootstrap, sidecar } = session;
+    if (
+      session.connectionLost ||
+      !(unixBootstrap.needsCleanup || sidecar.needsCleanup)
+    ) {
       closeConnection();
       return;
     }
 
-    let finished = false;
+    let reportClosed!: () => void;
+    this.cleaningUp.set(
+      session,
+      new Promise<void>((resolve) => (reportClosed = resolve)),
+    );
     const finish = (): void => {
-      if (finished) return;
-      finished = true;
+      if (!this.cleaningUp.delete(session)) return;
       clearTimeout(timer);
       closeConnection();
+      reportClosed();
     };
-    const timer = setTimeout(finish, SSH_TRANSPORT_CLEANUP_GRACE_MS);
-    void session.unixBootstrap.release().then(finish, finish);
+    const timer = setTimeout(finish, REMOTE_CLEANUP_GRACE_MS);
+    void Promise.allSettled([unixBootstrap.release(), sidecar.release()]).then(
+      finish,
+    );
   }
 }

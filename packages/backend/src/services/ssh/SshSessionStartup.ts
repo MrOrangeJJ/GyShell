@@ -4,6 +4,7 @@ import {
   buildBaseConnectConfig,
   type SshConnectionRoutes,
 } from "./SshConnectionRoutes";
+import type { SshHostKeys } from "./SshHostKeys";
 import type { SshSession } from "./SshSession";
 import type { SshSessionShutdown } from "./SshSessionShutdown";
 import type { SshShellInitializer } from "./SshShellInitializer";
@@ -16,6 +17,7 @@ import type { SshShellInitializer } from "./SshShellInitializer";
 export class SshSessionStartup {
   constructor(
     private readonly routes: SshConnectionRoutes,
+    private readonly hostKeys: SshHostKeys,
     private readonly initializer: SshShellInitializer,
     private readonly shutdown: SshSessionShutdown,
   ) {}
@@ -30,10 +32,14 @@ export class SshSessionStartup {
     this.watchConnectionEnd(session);
 
     const connectConfig = buildBaseConnectConfig(sshConfig);
-    connectConfig.hostVerifier = (hostKey: Buffer) => {
-      session.observedHostKey = Buffer.from(hostKey);
-      return true;
-    };
+    this.hostKeys.guard(
+      connectConfig,
+      sshConfig,
+      (level, text, flags) => session.events.emitStatus(level, text, flags),
+      (key) => {
+        session.observedHostKey = key;
+      },
+    );
 
     const keyFileError = applyAuthentication(connectConfig, sshConfig);
     if (keyFileError) {
@@ -58,8 +64,11 @@ export class SshSessionStartup {
       );
       const sock = await this.routes.buildConnectSocketIfNeeded(
         sshConfig,
-        (level, text) => session.events.emitStatus(level, text),
-        { signal: session.initializationAbortController.signal },
+        (level, text, flags) => session.events.emitStatus(level, text, flags),
+        {
+          signal: session.initializationAbortController.signal,
+          onJumpHostKey: (name, key) => session.jumpHostKeys.set(name, key),
+        },
       );
       if (this.shutdown.stopIfInactive(session)) {
         try {
@@ -108,13 +117,12 @@ export class SshSessionStartup {
       }
     });
 
-    session.client.on("end", () => {
+    const onConnectionLost = (): void => {
+      session.connectionLost = true;
       this.shutdown.exitOnce(session, -1);
-    });
-
-    session.client.on("close", () => {
-      this.shutdown.exitOnce(session, -1);
-    });
+    };
+    session.client.on("end", onConnectionLost);
+    session.client.on("close", onConnectionLost);
   }
 
   private async prepareSession(
@@ -141,7 +149,12 @@ export class SshSessionStartup {
     } catch (e: any) {
       if (this.shutdown.stopIfInactive(session)) return;
       console.error(`[SSH] Port forward setup failed:`, e);
-      session.events.emitStatus("error", `Port forward failed: ${e.message}`);
+      // Not an error: the shell opens all the same. It must not go unnoticed.
+      session.events.emitStatus(
+        "warning",
+        `Port forward failed: ${e.message}`,
+        { keep: true },
+      );
       // We continue anyway to allow shell access
     }
     if (this.shutdown.stopIfInactive(session)) return;
@@ -287,7 +300,9 @@ export class SshSessionStartup {
             ? ""
             : session.shell.takeIncompleteText();
           if (remaining) handleShellData(remaining);
-          emitExit(typeof code === "number" ? code : 0);
+          // A shell that GyShell closed itself has no exit code.
+          const closed = session.transportShutdownStarted ? -1 : 0;
+          emitExit(typeof code === "number" ? code : closed);
         });
 
         void this.initializer.run(session, stream, emitExit).catch((error) => {

@@ -26,6 +26,7 @@ import {
 import { sftpRealpath } from "./ssh/sftpOperations";
 import { SshConnectionRoutes } from "./ssh/SshConnectionRoutes";
 import { SshDirectFileTransfer } from "./ssh/SshDirectFileTransfer";
+import { SshHostKeys } from "./ssh/SshHostKeys";
 import { SshRemoteFileSystem } from "./ssh/SshRemoteFileSystem";
 import { SshSession } from "./ssh/SshSession";
 import { SshSessionRegistry } from "./ssh/SshSessionRegistry";
@@ -48,7 +49,8 @@ import {
  */
 export class SSHBackend implements TerminalBackend, TerminalFileSystemBackend {
   private readonly sessions = new SshSessionRegistry();
-  private readonly routes = new SshConnectionRoutes();
+  private readonly hostKeys: SshHostKeys;
+  private readonly routes: SshConnectionRoutes;
   private readonly directFileTransfer = new SshDirectFileTransfer();
   private readonly systemInfo = new SshSystemInfo((ptyId) =>
     this.sessions.get(ptyId),
@@ -71,11 +73,19 @@ export class SSHBackend implements TerminalBackend, TerminalFileSystemBackend {
     this.chunkWrites.closeForTerminal(ptyId),
   );
   private readonly shellInitializer = new SshShellInitializer(this.sessions);
-  private readonly startup = new SshSessionStartup(
-    this.routes,
-    this.shellInitializer,
-    this.shutdown,
-  );
+  private readonly startup: SshSessionStartup;
+
+  /** Without a file, host keys are remembered only until the process ends. */
+  constructor(options: { knownHostsPath?: string } = {}) {
+    this.hostKeys = new SshHostKeys(options.knownHostsPath);
+    this.routes = new SshConnectionRoutes(this.hostKeys);
+    this.startup = new SshSessionStartup(
+      this.routes,
+      this.hostKeys,
+      this.shellInitializer,
+      this.shutdown,
+    );
+  }
 
   // Session lifecycle
 
@@ -103,6 +113,12 @@ export class SSHBackend implements TerminalBackend, TerminalFileSystemBackend {
 
   kill(ptyId: string): void {
     this.shutdown.kill(ptyId);
+  }
+
+  /** Ends every session and waits until the hosts are left clean. */
+  async close(): Promise<void> {
+    for (const ptyId of this.sessions.liveIds()) this.shutdown.kill(ptyId);
+    await this.shutdown.whenClosed();
   }
 
   onData(ptyId: string, callback: (data: string) => void): void {

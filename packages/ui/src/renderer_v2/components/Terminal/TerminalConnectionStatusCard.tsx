@@ -1,9 +1,18 @@
-import { Check, CircleAlert, LoaderCircle, RotateCw, TriangleAlert, X } from "lucide-react";
+import {
+  Check,
+  CircleAlert,
+  Info,
+  LoaderCircle,
+  RotateCw,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import type { TerminalConnectionStatus } from "@gyshell/shared";
 import "./terminalConnectionStatusCard.scss";
 
 export type TerminalConnectionCardLabels = {
   connecting: string;
+  notice: string;
   failed: string;
   reconnect: string;
   hide: string;
@@ -11,6 +20,7 @@ export type TerminalConnectionCardLabels = {
 
 const DEFAULT_LABELS: TerminalConnectionCardLabels = {
   connecting: "Connecting",
+  notice: "Notice",
   failed: "Connection failed",
   reconnect: "Reconnect",
   hide: "Hide",
@@ -26,6 +36,8 @@ const MAX_PROGRESS_ROWS = 4;
  *
  * - Connecting: a compact, non-interactive progress card that disappears as
  *   soon as the shell is ready.
+ * - Notice: what still matters once connected, such as the host key of a new
+ *   server, stays on screen until the user hides it.
  * - Failed: the reason stays on screen (selectable) with Reconnect, until the
  *   user hides it or reconnects. The footer keeps the reason after hiding.
  */
@@ -44,13 +56,20 @@ export function TerminalConnectionStatusCard({
 }) {
   if (!status || status.lines.length === 0 || hidden) return null;
 
-  if (status.phase === "failed") {
+  if (status.phase !== "connecting") {
+    const failed = status.phase === "failed";
+    const HeadIcon = failed ? CircleAlert : Info;
     return (
-      <section className="terminal-connection-card is-failed" role="alert">
+      <section
+        className={`terminal-connection-card is-${status.phase}`}
+        role={failed ? "alert" : "status"}
+      >
         <header className="terminal-connection-card-head">
-          <CircleAlert size={13} aria-hidden="true" />
-          <span className="terminal-connection-card-title">{labels.failed}</span>
-          {onReconnect ? (
+          <HeadIcon size={13} aria-hidden="true" />
+          <span className="terminal-connection-card-title">
+            {failed ? labels.failed : labels.notice}
+          </span>
+          {failed && onReconnect ? (
             <button
               type="button"
               className="terminal-connection-card-action"

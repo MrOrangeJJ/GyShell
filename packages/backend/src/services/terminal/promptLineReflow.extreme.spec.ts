@@ -85,6 +85,36 @@ const main = async () => {
     midLine
   )
 
+  // One line fills the whole scrollback, as minified code without a newline
+  // does. xterm then answers for rows past the last one, all of them wrapped.
+  {
+    const term = new Terminal({ cols: 20, rows: 5, scrollback: 30, allowProposedApi: true })
+    await write(term, 'x'.repeat(20 * 60))
+    const buffer = term.buffer.active
+    check(
+      'a full scrollback has no undefined row after its end (reproduction)',
+      buffer.getLine(buffer.length)?.isWrapped === true
+    )
+    let reads = 0
+    const sequence = buildPromptContinuationClear(
+      {
+        type: buffer.type,
+        cursorX: buffer.cursorX,
+        cursorY: buffer.cursorY,
+        baseY: buffer.baseY,
+        getLine: (y) => {
+          reads += 1
+          if (reads > 1000) throw new Error('the search for the end of the line does not end')
+          return buffer.getLine(y)
+        }
+      },
+      term.rows
+    )
+    check('a line that fills the scrollback clears the viewport only',
+      sequence.split('\x1b[2K').length - 1 === term.rows, sequence)
+    term.dispose()
+  }
+
   // Blanked rows lose the wrapped flag; the redraw re-wraps exactly once.
   {
     const term = new Terminal({ cols: 45, rows: 10, allowProposedApi: true })

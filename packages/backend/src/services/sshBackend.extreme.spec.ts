@@ -3494,8 +3494,7 @@ const run = async (): Promise<void> => {
         "SSH must remain open while cleanup is pending",
       );
       settleCleanup();
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
 
       assertEqual(cleanupCalls, 1, "shutdown cleanup should start only once");
       assertEqual(sftpEnds, 1, "SFTP should close after cleanup settles");
@@ -3523,8 +3522,7 @@ const run = async (): Promise<void> => {
 
       backend.kill("unix-cleanup-reject");
       backend.shutdown.exitOnce(session, -1);
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
 
       assertEqual(
         backend.sessions.live.has("unix-cleanup-reject"),

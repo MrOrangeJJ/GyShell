@@ -150,13 +150,13 @@ Every piece of mutable state has one owning module and one declared lifetime. Ne
 | one agent run | `AgentRunScope` in `services/agent/run/runScope.ts` | one `finally` in `agentRunner.ts` |
 | one SSH session | a part of `SshSession` (`services/ssh/`) with `release()` | the one release list in `SshSessionShutdown` |
 
-The `terminalStateLifetime`, `runScope`, and `SshSessionShutdown` specs fail when an owner is not listed or its state is left behind. State that outlives its tab on purpose, and the modules that release their own state, are declared with a reason at the top of `terminalStateLifetime.extreme.spec.ts`. Files staged on a remote SSH host are deleted best effort: a session that ends abruptly can leave one behind.
+The `terminalStateLifetime`, `runScope`, and `SshSessionShutdown` specs fail when an owner is not listed or its state is left behind. State that outlives its tab on purpose, and the modules that release their own state, are declared with a reason at the top of `terminalStateLifetime.extreme.spec.ts`. Files staged on an SSH host are deleted before the connection closes; one that breaks can leave them behind (see [SSH Connections](./ssh-connections.md)).
 
 ### Where the code lives
 
 - `services/terminal/`: `runtime/` (tabs, generations and guards, launch, exit and close), `output/` (buffers, headless screen, flow control, ConPTY alignment), `shell/` (protocol boundaries, input, Windows prompts, Activities), `commands/` (admission, dispatch, tracking, completion, records), `filesystem/`, `persistence/`.
 - `services/agent/`: `agentCore.ts` wires everything; `graph/` (state, routing, one file per node), `run/` (run scope, runner, fenced saves, checkpoint recovery), `tools/`, `compaction/`, `sessions/`.
-- `services/ssh/`: session parts, connection routes, port forwards, shell bootstraps, the Windows sidecar, SFTP and transfers.
+- `services/ssh/`: session parts, host keys, connection routes, port forwards, shell bootstraps, the Windows sidecar, SFTP and transfers.
 
 ### Adding a gateway operation
 

@@ -20,6 +20,9 @@ interface TerminalPanelProps {
   onClearReconnectError: () => void;
   reconnectingId: string | null;
   reconnectError: string;
+  /** `updatedAt` of the notice the user hid, by terminal. */
+  hiddenNotices: Readonly<Record<string, number | undefined>>;
+  onHideNotice: (terminalId: string, updatedAt?: number) => void;
 }
 
 const OUTPUT_MAX_LINES = 400;
@@ -46,6 +49,41 @@ export function shouldMarkActiveTerminalBufferSeen(
   );
 }
 
+/** The last step while connecting; every reason of a failure; and what still matters once connected, until hidden. */
+const ConnectionStatusLines: React.FC<{
+  status: GatewayTerminalSummary["connectionStatus"];
+  onHide: () => void;
+}> = ({ status, onHide }) => {
+  const { t } = useMobileI18n();
+  if (!status?.lines.length) return null;
+  const lines =
+    status.phase === "connecting" ? status.lines.slice(-1) : status.lines;
+  return (
+    <div
+      className={`terminal-status-lines is-${status.phase}`}
+      role={status.phase === "failed" ? "alert" : "status"}
+    >
+      <div>
+        {lines.map((line, index) => (
+          <p key={`${line.at}-${index}`} className={`is-${line.level}`}>
+            {line.text}
+          </p>
+        ))}
+      </div>
+      {status.phase === "notice" ? (
+        <button
+          type="button"
+          className="terminal-close-btn"
+          aria-label={t.common.close}
+          onClick={onHide}
+        >
+          <X size={14} />
+        </button>
+      ) : null}
+    </div>
+  );
+};
+
 export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   terminals,
   sshConnections,
@@ -58,6 +96,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   onClearReconnectError,
   reconnectingId,
   reconnectError,
+  hiddenNotices,
+  onHideNotice,
 }) => {
   const { t } = useMobileI18n();
   const [createTarget, setCreateTarget] = React.useState<string>("local");
@@ -266,18 +306,21 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
                 </div>
               </div>
 
-              {activeTerminal.connectionStatus?.lines.length ? (
-                <p
-                  className={
-                    activeTerminal.connectionStatus.phase === "failed"
-                      ? "terminal-reconnect-error"
-                      : "terminal-exit-hint"
-                  }
-                  role="status"
-                >
-                  {activeTerminal.connectionStatus.lines.at(-1)?.text}
-                </p>
-              ) : null}
+              <ConnectionStatusLines
+                key={activeTerminal.id}
+                status={
+                  activeTerminal.connectionStatus?.updatedAt ===
+                  hiddenNotices[activeTerminal.id]
+                    ? undefined
+                    : activeTerminal.connectionStatus
+                }
+                onHide={() =>
+                  onHideNotice(
+                    activeTerminal.id,
+                    activeTerminal.connectionStatus?.updatedAt,
+                  )
+                }
+              />
               {canReconnect ? (
                 <p className="terminal-exit-hint">{t.terminal.sshExited}</p>
               ) : null}

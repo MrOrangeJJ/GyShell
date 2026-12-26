@@ -2345,6 +2345,25 @@ button:disabled {
   filter: brightness(0.95);
 }
 
+.terminal-status-lines {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.terminal-status-lines p {
+  margin: 0;
+  user-select: text;
+}
+
+.terminal-status-lines p.is-error {
+  color: var(--danger);
+}
+
 .terminal-exit-hint,
 .terminal-reconnect-error {
   margin: 0;

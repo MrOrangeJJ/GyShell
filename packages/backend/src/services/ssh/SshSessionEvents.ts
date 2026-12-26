@@ -1,3 +1,4 @@
+import type { TerminalConnectionStatusFlags } from "@gyshell/shared";
 import type {
   TerminalBackendStatusEvent,
   TerminalConnectionStatusLevel,
@@ -42,9 +43,17 @@ export class SshSessionEvents {
     });
   }
 
-  emitStatus(level: TerminalConnectionStatusLevel, text: string): void {
+  emitStatus(
+    level: TerminalConnectionStatusLevel,
+    text: string,
+    flags?: TerminalConnectionStatusFlags,
+  ): void {
     if (this.exitEmitted) return;
-    const event: TerminalBackendStatusEvent = { level, text };
+    const event: TerminalBackendStatusEvent = {
+      level,
+      text,
+      ...flags,
+    };
     if (this.statusCallbacks.size === 0) {
       this.pendingStatus.push(event);
       return;

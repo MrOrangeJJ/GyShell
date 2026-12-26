@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { WebContents } from "electron";
 import {
   FILESYSTEM_TRANSFER_CANCELLED_CODE,
@@ -40,7 +41,7 @@ export class DirectTransfers {
       typeof options?.transferId === "string" &&
       options.transferId.trim().length > 0
         ? options.transferId.trim()
-        : `fs-transfer:${Date.now()}`;
+        : `fs-transfer:${randomUUID()}`;
     const mode = options?.mode === "move" ? "move" : "copy";
     const controller = new AbortController();
     const existingController =
@@ -106,7 +107,10 @@ export class DirectTransfers {
       }
       throw error;
     } finally {
-      this.activeTransferAbortControllers.delete(transferId);
+      // A transfer started again under this id has its own controller by now.
+      if (this.activeTransferAbortControllers.get(transferId) === controller) {
+        this.activeTransferAbortControllers.delete(transferId);
+      }
     }
   }
 

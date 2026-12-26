@@ -10,6 +10,7 @@ import { join, resolve } from "path";
 import { readOpaqueNonBlankWellFormedString } from "@gyshell/shared";
 import { SettingsService } from "../../../backend/src/services/SettingsService";
 import { UiSettingsStore } from "../settings/UiSettingsStore";
+import { SSH_KNOWN_HOSTS_FILE_NAME } from "../../../backend/src/services/ssh/SshHostKeys";
 import { TerminalService } from "../../../backend/src/services/TerminalService";
 import { FileSystemService } from "../../../backend/src/services/FileSystemService";
 import { FileTransferService } from "../../../backend/src/services/FileTransferService";
@@ -685,6 +686,7 @@ export async function startElectronMain(): Promise<void> {
           terminalPersistenceStore,
           terminalHistoryEnabled:
             uiSettingsStore.getSettings().terminal.saveHistory,
+          sshKnownHostsPath: join(userDataDir, SSH_KNOWN_HOSTS_FILE_NAME),
         });
         const unsubscribeTerminalHistorySettings = uiSettingsStore.onChange(
           (settings) => {
@@ -1211,8 +1213,8 @@ app.on("before-quit", () => {
 });
 
 /**
- * Saves GyShell's state and closes its stores and servers before it exits. The server stops are waited on for 3 s at
- * most each; the first three steps are synchronous and run to their end.
+ * Saves GyShell's state and closes its stores, SSH sessions and servers before it exits. Those last are waited on for
+ * 3 s at most each; the first three steps are synchronous and run to their end.
  */
 const quitShutdown = createQuitShutdown(
   () => [
@@ -1234,6 +1236,12 @@ const quitShutdown = createQuitShutdown(
         const store = historyStore;
         historyStore = null;
         store?.close();
+      },
+    },
+    {
+      name: "clean up on SSH hosts",
+      run: async () => {
+        if (terminalService) await terminalService.closeBackends();
       },
     },
     {

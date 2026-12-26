@@ -131,7 +131,10 @@ command printf '%s:%s\n' '${buildInitializationReadyMarker(runtimeToken)}' "$${i
  */
 export class UnixShellBootstrap {
   private remotePath: string | undefined;
+  private staging: Promise<void> | undefined;
   private cleanupPromise: Promise<void> | undefined;
+  /** The session is done with the file, or over: nothing may be written any more. */
+  private released = false;
 
   constructor(
     private readonly commandProtocolToken: string,
@@ -139,12 +142,22 @@ export class UnixShellBootstrap {
     private readonly exec: SshExec,
   ) {}
 
-  /** True while the file exists on the host or is being deleted. */
+  /** True while the file may exist on the host: being written, there, or being deleted. */
   get needsCleanup(): boolean {
-    return Boolean(this.remotePath || this.cleanupPromise);
+    return Boolean(this.staging || this.remotePath || this.cleanupPromise);
   }
 
   async stage(): Promise<void> {
+    const staging = this.writeFile();
+    this.staging = staging;
+    try {
+      await staging;
+    } finally {
+      this.staging = undefined;
+    }
+  }
+
+  private async writeFile(): Promise<void> {
     const bootstrapPath = `/tmp/${UNIX_SHELL_BOOTSTRAP_FILE_PREFIX}${this.commandProtocolToken}.sh`;
     const script = buildUnixShellIntegrationScript(this.commandProtocolToken);
     const content = Buffer.from(`${script}\n`, "utf8");
@@ -166,6 +179,9 @@ export class UnixShellBootstrap {
       }
     }
 
+    if (this.released) {
+      throw new Error("The session ended while its bootstrap was being staged");
+    }
     const stagedMarker = `__GYSHELL_BOOTSTRAP_STAGED__:${this.commandProtocolToken}`;
     const result = await this.exec(
       [
@@ -196,16 +212,22 @@ export class UnixShellBootstrap {
     return `  ${assignment} eval "$(printf '%s' '${encodedScript}' | base64 -d 2>/dev/null || printf '%s' '${encodedScript}' | base64 --decode 2>/dev/null)"\n`;
   }
 
-  /** Deletes the staged file. Needs the SSH connection, so it runs before the transport closes. */
+  /**
+   * Deletes the staged file, once it is written if that is still going on. Needs
+   * the SSH connection, so it runs before the transport closes.
+   */
   release(): Promise<void> {
     if (this.cleanupPromise) {
       return this.cleanupPromise;
     }
-    const bootstrapPath = this.remotePath;
-    this.remotePath = undefined;
-    if (!bootstrapPath) return Promise.resolve();
+    this.released = true;
+    if (!this.needsCleanup) return Promise.resolve();
 
     const cleanup = (async (): Promise<void> => {
+      if (this.staging) await this.staging.catch(() => {});
+      const bootstrapPath = this.remotePath;
+      this.remotePath = undefined;
+      if (!bootstrapPath) return;
       const sftp = this.sftp.current;
       if (sftp) {
         try {

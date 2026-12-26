@@ -29,6 +29,13 @@ export class TerminalBackendRegistry {
     return backend
   }
 
+  /** Before the process exits. See `close` of the backend. */
+  async closeAll(): Promise<void> {
+    await Promise.all(
+      [...this.backends.values()].map((backend) => backend.close?.()),
+    )
+  }
+
   getFileSystemBackend(
     terminal: TerminalTab,
   ): TerminalBackend & TerminalFileSystemBackend {

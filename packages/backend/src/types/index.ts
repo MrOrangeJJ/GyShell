@@ -814,6 +814,12 @@ export interface TerminalSessionBackend {
   kill(ptyId: string): void
 
   /**
+   * Before the process exits: ends every session and settles once what they
+   * left elsewhere (files on SSH hosts) is cleaned up, or could not be in time.
+   */
+  close?(): Promise<void>
+
+  /**
    * Subscribe to data events from the backend. If output arrives before a
    * subscriber is attached, the backend retains it and delivers it once.
    */
