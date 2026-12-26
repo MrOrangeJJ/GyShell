@@ -741,7 +741,7 @@ const run = async (): Promise<void> => {
       backend.setThrowOnKill(true)
       backend.resetObservedIo()
 
-      const quarantined = (service as any).quarantineTerminalRuntime(
+      const quarantined = (service as any).retirement.quarantineRuntime(
         terminalId,
         oldGuard.expectedPtyId,
         oldGuard.expectedRuntimeGeneration,

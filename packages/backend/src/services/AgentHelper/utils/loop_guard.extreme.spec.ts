@@ -236,6 +236,8 @@ const createHarness = (
   );
   const events: any[] = [];
   const sessionId = `loop-guard-session-${(harnessCounter += 1)}`;
+  // an open run, as during a real one: interrupted output is kept only for an open run
+  (agent as any).core.runs.open({ physicalRunId: `${sessionId}-run`, sessionId });
   agent.setEventPublisher((eventSessionId, event) => {
     events.push(event);
     uiHistory.recordEvent(eventSessionId, event);
@@ -256,7 +258,7 @@ const createHarness = (
   });
   const gate = binding.gate;
   const gateRequests: BaseMessage[][] = [];
-  (agent as any).sessionModelBindings.set(sessionId, {
+  (agent as any).core.modelBindings.bindings.set(sessionId, {
     ...binding,
     gate: {
       roles: gate.roles,
@@ -278,7 +280,7 @@ const createHarness = (
     model,
     gateRequests,
     runNode: async (opts = {}) =>
-      await (agent as any).createModelRequestNode().invoke(
+      await (agent as any).core.nodes.model_request.invoke(
         {
           sessionId,
           physicalRunId: `${sessionId}-run`,
@@ -398,7 +400,7 @@ const run = async (): Promise<void> => {
     assertEqual(assistantBubbles[0].content, "The deployment finished successfully.", "the bubble shows only the clean answer");
     assertNoVisibleTrace(harness, "content loop");
     assertEqual(
-      (harness.agent as any).abortedMessagesByRunId.has(`${harness.sessionId}-run`),
+      Boolean((harness.agent as any).core.runs.find(`${harness.sessionId}-run`)?.abortedMessages),
       false,
       "nothing from the discarded attempt is kept for stop persistence",
     );
@@ -431,6 +433,36 @@ const run = async (): Promise<void> => {
     assertEqual(remaining[0].type, "text", "no reasoning banner survives");
     assertEqual(remaining[0].content, "All services are healthy.", "the clean answer is shown");
     assertNoVisibleTrace(harness, "reasoning loop");
+  });
+
+  await runCase("the delta that completes a loop is never shown, not even for a moment", async () => {
+    for (const { kind, make, loop, shownBy } of [
+      { kind: "text", make: textChunk, loop: LOOP_TEXT, shownBy: (event: any) => event.type === "say" && event.content },
+      { kind: "reasoning", make: reasoningChunk, loop: LOOP_REASONING, shownBy: (event: any) => event.type === "sub_tool_delta" && event.outputDelta },
+    ]) {
+      const streamed: string[] = [];
+      const harness = createHarness([
+        function* () {
+          const text = loop.repeat(400);
+          for (let offset = 0; offset < text.length; offset += 11) {
+            streamed.push(text.slice(offset, offset + 11));
+            yield make(streamed.at(-1)!);
+          }
+          yield finishChunk();
+        },
+        cleanAttempt("Done."),
+      ]);
+      await harness.runNode();
+
+      const discardedAt = harness.events.findIndex((event) => event.type === "remove_message");
+      const shown = harness.events.slice(0, discardedAt).map(shownBy).filter(Boolean);
+      assertCondition(shown.length > 0, `${kind}: the attempt is shown while it streams`);
+      assertEqual(
+        shown.join(""),
+        streamed.slice(0, -1).join(""),
+        `${kind}: everything but the delta that tripped the guard was shown`,
+      );
+    }
   });
 
   await runCase("text split by a banner: both text bubbles of the attempt are removed", async () => {
@@ -594,10 +626,40 @@ const run = async (): Promise<void> => {
     }
     assertCondition(stopError, "the node must reject on a user stop");
     assertCondition(
-      (harness.agent as any).helpers.isAbortError(stopError),
+      harness.agent.isAbortError(stopError),
       `a user stop surfaces as an abort (${stopError?.message})`,
     );
     assertEqual(harness.model.streamCalls, 1, "no re-request after the user stopped");
+  });
+
+  await runCase("user stop during a loop retry: the failed try before the loop is not saved", async () => {
+    const controller = new AbortController();
+    const keptOutput = () =>
+      (harness.agent as any).core.runs.find(`${harness.sessionId}-run`).abortedMessages;
+    let keptAfterFailedTry: any = null;
+    const harness = createHarness([
+      function* () {
+        yield* deltas("Half an answer before the connection broke. ", 9);
+        throw new Error("socket hang up");
+      },
+      function* () {
+        keptAfterFailedTry = keptOutput();
+        setTimeout(() => controller.abort(), 150);
+        yield* deltas(LOOP_TEXT.repeat(300), 11);
+        yield finishChunk();
+      },
+      cleanAttempt("should never be requested"),
+    ]);
+    let stopError: any = null;
+    try {
+      await harness.runNode({ signal: controller.signal });
+    } catch (error) {
+      stopError = error;
+    }
+    assertCondition(harness.agent.isAbortError(stopError), "the stop surfaces as an abort");
+    assertEqual(harness.model.streamCalls, 2, "one transport retry, and no re-request after the stop");
+    assertCondition(keptAfterFailedTry?.length > 0, "the broken try was kept, in case of a stop right then");
+    assertEqual(keptOutput(), null, "the discarded attempt replaced it: a stop must not save it");
   });
 
   await runCase("transport retry then loop: banners of every transport try are retracted", async () => {

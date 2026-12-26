@@ -11,6 +11,10 @@ import {
   type BaseMessage,
 } from "@langchain/core/messages";
 import { AgentService_v2 } from "../../AgentService_v2";
+import { resolveCompactionPlan } from "./compaction_plan";
+import { buildZeroRetentionRecoveryCapsule } from "../../agent/compaction/zeroRetentionCapsule";
+import { materializeBoundedCompactionRuntime } from "../../agent/compaction/compactionCandidate";
+import { buildCompactionCandidate } from "../../agent/compaction/compactionCandidate";
 import { ChatHistoryService } from "../../ChatHistoryService";
 import { UIHistoryService } from "../../UIHistoryService";
 import { HistorySqliteStore } from "../../history/HistorySqliteStore";
@@ -152,7 +156,7 @@ const createHarness = (): Harness => {
     },
     agentSettings: { activeProfileId: MEMORY_PROFILE },
   };
-  (agent as any).settings = settingsView;
+  (agent as any).core.settings.current = settingsView;
   const main = new ScriptedModel();
   const guard = new GuardShouldNotRunModel();
   const binding = createFakeSessionModelBinding({
@@ -167,7 +171,7 @@ const createHarness = (): Harness => {
     thinkingMaxTokens: 1000000,
     compactionMaxTokens: 1000000,
   });
-  (agent as any).sessionModelBindings.set(sessionId, binding);
+  (agent as any).core.modelBindings.bindings.set(sessionId, binding);
   const context = {
     sessionId,
     lockedProfileId: "memory-turns-profile",
@@ -396,7 +400,6 @@ const run = async (): Promise<void> => {
   await runCase("compaction carries memory past the summary; cuts never split memory from its input", async () => {
     const harness = createHarness();
     try {
-      const agent = harness.agent as any;
       const alpha = memoryBlock(`${USER_INPUT_TAG}not a user round`);
       const user = (text: string, id: string) =>
         new HumanMessage({ content: `${SYS_INFO_MARKER}\n\n${USER_INPUT_TAG}${text}`, additional_kwargs: { _gyshellMessageId: id } });
@@ -424,7 +427,7 @@ const run = async (): Promise<void> => {
       ];
       assert.equal(findProtectedNormalRoundCutIndex(roundsWithMemoryLate, 1), 3);
       assert.equal(findCompactionInsertionIndexAfterLatestMarker(roundsWithMemoryLate), 3);
-      const candidate = agent.buildCompactionCandidate({
+      const candidate = buildCompactionCandidate({
         messages,
         insertionIndex: 4,
         summaryText: "earlier work",
@@ -439,7 +442,7 @@ const run = async (): Promise<void> => {
       assert.notEqual((carry as any).additional_kwargs._gyshellMessageId, "mem-1");
       assert.equal(candidate.boundaryTargetMessageId, "u2", "the UI boundary is still the first kept input");
       assert.equal(candidate.boundaryPreviousMessageId, "a1");
-      const runtime: BaseMessage[] = agent.materializeBoundedCompactionRuntime(candidate.messages, candidate.summaryMessageBackendId);
+      const runtime: BaseMessage[] = materializeBoundedCompactionRuntime(candidate.messages, candidate.summaryMessageBackendId);
       assert.deepEqual(runtime.map((message) => (message as any).additional_kwargs._gyshellMessageId).slice(0, 1), [GYSHELL_SYSTEM_PROMPT_MESSAGE_ID]);
       assert.equal(shapeOf(runtime), "shmuaua");
       assert.equal(needsGlobalMemoryMessage(runtime, alpha.digest), false);
@@ -454,7 +457,7 @@ const run = async (): Promise<void> => {
       }
       let plans = 0;
       for (let maxTokens = 2000; maxTokens <= 40000; maxTokens += 250) {
-        const result = agent.resolveCompactionPlan(long, maxTokens);
+        const result = resolveCompactionPlan(long, maxTokens);
         if (result.kind !== "plan") continue;
         plans += 1;
         assert.equal(isGlobalMemoryMessage(long[result.plan.cutIndex]), false, `maxTokens=${maxTokens}`);
@@ -478,7 +481,7 @@ const run = async (): Promise<void> => {
         new HumanMessage({ content: `${SYS_INFO_MARKER}\n\n${USER_INPUT_TAG}rotate the logs`, additional_kwargs: { _gyshellMessageId: "u1" } }),
         new AIMessage({ content: "Rotated.", additional_kwargs: { _gyshellMessageId: "a1" } }),
       ];
-      const capsule: string = (harness.agent as any).buildZeroRetentionRecoveryCapsule(messages, 6000);
+      const capsule: string = buildZeroRetentionRecoveryCapsule(messages, 6000);
       assert.equal(capsule.includes(token), false);
       assert.ok(capsule.includes("rotate the logs"));
 
@@ -489,7 +492,7 @@ const run = async (): Promise<void> => {
         if (step >= 28) steps.push(createGlobalMemoryMessage(memoryBlock(`${token} ${step}`), `mem-${step}`));
       }
       const long = [...messages.slice(0, 1), messages[2], ...steps];
-      const longCapsule: string = (harness.agent as any).buildZeroRetentionRecoveryCapsule(long, 20000);
+      const longCapsule: string = buildZeroRetentionRecoveryCapsule(long, 20000);
       for (const step of ["STEP-00", "STEP-01", "STEP-02", "STEP-31"]) {
         assert.ok(longCapsule.includes(step), step);
       }

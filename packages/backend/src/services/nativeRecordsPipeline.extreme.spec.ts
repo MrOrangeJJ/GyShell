@@ -10,6 +10,8 @@ import {
   type BaseMessage,
 } from "@langchain/core/messages";
 import { AgentService_v2 } from "./AgentService_v2";
+import { buildCompactionCandidate } from "./agent/compaction/compactionCandidate";
+import { attachCommittedTurnMeta } from "./agent/run/committedTurn";
 import { ChatHistoryService } from "./ChatHistoryService";
 import { PassChatTempExportService } from "./PassChatTempExportService";
 import { UIHistoryService } from "./UIHistoryService";
@@ -318,12 +320,12 @@ const createStack = (options: {
     uiHistory,
     chatHistory,
   );
-  (agent as any).settings = {
+  (agent as any).core.settings.current = {
     memory: { enabled: false },
     agentSettings: { activeProfileId: PROFILE },
     debugMode: options.debugMode === true,
   };
-  (agent as any).fallbackCompactionHistoryExportService = new PassChatTempExportService({
+  (agent as any).core.fallbackExports.exportService = new PassChatTempExportService({
     baseDir: path.join(dir, "fallback-compaction-history"),
     maxFiles: null,
     groupBySession: true,
@@ -376,7 +378,7 @@ const createStack = (options: {
       },
     },
   };
-  (agent as any).buildModelBindingFromProfileId = () => ({ binding: sessionBinding });
+  (agent as any).core.modelBindings.buildModelBindingFromProfileId = () => ({ binding: sessionBinding });
   const events: any[] = [];
   const sessionId = `native-session-${counter}`;
   const stack: Stack = {
@@ -423,7 +425,8 @@ const createStack = (options: {
       Number(
         (store as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE session_id = ?`).get(id).n,
       ),
-    pending: () => (agent as any).pendingNativeRecordsByRun.size,
+    pending: () =>
+      [...(agent as any).core.runs.scopes.values()].filter((run: any) => run.pendingNativeRecords.size > 0).length,
   };
   agent.setEventPublisher((eventSessionId, event) => {
     events.push(event);
@@ -886,13 +889,22 @@ const run = async (): Promise<void> => {
     () => {
       const s = createStack({ scripts: [clean("unused")] });
       const agent = s.agent as any;
-      const gate = agent.buildModelBindingFromProfileId().binding.gate;
+      const gate = agent.core.modelBindings.buildModelBindingFromProfileId().binding.gate;
       const runId = "physical-run-bookkeeping";
+      const run = agent.core.runs.open({ physicalRunId: runId, sessionId: s.sessionId });
       // physicalRunId null = a turn outside a physical run
       const commit = (messageId: string, extra: NativeExtra, sessionId = s.sessionId, physicalRunId: string | null = runId) => {
         const response: any = { additional_kwargs: { _gyshellMessageId: messageId } };
         const bound = bindDrafts(extra, response);
-        agent.attachCommittedTurnMeta(response, messageId, gate, "main", { requestFingerprint: "rf", ...bound }, sessionId, physicalRunId ?? undefined);
+        attachCommittedTurnMeta({
+          response,
+          messageId,
+          gate,
+          role: "main",
+          result: { requestFingerprint: "rf", ...bound } as any,
+          sessionId,
+          run: agent.core.runs.find(physicalRunId),
+        });
         return response.additional_kwargs[GY_TURN_META_KEY];
       };
       const session = (ids: string[]) => ({
@@ -905,11 +917,11 @@ const run = async (): Promise<void> => {
       const save = (physicalRunId: string | undefined, saved: any, raw?: any): boolean => {
         let result: boolean | undefined;
         assert.doesNotThrow(() => {
-          result = agent.saveRunChatSession(physicalRunId, saved, raw);
+          result = agent.core.runSaves.saveRunChatSession(physicalRunId, saved, raw);
         });
         return result!;
       };
-      const pendingIds = (): string[] => Array.from(agent.pendingNativeRecordsByRun.get(runId)?.keys() ?? []).sort() as string[];
+      const pendingIds = (): string[] => Array.from(run.pendingNativeRecords.keys()).sort() as string[];
       const storedSidecars = (): string[] => s.sidecars().map((record) => `${record.messageId}:${record.kind}`).sort();
 
       const metaA1 = commit("a1", { sidecars: [anthropicDraft("a1")] });
@@ -926,7 +938,7 @@ const run = async (): Promise<void> => {
       (s.chatHistory as any).saveRuntimeSession = () => {
         throw new Error("disk full");
       };
-      assert.throws(() => agent.saveRunChatSession(runId, session(["h1", "a1", "h2", "a2"])), /disk full/);
+      assert.throws(() => agent.core.runSaves.saveRunChatSession(runId, session(["h1", "a1", "h2", "a2"])), /disk full/);
       (s.chatHistory as any).saveRuntimeSession = saveRuntimeSession;
       assert.deepEqual(pendingIds(), ["a2"], "a failed save keeps the records for the next one");
       assert.deepEqual(storedSidecars(), ["a1:anthropic.thinking"]);
@@ -954,17 +966,17 @@ const run = async (): Promise<void> => {
       commit("a5", { sidecars: [anthropicDraft("a5")] });
       assert.deepEqual(pendingIds(), ["a3", "a5"]);
       const revision = s.store.loadChatSessionRevision(s.sessionId)!;
-      agent.runRevisionClaims.set(runId, { sessionId: s.sessionId, revision: revision + 5 });
+      run.revisionClaim = { sessionId: s.sessionId, revision: revision + 5 };
       const staleMark = warnings.length;
       assert.equal(save(runId, session(["h1", "a1", "h5", "a5"])), false);
       assert.equal(warnedSince(staleMark, SUPERSEDED).length, 1);
       assert.deepEqual(pendingIds(), [], "the superseded run forgot its records");
-      agent.runRevisionClaims.delete(runId);
+      run.revisionClaim = null;
 
       // so does a save for a deleted session
       commit("a6", { sidecars: [anthropicDraft("a6")] });
       assert.deepEqual(pendingIds(), ["a6"]);
-      agent.deletedSessionIds.add(s.sessionId);
+      agent.core.sessions.deletedSessionIds.add(s.sessionId);
       const deletedMark = warnings.length;
       assert.equal(save(runId, session(["h1", "a1", "h6", "a6"])), false);
       assert.equal(warnedSince(deletedMark, DELETED).length, 1);
@@ -1055,14 +1067,14 @@ const run = async (): Promise<void> => {
       const rows = s.rows();
       const cut = rows.findIndex((row) => row.type === "human" && JSON.stringify(row.data).includes("second question"));
       assert.ok(cut > 0, "the second question is stored");
-      const candidate = (s.agent as any).buildCompactionCandidate({
+      const candidate = buildCompactionCandidate({
         messages: mapStoredMessagesToChatMessages(rows.map((row) => row.data)),
         insertionIndex: cut,
         summaryText: "SUMMARY-OF-THE-FIRST-EXCHANGE",
         logLabel: "native records compaction",
         protectedNormalRounds: 1,
       });
-      assert.equal((s.agent as any).commitCompactionCandidate(s.sessionId, candidate, "compaction-progress").changed, true);
+      assert.equal((s.agent as any).core.compactionCommit.commitCompactionCandidate(s.sessionId, candidate, "compaction-progress").changed, true);
 
       assert.deepEqual(
         s.rows().map((row) => row.id),
@@ -1229,8 +1241,8 @@ const run = async (): Promise<void> => {
 
   await runCase("the zero-retention snapshot written for the model holds no opaque material and no debug payload", async () => {
     const s = createStack({ scripts: [clean("unused")], debugMode: true });
-    (s.agent as any).ensureZeroRetentionLocalTerminalForRead = async () => ({ id: "local-terminal" });
-    const exportService = (s.agent as any).fallbackCompactionHistoryExportService as PassChatTempExportService;
+    (s.agent as any).core.localReadTerminal.ensureLocalTerminalForRead = async () => ({ id: "local-terminal" });
+    const exportService = (s.agent as any).core.fallbackExports.exportService as PassChatTempExportService;
     const exportMarkdown = exportService.exportMarkdown.bind(exportService);
     const written: string[] = [];
     (exportService as any).exportMarkdown = async (input: { markdown: string }) => {
@@ -1239,8 +1251,9 @@ const run = async (): Promise<void> => {
     };
     // the recovery instruction the model reads about that export
     const detailBlocks: Array<{ instruction: string }> = [];
-    const buildDetailBlock = (s.agent as any).buildPassChatHistoryDetailBlock.bind(s.agent);
-    (s.agent as any).buildPassChatHistoryDetailBlock = (input: { instruction: string }) => {
+    const { passChat } = (s.agent as any).core;
+    const buildDetailBlock = passChat.buildPassChatHistoryDetailBlock.bind(passChat);
+    passChat.buildPassChatHistoryDetailBlock = (input: { instruction: string }) => {
       detailBlocks.push(input);
       return buildDetailBlock(input);
     };
@@ -1256,7 +1269,7 @@ const run = async (): Promise<void> => {
     ];
     const before = serialize(messages);
     try {
-      await (s.agent as any).buildZeroRetentionCompactionCandidate(
+      await (s.agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate(
         s.sessionId,
         messages,
         { title: "Zero", messages: [], boundaryPreviousMessageId: "zr-human" },

@@ -1,43 +1,15 @@
-import type { BaseMessage } from '@langchain/core/messages'
-import type { AgentEvent, ModelDefinition, BackendSettings } from '../../types'
-import { buildActionModelHistory } from './utils/action_model_history'
-import { extractText, parseStrictJsonObject } from '../llmCore/text'
-import { isEphemeral, markEphemeral } from './utils/common'
-import {
-  getMaxTokensForModel,
-  computeReadFileSupportForModels,
-  getEnabledBuiltInTools,
-  isBuiltInToolEnabled
-} from './utils/model_config'
-import { isAbortError } from '../llmCore/error_predicates'
-import { invokeWithRetry, isRetryableError, extractErrorDetails } from './utils/runtime'
+import type { AgentEvent } from '../../types'
+import { invokeWithRetry } from './utils/runtime'
 
 /**
- * Helper functions for AgentService_v2
+ * What agent collaborators share that a caller may replace: the event publisher and the transport retry loop
  */
 
 export class AgentHelpers {
   private eventPublisher: ((sessionId: string, event: AgentEvent) => void) | null = null
 
-  constructor() {}
-
   setEventPublisher(publisher: (sessionId: string, event: AgentEvent) => void): void {
     this.eventPublisher = publisher
-  }
-
-  /**
-   * Build a temporary history for the action model to make decisions.
-   * This includes the last 3 special marker messages and recent execution details.
-   */
-  buildActionModelHistory(allMessages: BaseMessage[]): BaseMessage[] {
-    return buildActionModelHistory(allMessages)
-  }
-
-  /**
-   * Look up max tokens for a model name from settings
-   */
-  getMaxTokensForModel(modelName: string, settings: BackendSettings | null): number {
-    return getMaxTokensForModel(modelName, settings)
   }
 
   /**
@@ -52,31 +24,6 @@ export class AgentHelpers {
   }
 
   /**
-   * Extract plain text from LangChain message content.
-   */
-  extractText(content: any): string {
-    return extractText(content)
-  }
-
-  /**
-   * Strict JSON: model must output pure JSON only.
-   */
-  parseStrictJsonObject(text: string): unknown {
-    return parseStrictJsonObject(text)
-  }
-
-  /**
-   * Mark a message as ephemeral: do not persist and do not send to frontend.
-   */
-  markEphemeral<T extends any>(msg: T): T {
-    return markEphemeral(msg)
-  }
-
-  isEphemeral(msg: any): boolean {
-    return isEphemeral(msg)
-  }
-
-  /**
    * Custom retry logic for model invocation
    */
   async invokeWithRetry<T>(
@@ -86,35 +33,5 @@ export class AgentHelpers {
     signal?: AbortSignal
   ): Promise<T> {
     return await invokeWithRetry(fn, maxRetries, delays, signal)
-  }
-
-  isRetryableError(error: any): boolean {
-    return isRetryableError(error)
-  }
-
-  /**
-   * Extract deep error details from OpenAI/LangChain error objects
-   */
-  extractErrorDetails(error: any): string {
-    return extractErrorDetails(error)
-  }
-
-  computeReadFileSupportForModels(models: readonly ModelDefinition[]): { image: boolean } {
-    return computeReadFileSupportForModels(models)
-  }
-
-  /**
-   * Filter built-in tools based on settings
-   */
-  getEnabledBuiltInTools(allTools: any[], enabledMap: Record<string, boolean>) {
-    return getEnabledBuiltInTools(allTools, enabledMap)
-  }
-
-  isBuiltInToolEnabled(toolName: string, enabledMap: Record<string, boolean>): boolean {
-    return isBuiltInToolEnabled(toolName, enabledMap)
-  }
-
-  isAbortError(error: unknown): boolean {
-    return isAbortError(error)
   }
 }

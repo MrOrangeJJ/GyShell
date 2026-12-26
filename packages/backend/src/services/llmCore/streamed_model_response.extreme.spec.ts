@@ -989,7 +989,7 @@ const run = async (): Promise<void> => {
         createTextAssistantMessage("Fallback answer."),
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1067,7 +1067,7 @@ const run = async (): Promise<void> => {
         createTextAssistantMessage("Fallback answer."),
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1156,7 +1156,7 @@ const run = async (): Promise<void> => {
         createReasoningOnlyMalformedAssistantChunk,
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1381,7 +1381,7 @@ const run = async (): Promise<void> => {
       const guardModel = new GuardShouldNotRunModel();
       const sessionId = "stream-command-refresh-session";
       const profileId = "glm-profile";
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1491,7 +1491,7 @@ const run = async (): Promise<void> => {
       const profileId = "gemini-profile";
       const mainModel = new FakeEmptyErrorThenTextModel();
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1590,7 +1590,7 @@ const run = async (): Promise<void> => {
       const profileId = "unidentified-profile";
       const mainModel = new FakeUnidentifiedToolCallFallbackModel();
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1605,7 +1605,7 @@ const run = async (): Promise<void> => {
 
       const modelState = await (
         agent as any
-      ).createModelRequestNode().invoke(
+      ).core.nodes.model_request.invoke(
         {
           sessionId,
           physicalRunId: "unidentified-physical-run",
@@ -1629,7 +1629,7 @@ const run = async (): Promise<void> => {
 
       const batch = await (
         agent as any
-      ).createBatchToolcallExecutorNode().invoke(modelState);
+      ).core.nodes.batch_toolcall_executor.invoke(modelState);
       assertEqual(batch.pendingToolCalls.length, 1, "call must reach planner");
       assertEqual(
         batch.pendingToolCalls[0]._gyshellExecution.mode,
@@ -1642,7 +1642,7 @@ const run = async (): Promise<void> => {
         "integrity failure must use an error outcome",
       );
 
-      const completed = await (agent as any).createToolsNode().invoke(batch);
+      const completed = await (agent as any).core.nodes.tools.invoke(batch);
       const toolResult = completed.messages.at(-1);
       assertCondition(
         typeof toolResult?.tool_call_id === "string" &&
@@ -1680,7 +1680,7 @@ const run = async (): Promise<void> => {
       const profileId = "retry-profile";
       const mainModel = new FakePartialToolFailureThenTextModel();
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1692,16 +1692,16 @@ const run = async (): Promise<void> => {
         thinkingMaxTokens: 1000000,
         compactionMaxTokens: 1000000,
       }));
-      (agent as any).activePhysicalRunIds.add(physicalRunId);
+      (agent as any).core.runs.open({ physicalRunId, sessionId });
 
       let observedFailedAttempt = false;
-      (agent as any).helpers.invokeWithRetry = async (operation: any) => {
+      (agent as any).core.helpers.invokeWithRetry = async (operation: any) => {
         try {
           return await operation(0);
         } catch {
-          const captured = (agent as any).abortedMessagesByRunId.get(
+          const captured = (agent as any).core.runs.find(
             physicalRunId,
-          );
+          )?.abortedMessages;
           assertEqual(
             captured?.length,
             2,
@@ -1717,7 +1717,7 @@ const run = async (): Promise<void> => {
         }
       };
 
-      const result = await (agent as any).createModelRequestNode().invoke(
+      const result = await (agent as any).core.nodes.model_request.invoke(
         {
           sessionId,
           physicalRunId,
@@ -1741,15 +1741,15 @@ const run = async (): Promise<void> => {
         "the accepted response should come from the second stream attempt",
       );
       assertEqual(
-        (agent as any).abortedMessagesByRunId.has(physicalRunId),
+        Boolean((agent as any).core.runs.find(physicalRunId).abortedMessages),
         false,
         "an accepted retry must clear the superseded failed-attempt bundle",
       );
 
-      (agent as any).graph = {
+      (agent as any).core.graph.compiled = {
         getState: async () => ({ values: { messages: result.messages } }),
       };
-      await (agent as any).trySaveSessionFromCheckpoint(
+      await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint(
         sessionId,
         physicalRunId,
       );
@@ -1792,7 +1792,7 @@ const run = async (): Promise<void> => {
         createReasoningOnlyMalformedAssistantChunk,
       );
       const guardModel = new GuardShouldNotRunModel();
-      (agent as any).sessionModelBindings.set(sessionId, createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set(sessionId, createFakeSessionModelBinding({
         profileId,
         model: mainModel,
         actionModel: guardModel,
@@ -1892,7 +1892,7 @@ const run = async (): Promise<void> => {
         );
         const mainModel = new FakeProviderErrorModel(providerError);
         const guardModel = new GuardShouldNotRunModel();
-        (agent as any).sessionModelBindings.set(
+        (agent as any).core.modelBindings.bindings.set(
           sessionId,
           createFakeSessionModelBinding({
             profileId: "provider-error-profile",
@@ -1907,9 +1907,9 @@ const run = async (): Promise<void> => {
             compactionMaxTokens: 1000000,
           }),
         );
-        (agent as any).activePhysicalRunIds.add(physicalRunId);
+        (agent as any).core.runs.open({ physicalRunId, sessionId });
         // the production retry loop and attempt limit, without the backoff waits
-        const helpers = (agent as any).helpers;
+        const helpers = (agent as any).core.helpers;
         const productionRetry = helpers.invokeWithRetry.bind(helpers);
         helpers.invokeWithRetry = (
           operation: any,
@@ -1928,7 +1928,7 @@ const run = async (): Promise<void> => {
         console.warn = () => {};
         let thrown: unknown;
         try {
-          await (agent as any).createModelRequestNode().invoke(
+          await (agent as any).core.nodes.model_request.invoke(
             {
               sessionId,
               physicalRunId,
@@ -1989,7 +1989,7 @@ const run = async (): Promise<void> => {
           { status },
         );
         const thinkingModel = new FakeProviderErrorModel(providerError);
-        (agent as any).sessionModelBindings.set(
+        (agent as any).core.modelBindings.bindings.set(
           sessionId,
           createFakeSessionModelBinding({
             model: new GuardShouldNotRunModel(),
@@ -1998,7 +1998,7 @@ const run = async (): Promise<void> => {
             toolsForModel: [],
           }),
         );
-        const helpers = (agent as any).helpers;
+        const helpers = (agent as any).core.helpers;
         const productionRetry = helpers.invokeWithRetry.bind(helpers);
         helpers.invokeWithRetry = (
           operation: any,
@@ -2019,7 +2019,7 @@ const run = async (): Promise<void> => {
         console.log = () => {};
         let thrown: unknown;
         try {
-          await (agent as any).getThinkingModelDecision(
+          await (agent as any).core.decisions.getThinkingModelDecision(
             sessionId,
             [new HumanMessage("is the task complete?")],
             z.object({ done: z.boolean() }),
@@ -2068,7 +2068,7 @@ const run = async (): Promise<void> => {
         );
         const sessionId = `decision-missing-call-${misses}`;
         const thinkingModel = new FakeMissingDecisionCallModel(misses);
-        (agent as any).sessionModelBindings.set(
+        (agent as any).core.modelBindings.bindings.set(
           sessionId,
           createFakeSessionModelBinding({
             model: new GuardShouldNotRunModel(),
@@ -2077,7 +2077,7 @@ const run = async (): Promise<void> => {
             toolsForModel: [],
           }),
         );
-        const helpers = (agent as any).helpers;
+        const helpers = (agent as any).core.helpers;
         const productionRetry = helpers.invokeWithRetry.bind(helpers);
         helpers.invokeWithRetry = (
           operation: any,
@@ -2102,7 +2102,7 @@ const run = async (): Promise<void> => {
         let result: unknown;
         let thrown: unknown;
         try {
-          result = await (agent as any).getThinkingModelDecision(
+          result = await (agent as any).core.decisions.getThinkingModelDecision(
             sessionId,
             [new HumanMessage("is the task complete?")],
             z.object({ done: z.boolean() }),

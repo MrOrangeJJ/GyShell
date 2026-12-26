@@ -840,8 +840,8 @@ const createWindowsPromptFileFixture = async (
   )
   backend.setAutoEmitPromptFileRawBoundaries(false)
   const service = createService(backend) as any
-  service.commandTrackingPollIntervalMs = 5
-  service.syntheticCommandQuietWindowMs = 5
+  service.executor.deps.timings.trackingPollIntervalMs = 5
+  service.executor.deps.timings.syntheticOutputQuietWindowMs = 5
   await createLocalTerminal(service, terminalId)
   return { backend, service, runtimeToken }
 }
@@ -918,7 +918,7 @@ const createReadyWindowsManualFixture = async (
     exitCode: 0,
   })
   const service = createService(backend) as TerminalService & any
-  service.commandTrackingPollIntervalMs = 5
+  service.executor.deps.timings.trackingPollIntervalMs = 5
   await createLocalTerminal(service, terminalId)
   backend.emitData(terminalId, 'PS sidecar ready')
   await waitUntil(
@@ -940,12 +940,12 @@ const createReadyWindowsPromptFileManualFixture = async (
     `C:/Windows/Temp/GyShell/${terminalId}-request.b64`,
     `C:/Windows/Temp/GyShell/${terminalId}-output.txt`
   )
-  fixture.service.syntheticCommandQuietWindowMs = 5
+  fixture.service.executor.deps.timings.syntheticOutputQuietWindowMs = 5
   return fixture
 }
 
 const dumpViewport = (service: TerminalService, terminalId: string, rows: number): string => {
-  const headless = (service as any).headlessPtys.get(terminalId)
+  const headless = (service as any).screens.getHeadless(terminalId)
   if (!headless) {
     return ''
   }
@@ -966,8 +966,8 @@ const run = async (): Promise<void> => {
     const service = createService(backend)
     await createLocalTerminal(service, 'reserved-start')
     const gate = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       await gate.promise
       return await prepare(terminal)
     }
@@ -1005,8 +1005,8 @@ const run = async (): Promise<void> => {
     await createLocalTerminal(service, 'stopped-start')
     const baseline = backend.getWrites('stopped-start').length
     const gate = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       await gate.promise
       return await prepare(terminal)
     }
@@ -1018,7 +1018,7 @@ const run = async (): Promise<void> => {
     )
     controller.abort()
     assertEqual(
-      (service as any).commandStartReservationByTerminal.size,
+      (service as any).executor.deps.commandStarts.reservations.size,
       1,
       'non-cancellable preparation should retain the start reservation'
     )
@@ -1030,7 +1030,7 @@ const run = async (): Promise<void> => {
     const outcome = await Promise.allSettled([starting])
     assertEqual(outcome[0]?.status, 'rejected', 'stopped startup should reject after preparation settles')
     assertEqual(
-      (service as any).commandStartReservationByTerminal.size,
+      (service as any).executor.deps.commandStarts.reservations.size,
       0,
       'settlement should release the start reservation'
     )
@@ -1048,8 +1048,8 @@ const run = async (): Promise<void> => {
     await createLocalTerminal(service, terminalId)
     const gate = createDeferred()
     const prepareStarted = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       prepareStarted.resolve()
       await gate.promise
       return await prepare(terminal)
@@ -1196,7 +1196,7 @@ const run = async (): Promise<void> => {
     const { backend, service, runtimeToken } = await createReadyWindowsManualFixture(terminalId)
     await service.writeInputSequence(terminalId, ["Write-Output first\rnext"])
     backend.emitPowerShellPrompt(terminalId, 2, { idle: false })
-    await waitUntil(() => service.windowsPromptBaselineByTerminal.get(terminalId)?.baselineSequence === 2,
+    await waitUntil(() => service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.baseline?.baselineSequence === 2,
       'the command must actually return to the expected prompt')
     assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, false,
       'a prompt without an idle acknowledgement cannot release the submission')
@@ -1357,7 +1357,7 @@ const run = async (): Promise<void> => {
       exitCode: 0,
     })
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingPollIntervalMs = 5
     const terminalId = 'sidecar-manual-gate'
     await createLocalTerminal(service, terminalId)
     backend.emitData(terminalId, 'PS sidecar ready')
@@ -1415,7 +1415,7 @@ const run = async (): Promise<void> => {
       prepareStarted = true
     })
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingPollIntervalMs = 5
     const terminalId = 'sidecar-pending-baseline'
     await createLocalTerminal(service, terminalId)
     backend.emitData(terminalId, 'PS sidecar ready')
@@ -1466,8 +1466,8 @@ const run = async (): Promise<void> => {
       exitCode: 0,
     })
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.commandTrackingMaxConsecutiveErrors = 2
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 2
     await createLocalTerminal(service, terminalId)
     backend.emitData(terminalId, 'PS sidecar ready')
     await waitUntil(
@@ -1497,7 +1497,7 @@ const run = async (): Promise<void> => {
       'normal empty polls must not exhaust the manual watcher error budget'
     )
     assertEqual(
-      service.windowsManualPromptWatcherByTerminal.has(terminalId),
+      service.executor.deps.windowsPrompts.hasManualWatcher(terminalId),
       true,
       'the manual watcher must survive while no newer prompt exists'
     )
@@ -1526,7 +1526,7 @@ const run = async (): Promise<void> => {
     await service.writeInputSequence(terminalId, ['}', '\r'])
 
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'continuation Enter keys must not reserve nonexistent top-level prompts'
     )
@@ -1562,7 +1562,7 @@ const run = async (): Promise<void> => {
     await writing
 
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'continuation lines in one input sequence must share one top-level prompt'
     )
@@ -1590,7 +1590,7 @@ const run = async (): Promise<void> => {
     backend.emitPowerShellPrompt(terminalId, 2)
     await waitUntil(
       () =>
-        service.windowsManualPromptWatcherByTerminal.get(terminalId)
+        service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.manualWatcher
           ?.inputIdleSequence === 2,
       'the first item should retain its verified idle while the sequence owns its reservation'
     )
@@ -1612,7 +1612,7 @@ const run = async (): Promise<void> => {
   await runCase('transient PowerShell revision commit failure retries without stranding the gate', async () => {
     const terminalId = 'sidecar-input-revision-retry'
     const { backend, service } = await createReadyWindowsManualFixture(terminalId)
-    ;(service as any).commandTrackingPollIntervalMs = 5
+    ;(service as any).executor.deps.timings.trackingPollIntervalMs = 5
     const commit = backend.commitPowerShellInputRevision.bind(backend)
     let attempts = 0
     backend.commitPowerShellInputRevision = async (
@@ -1643,7 +1643,7 @@ const run = async (): Promise<void> => {
   await runCase('persistent PowerShell revision loss becomes unknown and remains recoverable', async () => {
     const terminalId = 'sidecar-input-revision-loss'
     const { backend, service } = await createReadyWindowsManualFixture(terminalId)
-    ;(service as any).commandTrackingPollIntervalMs = 5
+    ;(service as any).executor.deps.timings.trackingPollIntervalMs = 5
     const commit = backend.commitPowerShellInputRevision.bind(backend)
     backend.commitPowerShellInputRevision = async (): Promise<void> => {
       throw new Error('persistent sidecar failure')
@@ -1682,13 +1682,13 @@ const run = async (): Promise<void> => {
       "if ($true) {\rWrite-Output 'OK'\r}\r",
     ])
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'one foreground interaction should initially reserve one natural prompt'
     )
     backend.emitData(terminalId, '\r\n>> \r\n>> ')
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'visible continuation text must not mutate authenticated prompt state'
     )
@@ -1710,7 +1710,7 @@ const run = async (): Promise<void> => {
     ])
     backend.emitData(terminalId, '\r\n>> ')
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'one unsettled foreground interaction should reserve one later prompt'
     )
@@ -1736,7 +1736,7 @@ const run = async (): Promise<void> => {
     await service.writeInputSequence(terminalId, ['Start-Sleep -Seconds 30', '\r'])
     await service.writeInputSequence(terminalId, ['\x03'])
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'interrupting a pending command should keep its existing prompt target'
     )
@@ -1755,7 +1755,7 @@ const run = async (): Promise<void> => {
     await service.writeInputSequence(terminalId, ['Read-Host', '\r'])
     await service.writeInputSequence(terminalId, ['interactive answer', '\r'])
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'stdin Enter must keep waiting for the foreground command final prompt'
     )
@@ -1779,7 +1779,7 @@ const run = async (): Promise<void> => {
     ])
     backend.emitPowerShellPrompt(terminalId, 2, { idle: false })
     await waitUntil(
-      () => service.windowsPromptBaselineByTerminal.get(terminalId)?.baselineSequence === 2,
+      () => service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.baseline?.baselineSequence === 2,
       'the observer should retain the prompt that preceded trailing text'
     )
     assertEqual(
@@ -1835,7 +1835,7 @@ const run = async (): Promise<void> => {
       "Write-Output 'FIRST'\rStart-Sleep -Seconds 30\r",
     ])
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'one unsettled input sequence should reserve one later prompt'
     )
@@ -1868,14 +1868,14 @@ const run = async (): Promise<void> => {
     await service.writeInputSequence(terminalId, ['1~'])
     assertEqual(service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand, true, 'the completed paste is a shared draft')
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       1,
       'newlines inserted inside bracketed paste must not look like submitted commands'
     )
 
     await service.writeInputSequence(terminalId, ['\r'])
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'the Enter after bracketed paste should reserve exactly one natural prompt'
     )
@@ -1906,7 +1906,7 @@ const run = async (): Promise<void> => {
     })
     await service.waitForTask(terminalId, taskId)
 
-    const cachedBaseline = service.windowsPromptBaselineByTerminal.get(terminalId)
+    const cachedBaseline = service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.baseline
     assertEqual(
       cachedBaseline?.baselineSequence,
       2,
@@ -1949,7 +1949,7 @@ const run = async (): Promise<void> => {
     backend.emitPowerShellPrompt(terminalId, 7)
     await waitUntil(
       () =>
-        service.windowsPromptBaselineByTerminal.get(terminalId)
+        service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.baseline
           ?.baselineSequence === 7,
       'the fixture should authenticate the pre-reset prompt baseline'
     )
@@ -2000,7 +2000,7 @@ const run = async (): Promise<void> => {
     const terminalId = 'sidecar-agent-poll-manual-race'
     const { backend, service, runtimeToken } =
       await createReadyWindowsPromptFileManualFixture(terminalId)
-    service.commandTrackingMaxConsecutiveErrors = 1000
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 1000
     backend.onNextPromptFileUserRequestSuccess(() => {
       backend.setPollTrackingError(new Error('hold task completion poll'))
     })
@@ -2065,7 +2065,7 @@ const run = async (): Promise<void> => {
     await input
     assertEqual(backend.getWrites(terminalId).filter(data => data === 'Ada\r').length, 1, 'send one reply')
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       2,
       'foreground stdin should reuse the active task already-reserved prompt'
     )
@@ -2120,7 +2120,7 @@ const run = async (): Promise<void> => {
       await createReadyWindowsPromptFileManualFixture(terminalId)
     backend.setConsumePromptFileUserRequests(false)
     backend.setAutoEmitPromptFileRawBoundaries(false)
-    service.promptFileRequestTimeoutMs = 25
+    service.executor.deps.timings.promptFileRequestTimeoutMs = 25
 
     const taskId = await service.runCommandNoWait(
       terminalId,
@@ -2141,7 +2141,7 @@ const run = async (): Promise<void> => {
       'an unconsumed request has ambiguous ordering and must quarantine its runtime'
     )
     assertEqual(
-      service.windowsPromptSequenceFloorByTerminal.get(terminalId),
+      service.executor.deps.windowsPrompts.runtimes.get(terminalId)?.sequenceFloor,
       undefined,
       'quarantine must discard prompt reservations from the ambiguous runtime'
     )
@@ -2182,8 +2182,8 @@ const run = async (): Promise<void> => {
       homeDir: '/Users/tester',
     })
     const service = createService(backend)
-    ;(service as any).commandTrackingPollIntervalMs = 5
-    ;(service as any).syntheticCommandQuietWindowMs = 5
+    ;(service as any).executor.deps.timings.trackingPollIntervalMs = 5
+    ;(service as any).executor.deps.timings.syntheticOutputQuietWindowMs = 5
     await createLocalTerminal(service, terminalId)
 
     assertEqual(
@@ -2670,7 +2670,7 @@ const run = async (): Promise<void> => {
     const command = "printf 'AFTER_ABORT'"
     const taskId = await service.runCommandNoWait(terminalId, command)
     const wireInput = backend.getLastWrite(terminalId)
-    ;(service as any).markTaskAborted(terminalId, taskId)
+    ;(service as any).executor.deps.completion.markTaskAborted(terminalId, taskId)
     backend.emitData(terminalId, wireInput.slice(0, 19))
     backend.emitData(terminalId, wireInput.slice(19))
 
@@ -2699,8 +2699,8 @@ const run = async (): Promise<void> => {
         liveDisplay,
         ring: service.getBufferDelta(terminalId, baselineOffset),
         recentOutput,
-        pending: (service as any).pendingUnixCommandDisplayByTerminal.get(terminalId),
-        boundary: (service as any).activeShellBoundaryByTerminal.get(terminalId),
+        pending: (service as any).executor.deps.unixEcho.get(terminalId),
+        boundary: (service as any).shell.getActiveBoundary(terminalId),
       })}`,
     )
     for (const surface of [
@@ -2721,7 +2721,7 @@ const run = async (): Promise<void> => {
       )
     }
     assertEqual(
-      (service as any).pendingUnixCommandDisplayByTerminal.has(terminalId),
+      (service as any).executor.deps.unixEcho.isSuppressing(terminalId),
       false,
       'the verified start boundary should release the independent display guard',
     )
@@ -2734,13 +2734,13 @@ const run = async (): Promise<void> => {
       promptFallbackCommand
     )
     const promptFallbackWire = backend.getLastWrite(terminalId)
-    ;(service as any).markTaskAborted(terminalId, promptFallbackTaskId)
+    ;(service as any).executor.deps.completion.markTaskAborted(terminalId, promptFallbackTaskId)
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'precmd', 1, 'stale_before_echo')
     )
     assertEqual(
-      (service as any).pendingUnixCommandDisplayByTerminal.has(terminalId),
+      (service as any).executor.deps.unixEcho.isSuppressing(terminalId),
       true,
       'a duplicate prompt received before this dispatcher echo must not release the guard',
     )
@@ -2776,7 +2776,7 @@ const run = async (): Promise<void> => {
       )
     }
     assertEqual(
-      (service as any).pendingUnixCommandDisplayByTerminal.has(terminalId),
+      (service as any).executor.deps.unixEcho.isSuppressing(terminalId),
       false,
       'an authenticated same-sequence prompt after observed echo should release the guard',
     )
@@ -2827,7 +2827,7 @@ const run = async (): Promise<void> => {
       'manual input must never start destructive prompt-journal preparation'
     )
     assertEqual(
-      service.windowsManualPromptWatcherByTerminal.has(terminalId),
+      service.executor.deps.windowsPrompts.hasManualWatcher(terminalId),
       false,
       'manual input must not attach a watcher without a pre-dispatch baseline'
     )
@@ -2873,7 +2873,7 @@ const run = async (): Promise<void> => {
     )
 
     assertEqual(
-      service.windowsManualPromptWatcherByTerminal.has(terminalId),
+      service.executor.deps.windowsPrompts.hasManualWatcher(terminalId),
       false,
       'manual input must not trigger destructive baseline acquisition after dispatch'
     )
@@ -2968,8 +2968,8 @@ const run = async (): Promise<void> => {
     await createLocalTerminal(service, terminalId)
     const gate = createDeferred()
     const prepareStarted = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       prepareStarted.resolve()
       await gate.promise
       return await prepare(terminal)
@@ -3047,7 +3047,7 @@ const run = async (): Promise<void> => {
     service.write('win-prompt-abort', '\r')
 
     assertEqual(
-      (service as any).commandStartReservationByTerminal.size,
+      (service as any).executor.deps.commandStarts.reservations.size,
       1,
       'the prompt request write must retain the terminal start reservation'
     )
@@ -3323,8 +3323,8 @@ const run = async (): Promise<void> => {
     replacement.runtimeState = 'ready'
 
     const replacementPrepared = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       const tracking = await prepare(terminal)
       replacementPrepared.resolve()
       return tracking
@@ -3561,7 +3561,10 @@ const run = async (): Promise<void> => {
     const service = createService(backend)
     const terminalId = 'win-prompt-input-runtime-change'
     await createReadySshTerminal(service, terminalId)
-    const promptFileIo = (service as any).reservePromptFileIo(terminalId)
+    const promptFileIo = (service as any).executor.deps.promptFileIo.reserve(
+      terminalId,
+      service.getTerminalRuntimeGeneration(terminalId)
+    )
     const inputSequence = service.writeInputSequence(
       terminalId,
       ['STALE_AGENT_INPUT']
@@ -3686,8 +3689,8 @@ const run = async (): Promise<void> => {
     const service = createService(backend)
     await createLocalTerminal(service, 'closed-start')
     const gate = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       await gate.promise
       return await prepare(terminal)
     }
@@ -3695,7 +3698,7 @@ const run = async (): Promise<void> => {
     service.kill('closed-start')
 
     assertEqual(
-      (service as any).commandStartReservationByTerminal.size,
+      (service as any).executor.deps.commandStarts.reservations.size,
       0,
       'closing the terminal should release its pending start reservation'
     )
@@ -3823,15 +3826,16 @@ const run = async (): Promise<void> => {
     // only needs an identity sentinel to prove a stale runtime callback cannot
     // delete queue state owned by its replacement.
     const replacementInputTail = Promise.resolve()
-    ;(service as any).terminalInputSequenceTailByTerminal.set(
-      terminalId,
-      replacementInputTail
-    )
+    ;(service as any).launcher.deps.inputState.runtimes.set(terminalId, {
+      submissionRevision: 0,
+      reservations: new Set(),
+      sequenceTail: replacementInputTail
+    })
 
     const prepareGate = createDeferred()
     const prepareStarted = createDeferred()
-    const prepare = (service as any).prepareCommandTracking.bind(service)
-    ;(service as any).prepareCommandTracking = async (terminal: any) => {
+    const prepare = (service as any).executor.deps.tracking.prepareCommandTracking.bind((service as any).executor.deps.tracking)
+    ;(service as any).executor.deps.tracking.prepareCommandTracking = async (terminal: any) => {
       prepareStarted.resolve()
       await prepareGate.promise
       return await prepare(terminal)
@@ -3842,7 +3846,7 @@ const run = async (): Promise<void> => {
     )
     await prepareStarted.promise
     service.write(terminalId, 'REPLACEMENT_DEFERRED_INPUT')
-    const replacementReservation = (service as any).commandStartReservationByTerminal.get(
+    const replacementReservation = (service as any).executor.deps.commandStarts.get(
       terminalId
     )
 
@@ -3850,19 +3854,19 @@ const run = async (): Promise<void> => {
     oldExitCallback(255)
 
     assertEqual(
-      (service as any).commandStartReservationByTerminal.get(terminalId),
+      (service as any).executor.deps.commandStarts.get(terminalId),
       replacementReservation,
       'a stale exit must not consume the replacement command reservation'
     )
     assertEqual(
       JSON.stringify(
-        (service as any).deferredWritesDuringCommandStartByTerminal.get(terminalId)
+        (service as any).executor.deps.commandStarts.get(terminalId)?.deferredWrites
       ),
       JSON.stringify(['REPLACEMENT_DEFERRED_INPUT']),
       'a stale exit must not delete input deferred for the replacement runtime'
     )
     assertEqual(
-      (service as any).terminalInputSequenceTailByTerminal.get(terminalId),
+      (service as any).launcher.deps.inputState.runtimes.get(terminalId)?.sequenceTail,
       replacementInputTail,
       'a stale exit must not delete the replacement input queue tail'
     )
@@ -4017,7 +4021,7 @@ const run = async (): Promise<void> => {
       tokenizedPowerShellInputIdle(runtimeToken, 2, 1)
     oldRuntimeDataCallbacks.forEach((callback) => callback(staleMarker))
     assertEqual(
-      (service as any).windowsPromptBaselineByTerminal.has(terminalId),
+      (service as any).executor.deps.windowsPrompts.runtimes.get(terminalId)?.baseline !== undefined,
       false,
       'an old runtime callback must not repopulate a replacement baseline'
     )
@@ -4049,7 +4053,7 @@ const run = async (): Promise<void> => {
       tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'initial_prompt_nonce')
     )
 
-    const headless = (service as any).headlessPtys.get(terminalId)
+    const headless = (service as any).screens.getHeadless(terminalId)
     const originalHeadlessWrite = headless.write.bind(headless)
     const heldFlushCallbacks: Array<() => void> = []
     headless.write = (data: string, callback?: () => void): void => {
@@ -4077,14 +4081,14 @@ const run = async (): Promise<void> => {
       'the old Windows task should be waiting on its headless flush callback'
     )
     assertEqual(
-      (service as any).pendingTaskFinishByTerminal.get(terminalId)?.taskId,
+      (service as any).commandTasks.getActiveRun(terminalId)?.pendingFinish && service.getActiveTaskId(terminalId),
       oldTaskId,
       'the pending flush must be owned by the old task'
     )
 
     headless.write = originalHeadlessWrite
     service.interrupt(terminalId)
-    ;(service as any).markTaskAborted(terminalId, oldTaskId)
+    ;(service as any).executor.deps.completion.markTaskAborted(terminalId, oldTaskId)
     backend.emitData(
       terminalId,
       tokenizedUnixBoundary(runtimeToken, 'precmd', 2, 'interrupt_prompt_nonce')
@@ -4144,7 +4148,7 @@ const run = async (): Promise<void> => {
       tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'old_initial_nonce')
     )
 
-    const headless = (service as any).headlessPtys.get(terminalId)
+    const headless = (service as any).screens.getHeadless(terminalId)
     const originalHeadlessWrite = headless.write.bind(headless)
     const oldFlushCallbacks: Array<() => void> = []
     headless.write = (data: string, callback?: () => void): void => {
@@ -4174,14 +4178,14 @@ const run = async (): Promise<void> => {
       tokenizedUnixBoundary(runtimeToken, 'precmd', 0, 'new_initial_nonce')
     )
     await waitUntil(
-      () => (service as any).headlessFlushedSeqByTerminal.get(terminalId) === 1,
+      () => (service as any).output.getFlushedSequence(terminalId) === 1,
       'the replacement initial prompt should establish its own flush sequence'
     )
 
     for (const callback of oldFlushCallbacks.splice(0)) callback()
     await new Promise((resolve) => setTimeout(resolve, 20))
     assertEqual(
-      (service as any).headlessFlushedSeqByTerminal.get(terminalId),
+      (service as any).output.getFlushedSequence(terminalId),
       1,
       'the old callback must not repopulate replacement flush state'
     )
@@ -4385,7 +4389,7 @@ const run = async (): Promise<void> => {
       'an exited and inactive task must not be tagged as continuing'
     )
     assertEqual(
-      (service as any).tasksByTerminal.get(terminalId)?.[taskId]?.status,
+      (service as any).commandTasks.liveTasks.get(terminalId)?.[taskId]?.status,
       'aborted',
       'terminal exit should retain the task only as an aborted record'
     )
@@ -4490,16 +4494,16 @@ const run = async (): Promise<void> => {
       'the exit callback should include an explicit typed non-success outcome'
     )
     assertEqual(
-      (service as any).tasksByTerminal.get(terminalId)?.[taskId]?.status,
+      (service as any).commandTasks.liveTasks.get(terminalId)?.[taskId]?.status,
       'aborted',
       'terminal exit should retain the nowait task as aborted rather than finished'
     )
     assertEqual(
-      (service as any).onTaskFinishedCallbacks.has(taskId),
+      (service as any).commandTasks.getRun(terminalId, taskId)?.onFinished !== undefined,
       false,
       'the completion callback must be removed before it can fire again'
     )
-    const storedExitTask = (service as any).tasksByTerminal.get(terminalId)?.[taskId]
+    const storedExitTask = (service as any).commandTasks.liveTasks.get(terminalId)?.[taskId]
     assertEqual(storedExitTask?.output, undefined, 'runtime-exit history must release duplicate output')
     assertEqual(storedExitTask?.wireCommand, undefined, 'runtime-exit history must release wire payloads')
     assertEqual(
@@ -4876,7 +4880,7 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/stalled-write-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingIoTimeoutMs = 15
+    service.executor.deps.timings.trackingIoTimeoutMs = 15
     const terminalId = 'win-prompt-stalled-write'
     await createLocalTerminal(service, terminalId)
     const neverSettles = new Promise<void>(() => {})
@@ -4916,10 +4920,10 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/stalled-poll-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingIoTimeoutMs = 15
-    service.commandTrackingPollIntervalMs = 5
-    service.syntheticCommandQuietWindowMs = 5
-    service.syntheticCommandMaxSyncWaitMs = 50
+    service.executor.deps.timings.trackingIoTimeoutMs = 15
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.syntheticOutputQuietWindowMs = 5
+    service.executor.deps.timings.syntheticOutputMaxWaitMs = 50
     const terminalId = 'win-prompt-stalled-poll'
     await createLocalTerminal(service, terminalId)
     const neverSettles = new Promise<void>(() => {})
@@ -4977,7 +4981,7 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/probe-display-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingPollIntervalMs = 5
     const terminalId = 'win-prompt-probe-display'
     await createLocalTerminal(service, terminalId)
     const originalWrite = backend.write.bind(backend)
@@ -5004,7 +5008,7 @@ const run = async (): Promise<void> => {
       outputTruncated: false,
     })
     await service.waitForTask(terminalId, taskId)
-    const visibleBuffer = service.buffers.get(terminalId)?.content || ''
+    const visibleBuffer = service.screens.getBuffer(terminalId)?.content || ''
 
     assertEqual(
       visibleBuffer.includes('__PRIVATE_DISPATCH_REDRAW__'),
@@ -5040,9 +5044,9 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/background-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.syntheticCommandQuietWindowMs = 1000
-    service.syntheticCommandMaxSyncWaitMs = 35
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.syntheticOutputQuietWindowMs = 1000
+    service.executor.deps.timings.syntheticOutputMaxWaitMs = 35
     const terminalId = 'win-sidecar-background-display'
     await createLocalTerminal(service, terminalId)
 
@@ -5099,8 +5103,8 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/request-bound.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.commandTrackingMaxConsecutiveErrors = 20
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 20
     const terminalId = 'win-local-request-bound'
     await createLocalTerminal(service, terminalId)
 
@@ -5152,13 +5156,13 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/sequence-fence.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingPollIntervalMs = 5
     const terminalId = 'win-local-sequence-fence'
     await createLocalTerminal(service, terminalId)
     const prepareGate = createDeferred()
     const prepareStarted = createDeferred()
-    const prepare = service.prepareCommandTracking.bind(service)
-    service.prepareCommandTracking = async (terminal: any, options: any) => {
+    const prepare = service.executor.deps.tracking.prepareCommandTracking.bind(service.executor.deps.tracking)
+    service.executor.deps.tracking.prepareCommandTracking = async (terminal: any, options: any) => {
       prepareStarted.resolve()
       await prepareGate.promise
       return await prepare(terminal, options)
@@ -5217,8 +5221,8 @@ const run = async (): Promise<void> => {
     )
     backend.setAutoProcessPromptFileDispatch(false)
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.promptFileRequestTimeoutMs = 25
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.promptFileRequestTimeoutMs = 25
     const terminalId = 'win-local-lost-prompt-hook'
     await createLocalTerminal(service, terminalId)
 
@@ -5281,8 +5285,8 @@ const run = async (): Promise<void> => {
     )
     backend.setConsumePromptFileUserRequests(false)
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.promptFileRequestTimeoutMs = 25
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.promptFileRequestTimeoutMs = 25
     const terminalId = 'win-local-real-request-unconsumed'
     await createLocalTerminal(service, terminalId)
 
@@ -5332,8 +5336,8 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/missing-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.commandTrackingMaxConsecutiveErrors = 2
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 2
     const terminalId = 'win-local-missing-sidecar-output'
     await createLocalTerminal(service, terminalId)
 
@@ -5373,15 +5377,15 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/callback-order-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.syntheticCommandQuietWindowMs = 5
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.syntheticOutputQuietWindowMs = 5
     const terminalId = 'win-local-callback-order'
     await createLocalTerminal(service, terminalId)
 
     const prepareGate = createDeferred()
     const prepareStarted = createDeferred()
-    const prepare = service.prepareCommandTracking.bind(service)
-    service.prepareCommandTracking = async (terminal: any, options: any) => {
+    const prepare = service.executor.deps.tracking.prepareCommandTracking.bind(service.executor.deps.tracking)
+    service.executor.deps.tracking.prepareCommandTracking = async (terminal: any, options: any) => {
       prepareStarted.resolve()
       await prepareGate.promise
       return await prepare(terminal, options)
@@ -5450,8 +5454,8 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/short-retained-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.commandTrackingMaxConsecutiveErrors = 2
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 2
     const terminalId = 'win-local-short-retained'
     await createLocalTerminal(service, terminalId)
 
@@ -5491,8 +5495,8 @@ const run = async (): Promise<void> => {
       'C:/Windows/Temp/GyShell/silent-loss-output.txt'
     )
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 5
-    service.commandTrackingMaxConsecutiveErrors = 2
+    service.executor.deps.timings.trackingPollIntervalMs = 5
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 2
     const terminalId = 'win-local-silent-loss'
     await createLocalTerminal(service, terminalId)
 
@@ -6184,7 +6188,7 @@ const run = async (): Promise<void> => {
       shell: 'powershell.exe'
     }, 'windows-powershell-sidecar')
     const service = createService(backend) as any
-    service.commandTrackingIoTimeoutMs = 15
+    service.executor.deps.timings.trackingIoTimeoutMs = 15
     const terminalId = 'win-local-stalled-prepare'
 
     await createLocalTerminal(service, terminalId)
@@ -6304,8 +6308,8 @@ const run = async (): Promise<void> => {
       shell: 'powershell.exe'
     }, 'windows-powershell-sidecar')
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 10
-    service.commandTrackingPromptSyncPollIntervalMs = 10
+    service.executor.deps.timings.trackingPollIntervalMs = 10
+    service.executor.deps.timings.promptSyncPollIntervalMs = 10
 
     await service.createTerminal({
       type: 'ssh',
@@ -6752,8 +6756,8 @@ const run = async (): Promise<void> => {
     }, 'windows-powershell-sidecar')
     backend.setPollTrackingError(new Error('sftp channel reset'))
     const service = createService(backend) as any
-    service.commandTrackingPollIntervalMs = 10
-    service.commandTrackingMaxConsecutiveErrors = 2
+    service.executor.deps.timings.trackingPollIntervalMs = 10
+    service.executor.deps.timings.trackingMaxConsecutiveErrors = 2
 
     await service.createTerminal({
       type: 'ssh',
@@ -7106,7 +7110,7 @@ const run = async (): Promise<void> => {
   await runCase('completed capture eviction leaves an explicit readable tombstone', async () => {
     const backend = createUnixBackend()
     const service = createService(backend) as any
-    service.commandCaptureRetentionBudgetBytes = 5
+    service.commandTasks.captureRetentionBudgetBytes = 5
     const terminalId = 'unix-capture-retention'
     await createLocalTerminal(service, terminalId)
 
@@ -7143,7 +7147,7 @@ const run = async (): Promise<void> => {
     )
     assertEqual(retained?.output, '2222', 'the newest completed transcript must remain retained')
     assertEqual(retained?.capture.state, 'complete', 'retention must not weaken the newest result')
-    const compactedTask = (service as any).tasksByTerminal.get(terminalId)?.[secondTaskId]
+    const compactedTask = (service as any).commandTasks.liveTasks.get(terminalId)?.[secondTaskId]
     assertEqual(compactedTask?.output, undefined, 'completed history must not duplicate capture text')
     assertEqual(compactedTask?.wireCommand, undefined, 'completed history must release private wire commands')
     assertEqual(
@@ -7180,9 +7184,9 @@ const run = async (): Promise<void> => {
   await runCase('command history bounds detached and live tombstone records', async () => {
     const backend = createUnixBackend()
     const service = createService(backend) as any
-    service.commandCaptureRetentionBudgetBytes = 1024 * 1024
-    service.commandCaptureRetentionMaxRecords = 2
-    service.commandHistoryTombstoneMaxRecords = 1
+    service.commandTasks.captureRetentionBudgetBytes = 1024 * 1024
+    service.commandTasks.captureRetentionMaxRecords = 2
+    service.commandTasks.tombstoneMaxRecords = 1
     const terminalId = 'unix-history-record-retention'
     await createLocalTerminal(service, terminalId)
 

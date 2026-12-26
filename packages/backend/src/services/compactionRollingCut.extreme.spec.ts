@@ -146,14 +146,14 @@ const createHarness = (options?: {
     new ChatHistoryService({ store }),
   );
 
-  (agent as any).fallbackCompactionHistoryExportService =
+  (agent as any).core.fallbackExports.exportService =
     new PassChatTempExportService({
       baseDir: path.join(tempDir, "fallback-compaction-history"),
       maxFiles: null,
       groupBySession: true,
     });
   agent.setEventPublisher(() => {});
-  (agent as any).sessionModelBindings.set(SESSION_ID, {
+  (agent as any).core.modelBindings.bindings.set(SESSION_ID, {
     profileId: "profile-1",
     globalMaxTokens: options?.maxTokens ?? MAX_TOKENS,
     thinkingMaxTokens: options?.maxTokens ?? MAX_TOKENS,
@@ -162,7 +162,7 @@ const createHarness = (options?: {
   });
 
   const summaryCalls: Harness["summaryCalls"] = [];
-  (agent as any).getCompactionModelDecision = async (
+  (agent as any).core.decisions.getCompactionModelDecision = async (
     _sessionId: string,
     messages: BaseMessage[],
   ) => {
@@ -224,7 +224,7 @@ const stepTokenManager = async (
   if (pruned.newlyTaggedCount > 0) {
     return { messages: pruned.messages, compacted: false };
   }
-  const result = await (agent as any).tryCompactHistory(
+  const result = await (agent as any).core.compactor.tryCompactHistory(
     SESSION_ID,
     pruned.messages,
     undefined,
@@ -487,7 +487,7 @@ await runCase(
     const { agent, cleanup } = createHarness();
     try {
       const zeroRetention: string[] = [];
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         zeroRetention.push("called");
         throw new Error("zero retention must not run");
       };
@@ -497,7 +497,7 @@ await runCase(
         makeAssistantText("assistant-1", "answer one"),
         makeNormalUser("user-2", "round two"),
       ];
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         SESSION_ID,
         messages,
         undefined,
@@ -532,7 +532,7 @@ await runCase(
           ),
         ];
       }
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         SESSION_ID,
         messages,
         undefined,
@@ -557,7 +557,7 @@ await runCase(
     const { agent, cleanup } = createHarness();
     try {
       const zeroRetention: string[] = [];
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         zeroRetention.push("called");
         throw new Error("zero retention must not run");
       };

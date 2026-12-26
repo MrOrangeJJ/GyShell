@@ -10,6 +10,7 @@ import {
 } from "@langchain/core/messages";
 import { PASS_CHAT_HISTORY_TAG } from "./AgentHelper/prompts";
 import { AgentService_v2 } from "./AgentService_v2";
+import { buildCompactionCandidate } from "./agent/compaction/compactionCandidate";
 import { ChatHistoryService } from "./ChatHistoryService";
 import { PassChatTempExportService } from "./PassChatTempExportService";
 import { UIHistoryService } from "./UIHistoryService";
@@ -289,7 +290,10 @@ interface AgentStack {
   rows: (sessionId?: string) => Row[];
   rowId: (needle: string, type: string, sessionId?: string) => string;
   activeRuns: () => number;
+  /** revision claims of the open runs, by physical run id */
   claims: () => Map<string, { sessionId: string; revision: number }>;
+  /** opens a physical run, as the start of AgentService_v2.run does */
+  openRun: (runId: string) => { revisionClaim: { sessionId: string; revision: number } | null };
 }
 
 const createAgentStack = (): AgentStack => {
@@ -320,11 +324,11 @@ const createAgentStack = (): AgentStack => {
     uiHistory,
     chatHistory,
   );
-  (agent as any).settings = {
+  (agent as any).core.settings.current = {
     memory: { enabled: false },
     agentSettings: { activeProfileId: PROFILE },
   };
-  (agent as any).fallbackCompactionHistoryExportService =
+  (agent as any).core.fallbackExports.exportService =
     new PassChatTempExportService({
       baseDir: path.join(dir, "fallback-compaction-history"),
       maxFiles: null,
@@ -345,8 +349,8 @@ const createAgentStack = (): AgentStack => {
     compactionMaxTokens: 1000000,
   });
   // the gateway releases the binding when a run stops; rebuild the same fake binding on the next run
-  (agent as any).buildModelBindingFromProfileId = () => ({ binding });
-  const graph = (agent as any).graph;
+  (agent as any).core.modelBindings.buildModelBindingFromProfileId = () => ({ binding });
+  const graph = (agent as any).core.graph.compiled;
   const readState = graph.getState.bind(graph);
   graph.getState = async (...args: unknown[]) => {
     await sleep(ABORT_SAVE_DELAY_MS);
@@ -393,8 +397,15 @@ const createAgentStack = (): AgentStack => {
       assert.ok(row, `no stored ${type} row contains ${JSON.stringify(needle)}`);
       return row.id;
     },
-    activeRuns: () => (agent as any).activePhysicalRunIds.size,
-    claims: () => (agent as any).runRevisionClaims,
+    activeRuns: () => (agent as any).core.runs.scopes.size,
+    claims: () =>
+      new Map(
+        [...(agent as any).core.runs.scopes.values()]
+          .filter((run: any) => run.revisionClaim)
+          .map((run: any) => [run.physicalRunId, run.revisionClaim] as const),
+      ),
+    openRun: (runId) =>
+      (agent as any).core.runs.open({ physicalRunId: runId, sessionId }),
   };
 };
 
@@ -407,11 +418,10 @@ const chatErrors = (events: any[]): any[] =>
 
 /** A small compaction candidate over the given messages, as the compaction node builds it */
 const compactionCandidate = (
-  agent: AgentService_v2,
   messages: BaseMessage[],
   additionalKwargs: Record<string, unknown> = {},
 ) =>
-  (agent as any).buildCompactionCandidate({
+  buildCompactionCandidate({
     messages,
     insertionIndex: messages.length,
     summaryText: "summary of the earlier work",
@@ -1024,7 +1034,7 @@ const run = async (): Promise<void> => {
       assert.match(textsOf(s.rows()), /third question[\s\S]*Answer 3 ends\./);
 
       // a run whose history cannot be read leaves no claim behind (it had already claimed)
-      (s.agent as any).loadRuntimeChatSession = () => {
+      (s.chatHistory as any).loadRuntimeSession = () => {
         throw new Error("history unreadable");
       };
       await assert.rejects(s.run("fourth question"), /history unreadable/);
@@ -1209,32 +1219,31 @@ const run = async (): Promise<void> => {
       s.model.autoRelease = true;
       await s.run("first question");
       const runId = "compaction-run";
-      (s.agent as any).activePhysicalRunIds.add(runId);
-      s.claims().set(runId, {
+      s.openRun(runId).revisionClaim = {
         sessionId: s.sessionId,
         revision: s.chatHistory.claimSessionRevision(s.sessionId),
-      });
+      };
 
-      const landed = compactionCandidate(s.agent, plainMessages("kept"));
-      (s.agent as any).commitCompactionCandidate(s.sessionId, landed, "progress-1", runId);
+      const landed = compactionCandidate(plainMessages("kept"));
+      (s.agent as any).core.compactionCommit.commitCompactionCandidate(s.sessionId, landed, "progress-1", runId);
       assert.ok(s.rows().some((row) => row.id === landed.summaryMessageBackendId), "a current claim commits");
 
       s.agent.rollbackToMessage(s.sessionId, s.rowId("first question", "human"));
       const afterRollback = s.rows();
       const mark = warnings.length;
-      const dropped = compactionCandidate(s.agent, plainMessages("late"));
-      (s.agent as any).commitCompactionCandidate(s.sessionId, dropped, "progress-2", runId);
+      const dropped = compactionCandidate(plainMessages("late"));
+      (s.agent as any).core.compactionCommit.commitCompactionCandidate(s.sessionId, dropped, "progress-2", runId);
       assert.deepEqual(s.rows(), afterRollback);
       assert.equal(warnedSince(mark, SUPERSEDED).length, 1);
 
       // a claim recorded for another session never fences this one
-      s.claims().set("foreign-run", { sessionId: "another-session", revision: 99 });
-      const foreign = compactionCandidate(s.agent, plainMessages("foreign"));
-      (s.agent as any).commitCompactionCandidate(s.sessionId, foreign, "progress-3", "foreign-run");
+      s.openRun("foreign-run").revisionClaim = { sessionId: "another-session", revision: 99 };
+      const foreign = compactionCandidate(plainMessages("foreign"));
+      (s.agent as any).core.compactionCommit.commitCompactionCandidate(s.sessionId, foreign, "progress-3", "foreign-run");
       assert.ok(s.rows().some((row) => row.id === foreign.summaryMessageBackendId));
       // an id with no claim (callers outside a run) saves as before write fencing
-      const unclaimed = compactionCandidate(s.agent, plainMessages("unclaimed"));
-      (s.agent as any).commitCompactionCandidate(s.sessionId, unclaimed, "progress-4", "run-1");
+      const unclaimed = compactionCandidate(plainMessages("unclaimed"));
+      (s.agent as any).core.compactionCommit.commitCompactionCandidate(s.sessionId, unclaimed, "progress-4", "run-1");
       assert.ok(s.rows().some((row) => row.id === unclaimed.summaryMessageBackendId));
     },
   );
@@ -1246,10 +1255,10 @@ const run = async (): Promise<void> => {
       s.model.autoRelease = true;
       await s.run("first question");
       const runId = "failing-run";
-      s.claims().set(runId, {
+      s.openRun(runId).revisionClaim = {
         sessionId: s.sessionId,
         revision: s.chatHistory.claimSessionRevision(s.sessionId),
-      });
+      };
       const saveRuntimeSession = s.chatHistory.saveRuntimeSession.bind(s.chatHistory);
       (s.chatHistory as any).saveRuntimeSession = () => {
         throw new Error("disk is full");
@@ -1258,9 +1267,9 @@ const run = async (): Promise<void> => {
       try {
         assert.throws(
           () =>
-            (s.agent as any).commitCompactionCandidate(
+            (s.agent as any).core.compactionCommit.commitCompactionCandidate(
               s.sessionId,
-              compactionCandidate(s.agent, plainMessages("kept")),
+              compactionCandidate(plainMessages("kept")),
               "progress-1",
               runId,
             ),
@@ -1280,10 +1289,10 @@ const run = async (): Promise<void> => {
       const attempt = async (stop: boolean) => {
         const s = createAgentStack();
         const controller = new AbortController();
-        const exports = (s.agent as any).getFallbackCompactionHistoryExportService();
+        const exports = (s.agent as any).core.fallbackExports.getExportService();
         let exportPath = "";
-        (s.agent as any).resolveCompactionPlan = () => ({ kind: "tail_still_overflows" });
-        (s.agent as any).buildZeroRetentionCompactionCandidate = async (
+        (s.agent as any).core.compactor.planCompaction = () => ({ kind: "tail_still_overflows" });
+        (s.agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async (
           sessionId: string,
           messages: BaseMessage[],
         ) => {
@@ -1294,7 +1303,7 @@ const run = async (): Promise<void> => {
           });
           if (stop) controller.abort();
           // the summary names its export the way the real zero-retention builder does
-          return (s.agent as any).buildCompactionCandidate({
+          return buildCompactionCandidate({
             messages,
             insertionIndex: messages.length,
             summaryText: `${PASS_CHAT_HISTORY_TAG}Markdown Export Path: ${exportPath}\nInstruction: read if needed.\n`,
@@ -1307,7 +1316,7 @@ const run = async (): Promise<void> => {
             },
           });
         };
-        const compaction = (s.agent as any).tryCompactHistory(
+        const compaction = (s.agent as any).core.compactor.tryCompactHistory(
           s.sessionId,
           plainMessages("history"),
           controller.signal,
@@ -1567,21 +1576,21 @@ const run = async (): Promise<void> => {
         );
         const modelCalls = g.model.calls;
         const eventsBefore = g.events.length;
-        const buildBinding = (g.agent as any).buildModelBindingFromProfileId;
+        const buildBinding = (g.agent as any).core.modelBindings.buildModelBindingFromProfileId;
         let bindingBuilds = 0;
-        (g.agent as any).buildModelBindingFromProfileId = (...args: unknown[]) => {
+        (g.agent as any).core.modelBindings.buildModelBindingFromProfileId = (...args: unknown[]) => {
           bindingBuilds += 1;
           return buildBinding(...args);
         };
         try {
           await g.gateway.dispatchTask(id, "a question after the delete");
         } finally {
-          (g.agent as any).buildModelBindingFromProfileId = buildBinding;
+          (g.agent as any).core.modelBindings.buildModelBindingFromProfileId = buildBinding;
         }
         assert.equal(g.model.calls, modelCalls, `${id}: the run does not start`);
         assert.equal(bindingBuilds, 0, `${id}: refused before a model binding is built`);
         assert.equal(
-          (g.agent as any).activeAgentRunIdsBySession.has(id),
+          (g.agent as any).core.runs.agentRunIdBySession.has(id),
           false,
           `${id}: refused before the run is registered as active`,
         );
@@ -1591,7 +1600,7 @@ const run = async (): Promise<void> => {
           `${id}: the chat is told why`,
         );
         assert.equal(g.claims().size, 0, `${id}: no revision claim is kept`);
-        assert.equal((g.agent as any).sessionModelBindings.has(id), false, `${id}: no model binding is kept`);
+        assert.equal((g.agent as any).core.modelBindings.bindings.has(id), false, `${id}: no model binding is kept`);
         assert.equal(g.store.loadChatSessionHeader(id), null, `${id}: the transcript row is not created`);
         assert.equal(g.store.loadUiSession(id)?.title, `Title ${id}`, `${id}: not renamed`);
         // a second delete finishes it

@@ -1516,15 +1516,15 @@ const run = async (): Promise<void> => {
       }
 
       const ipc = section(
-        source('../../../electron/src/gateway/ElectronGatewayIpcAdapter.ts'),
-        'ipcMain.handle("settings:changeModels"',
-        'ipcMain.',
+        source('../../../electron/src/gateway/ipcHandlers/settingsIpcHandlers.ts'),
+        '"settings:changeModels": async',
+        '\n      },',
         'window IPC handler',
       )
       for (const expected of [
         'const change = parseModelSettingsChange(value);',
         'if (!change) throw new Error("Invalid model settings change");',
-        'await this.agentSettingProfileService.changeModelSettings(',
+        'await agentSettingProfileService.changeModelSettings(',
       ]) {
         assertEqual(ipc.includes(expected), true, `window IPC handler: ${expected}`)
       }
@@ -1535,27 +1535,32 @@ const run = async (): Promise<void> => {
         'preload',
       )
       assertEqual(
-        preload.includes('ipcRenderer.invoke("settings:changeModels", change)'),
+        preload.includes('invoke("settings:changeModels", change)'),
         true,
         'the preload sends a change on that channel',
+      )
+
+      // both runtimes use one set of WebSocket bridges
+      const bridges = source('./Gateway/webSocketBridges.ts')
+      const bridge = section(bridges, 'profileBridge: ', 'agentBridge: ', 'shared profile bridge')
+      assertEqual(/^profileBridge: createModelProfileBridge\(\{/.test(bridge), true, 'the shared profile bridge, as it is')
+      for (const forbidden of ['setActiveProfile', 'getSettings', 'setSettings', 'applySettingsPatch', 'probeModel']) {
+        assertEqual(bridge.includes(forbidden), false, `no ${forbidden} of its own`)
+      }
+      // a remote client changes the model settings with the same named change (WebSocket settings:changeModels)
+      const settingsBridge = section(bridges, 'function createSettingsBridge(', 'function createCommandPolicyBridge(', 'settings bridge')
+      assertEqual(
+        /\bchangeModels: \(change\) =>\s+agentSettingProfileService\.changeModelSettings\(change\),/.test(settingsBridge),
+        true,
+        'settings:changeModels reaches changeModelSettings',
       )
 
       for (const [relative, label] of [
         ['../runtimes/gybackend/startGyBackend.ts', 'headless backend'],
         ['../../../electron/src/main/startElectronMain.ts', 'desktop app'],
       ]) {
-        const bridge = section(source(relative), 'profileBridge: ', 'agentBridge: {', `${label} profile bridge`)
-        assertEqual(/^profileBridge: createModelProfileBridge\(\{/.test(bridge), true, `${label}: the shared profile bridge, as it is`)
-        for (const forbidden of ['setActiveProfile', 'getSettings', 'setSettings', 'applySettingsPatch', 'probeModel']) {
-          assertEqual(bridge.includes(forbidden), false, `${label}: no ${forbidden} of its own`)
-        }
-        // a remote client changes the model settings with the same named change (WebSocket settings:changeModels)
-        const settingsBridge = section(source(relative), 'settingsBridge: {', 'commandPolicyBridge: {', `${label} settings bridge`)
-        assertEqual(
-          /\bchangeModels: \(change\) =>\s+agentSettingProfileService\.changeModelSettings\(change\),/.test(settingsBridge),
-          true,
-          `${label}: settings:changeModels reaches changeModelSettings`,
-        )
+        assertEqual(source(relative).includes('createWebSocketGatewayBridges({'), true, `${label}: uses the shared bridges`)
+        assertEqual(/\b(?:profile|settings)Bridge\b/.test(source(relative)), false, `${label}: no bridge of its own`)
         // a stored model change goes to every window and client as the settings they already apply
         const options = section(source(relative), 'new AgentSettingProfileService({', '});', `${label} settings service`)
         assertEqual(

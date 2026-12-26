@@ -1,0 +1,669 @@
+/**
+ * Runs SSHBackend against a real SSH server: ssh2's own Server on loopback, a
+ * bash in a PTY behind the shell channel, and an SFTP subsystem on the local
+ * disk. Only the public API is used.
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import * as nodePty from "node-pty";
+import ssh2 from "ssh2";
+import { PortForwardType, type SSHConnectionConfig } from "../types";
+import { SSHBackend } from "./SSHBackend";
+
+const { STATUS_CODE, flagsToString } = ssh2.utils.sftp;
+const HOST = "127.0.0.1";
+const USER = "tester";
+const PASSWORD = randomBytes(16).toString("hex");
+const workDirectory = fs.mkdtempSync(path.join(tmpdir(), "gyshell-ssh-"));
+
+// ssh2 now and then generates an ed25519 key that it cannot parse itself.
+const createPrivateKey = (): string =>
+  ssh2.utils.generateKeyPairSync("ecdsa", { bits: 256 }).private;
+
+const runCase = async (name: string, fn: () => Promise<void>) => {
+  await fn();
+  console.log(`PASS ${name}`);
+};
+
+const waitFor = async (
+  what: string,
+  condition: () => boolean,
+  timeoutMs = 15_000,
+): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+};
+
+const listen = async (server: net.Server | ssh2.Server): Promise<number> => {
+  await new Promise<void>((resolve) =>
+    (server as net.Server).listen(0, HOST, resolve),
+  );
+  return ((server as net.Server).address() as net.AddressInfo).port;
+};
+
+const freePort = async (): Promise<number> => {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+};
+
+const connect = (port: number): Promise<net.Socket> =>
+  new Promise((resolve, reject) => {
+    const socket = net.connect(port, HOST, () => resolve(socket));
+    socket.once("error", reject);
+  });
+
+const refusesConnections = (port: number): Promise<boolean> =>
+  connect(port).then(
+    (socket) => {
+      socket.destroy();
+      return false;
+    },
+    () => true,
+  );
+
+/** Sends and collects exactly as many bytes as were expected. */
+const exchange = (
+  socket: net.Socket,
+  payload: Buffer,
+  replyLength: number,
+): Promise<Buffer> =>
+  new Promise((resolve, reject) => {
+    let received = Buffer.alloc(0);
+    const onData = (data: Buffer): void => {
+      received = Buffer.concat([received, data]);
+      if (received.length < replyLength) return;
+      socket.off("data", onData);
+      resolve(received);
+    };
+    socket.on("data", onData);
+    socket.once("error", reject);
+    socket.once("close", () => reject(new Error("closed during exchange")));
+    socket.write(payload);
+  });
+
+const serveSftp = (sftp: any, openHandles: Set<number>): void => {
+  const directories = new Map<number, string[]>();
+  let nextDirectory = 1_000_000;
+  const toHandle = (id: number): Buffer => {
+    const handle = Buffer.alloc(4);
+    handle.writeUInt32BE(id);
+    return handle;
+  };
+  const fail = (request: number, error: any): void =>
+    sftp.status(
+      request,
+      error?.code === "ENOENT" ? STATUS_CODE.NO_SUCH_FILE : STATUS_CODE.FAILURE,
+      String(error?.message),
+    );
+  /** Runs one request; anything but an own reply is answered with OK. */
+  const on = (name: string, run: (id: number, ...args: any[]) => unknown) =>
+    sftp.on(name, (id: number, ...args: any[]) => {
+      try {
+        if (run(id, ...args) !== true) sftp.status(id, STATUS_CODE.OK);
+      } catch (error) {
+        fail(id, error);
+      }
+    });
+  on("OPEN", (id, file: string, flags: number, attrs: any) => {
+    const descriptor = fs.openSync(
+      file,
+      flagsToString(flags) as string,
+      attrs?.mode ?? 0o666,
+    );
+    openHandles.add(descriptor);
+    sftp.handle(id, toHandle(descriptor));
+    return true;
+  });
+  on("READ", (id, handle: Buffer, offset: number, length: number) => {
+    const data = Buffer.alloc(length);
+    const read = fs.readSync(handle.readUInt32BE(), data, 0, length, offset);
+    if (read) sftp.data(id, data.subarray(0, read));
+    else sftp.status(id, STATUS_CODE.EOF);
+    return true;
+  });
+  on("WRITE", (_id, handle: Buffer, offset: number, data: Buffer) => {
+    fs.writeSync(handle.readUInt32BE(), data, 0, data.length, offset);
+  });
+  on("CLOSE", (_id, handle: Buffer) => {
+    const descriptor = handle.readUInt32BE();
+    if (!directories.delete(descriptor)) {
+      openHandles.delete(descriptor);
+      fs.closeSync(descriptor);
+    }
+  });
+  const attributes = (id: number, stats: fs.Stats): true => {
+    sftp.attrs(id, {
+      mode: stats.mode,
+      uid: stats.uid,
+      gid: stats.gid,
+      size: stats.size,
+      atime: Math.floor(stats.atimeMs / 1000),
+      mtime: Math.floor(stats.mtimeMs / 1000),
+    });
+    return true;
+  };
+  on("STAT", (id, file: string) => attributes(id, fs.statSync(file)));
+  on("LSTAT", (id, file: string) => attributes(id, fs.lstatSync(file)));
+  on("FSTAT", (id, handle: Buffer) =>
+    attributes(id, fs.fstatSync(handle.readUInt32BE())),
+  );
+  on("SETSTAT", (_id, file: string, attrs: any) => {
+    if (attrs.mode !== undefined) fs.chmodSync(file, attrs.mode);
+  });
+  on("FSETSTAT", (_id, handle: Buffer, attrs: any) => {
+    if (attrs.mode !== undefined)
+      fs.fchmodSync(handle.readUInt32BE(), attrs.mode);
+  });
+  on("OPENDIR", (id, directory: string) => {
+    const descriptor = nextDirectory++;
+    directories.set(
+      descriptor,
+      fs.readdirSync(directory).map((name) => path.join(directory, name)),
+    );
+    sftp.handle(id, toHandle(descriptor));
+    return true;
+  });
+  on("READDIR", (id, handle: Buffer) => {
+    const entries = directories.get(handle.readUInt32BE())!.splice(0);
+    if (!entries.length) {
+      sftp.status(id, STATUS_CODE.EOF);
+      return true;
+    }
+    sftp.name(
+      id,
+      entries.map((entry) => {
+        const stats = fs.lstatSync(entry);
+        const { mode, size, uid, gid } = stats;
+        const mtime = Math.floor(stats.mtimeMs / 1000);
+        return {
+          filename: path.basename(entry),
+          longname: `${stats.isDirectory() ? "d" : "-"} ${path.basename(entry)}`,
+          attrs: { mode, size, uid, gid, atime: mtime, mtime },
+        };
+      }),
+    );
+    return true;
+  });
+  on("REALPATH", (id, file: string) => {
+    const filename = path.resolve(workDirectory, file);
+    sftp.name(id, [{ filename, longname: filename, attrs: {} }]);
+    return true;
+  });
+  on("REMOVE", (_id, file: string) => fs.unlinkSync(file));
+  on("MKDIR", (_id, directory: string) => void fs.mkdirSync(directory));
+  on("RMDIR", (_id, directory: string) => fs.rmdirSync(directory));
+  on("RENAME", (_id, from: string, to: string) => fs.renameSync(from, to));
+};
+
+interface TestServer {
+  port: number;
+  connections: Set<ssh2.Connection>;
+  shells: Set<nodePty.IPty>;
+  windowSizes: string[];
+  openHandles: Set<number>;
+  forwards: Set<string>;
+  /** File name to permissions, seen when a shell opens. */
+  bootstrapModes: Map<string, string>;
+  close(): Promise<void>;
+}
+
+const startServer = async (clientKey?: string): Promise<TestServer> => {
+  const hostKey = createPrivateKey();
+  const connections = new Set<ssh2.Connection>();
+  const shells = new Set<nodePty.IPty>();
+  const windowSizes: string[] = [];
+  const openHandles = new Set<number>();
+  const forwards = new Set<string>();
+  const bootstrapModes = new Map<string, string>();
+
+  const server = new ssh2.Server({ hostKeys: [hostKey] }, (client) => {
+    connections.add(client);
+    client.on("error", () => {});
+    client.on("close", () => connections.delete(client));
+    client.on("authentication", (context) => {
+      const accepted =
+        context.username === USER &&
+        ((context.method === "password" && context.password === PASSWORD) ||
+          (context.method === "publickey" &&
+            clientKey !== undefined &&
+            context.key.data.equals(
+              (ssh2.utils.parseKey(clientKey) as any).getPublicSSH(),
+            )));
+      if (accepted) context.accept();
+      else context.reject(["password", "publickey"]);
+    });
+    client.on("tcpip", (accept, reject, info) => {
+      const upstream = net.connect(info.destPort, info.destIP);
+      upstream.once("error", () => reject());
+      upstream.once("connect", () => {
+        const channel = accept();
+        channel.pipe(upstream).pipe(channel);
+        channel.on("close", () => upstream.destroy());
+        upstream.on("error", () => channel.close());
+      });
+    });
+    client.on("request", (accept, _reject, name, info: any) => {
+      const key = `${info.bindAddr}:${info.bindPort}`;
+      if (name === "tcpip-forward") forwards.add(key);
+      else forwards.delete(key);
+      accept?.();
+    });
+    client.on("session", (accept) => {
+      const session = accept();
+      let size = { cols: 80, rows: 24 };
+      let terminal: nodePty.IPty | undefined;
+      session.on("env", (acceptEnv) => acceptEnv?.());
+      session.on("pty", (acceptPty, _reject, info) => {
+        size = { cols: info.cols, rows: info.rows };
+        acceptPty();
+      });
+      session.on("window-change", (acceptChange, _reject, info) => {
+        windowSizes.push(`${info.cols}x${info.rows}`);
+        terminal?.resize(info.cols, info.rows);
+        acceptChange?.();
+      });
+      session.on("shell", (acceptShell) => {
+        for (const file of fs.readdirSync("/tmp")) {
+          if (!file.startsWith(".gyshell-bootstrap-")) continue;
+          const stats = fs.statSync(`/tmp/${file}`, { throwIfNoEntry: false });
+          if (stats) bootstrapModes.set(file, (stats.mode & 0o777).toString(8));
+        }
+        const channel = acceptShell();
+        const pty = nodePty.spawn("/bin/bash", ["--noprofile", "--norc"], {
+          ...size,
+          cwd: workDirectory,
+          env: { PATH: process.env.PATH!, HOME: workDirectory, TERM: "xterm" },
+        });
+        terminal = pty;
+        shells.add(pty);
+        pty.onData((data) => channel.write(data));
+        pty.onExit(({ exitCode }) => {
+          shells.delete(pty);
+          channel.exit(exitCode);
+          channel.close();
+        });
+        channel.on("data", (data: Buffer) => pty.write(data.toString()));
+        channel.on("end", () => pty.kill());
+        channel.on("close", () => pty.kill());
+      });
+      session.on("exec", (acceptExec, _reject, info) => {
+        const channel = acceptExec();
+        const child = spawn("/bin/bash", ["-c", info.command], {
+          cwd: workDirectory,
+        });
+        channel.pipe(child.stdin);
+        child.stdin.on("error", () => {});
+        child.stdout.pipe(channel, { end: false });
+        child.stderr.pipe(channel.stderr, { end: false });
+        child.on("close", (code) => {
+          channel.exit(code ?? 1);
+          channel.close();
+        });
+      });
+      session.on("sftp", (acceptSftp) => serveSftp(acceptSftp(), openHandles));
+    });
+  });
+  const port = await listen(server);
+  return {
+    port,
+    connections,
+    shells,
+    windowSizes,
+    openHandles,
+    forwards,
+    bootstrapModes,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+};
+
+const createConfig = (
+  id: string,
+  port: number,
+  overrides: Partial<SSHConnectionConfig> = {},
+): SSHConnectionConfig => ({
+  type: "ssh",
+  id,
+  title: id,
+  cols: 91,
+  rows: 27,
+  host: HOST,
+  port,
+  username: USER,
+  authMethod: "password",
+  password: PASSWORD,
+  ...overrides,
+});
+
+const open = async (backend: SSHBackend, config: SSHConnectionConfig) => {
+  const observed = {
+    output: "",
+    status: [] as string[],
+    exits: [] as number[],
+  };
+  await backend.spawn(config);
+  backend.onData(config.id, (data) => (observed.output += data));
+  backend.onStatus(config.id, (event) => observed.status.push(event.text));
+  backend.onExit(config.id, (code) => observed.exits.push(code));
+  await waitFor(
+    `shell of ${config.id}: ${observed.status.at(-1)}`,
+    () => backend.getInitializationState(config.id) !== "initializing",
+  );
+  assert.equal(
+    backend.getInitializationState(config.id),
+    "ready",
+    observed.status.join("\n"),
+  );
+  return observed;
+};
+
+const remainingBootstrapFiles = (token: string | undefined): string[] =>
+  fs.readdirSync("/tmp").filter((file) => file.includes(token ?? "?"));
+
+// Session logs are not part of the result.
+console.log = (
+  (log) =>
+  (first: unknown, ...rest: unknown[]) => {
+    if (!/^\[(SSH|Jump)/.test(String(first))) log(first, ...rest);
+  }
+)(console.log);
+
+const target = await startServer();
+const echo = net.createServer((socket) => {
+  socket.on("error", () => {});
+  socket.pipe(socket);
+});
+const echoPort = await listen(echo);
+
+await runCase(
+  "a real shell initializes privately, runs input and reports its exit",
+  async () => {
+    const backend = new SSHBackend();
+    const observed = await open(backend, createConfig("shell", target.port));
+    const token = backend.getCommandProtocolToken("shell");
+    assert.equal(backend.getRemoteOs("shell"), "unix");
+    assert.equal(backend.getCommandShellFamily("shell"), "unix");
+    assert.equal(backend.getCommandProtocolAvailability("shell"), true);
+    assert.equal(
+      target.bootstrapModes.get(`.gyshell-bootstrap-${token}.sh`),
+      "600",
+      "the staged bootstrap must be owner-only while it exists",
+    );
+    await waitFor("bootstrap file removal", () => {
+      return remainingBootstrapFiles(token).length === 0;
+    });
+    assert.ok(!observed.output.includes("GYSHELL_READY"));
+
+    assert.deepEqual(target.windowSizes, ["91x27"]);
+    backend.resize("shell", 120, 40);
+    backend.write("shell", "stty size; echo marker-$((40+2))\r");
+    await waitFor("typed command output", () =>
+      observed.output.includes("marker-42"),
+    );
+    assert.match(observed.output, /40 120/);
+    assert.ok(observed.output.includes(`gyshell_${token}_precmd`));
+
+    backend.write("shell", "exit 7\r");
+    await waitFor("shell exit", () => observed.exits.length > 0);
+    assert.deepEqual(observed.exits, [7]);
+    await waitFor("connection close", () => target.connections.size === 0);
+    assert.equal(backend.getInitializationState("shell"), undefined);
+    let lateExit: number | undefined;
+    backend.onExit("shell", (code) => (lateExit = code));
+    assert.equal(lateExit, 7, "a late subscriber still learns the exit code");
+    backend.kill("shell");
+  },
+);
+
+await runCase("remote files round-trip over real SFTP", async () => {
+  const backend = new SSHBackend();
+  await open(backend, createConfig("files", target.port));
+  const root = path.join(workDirectory, "files");
+  assert.equal(await backend.getHomeDir("files"), workDirectory);
+  await backend.createDirectory("files", root);
+  await backend.writeFile("files", `${root}/note.txt`, "héllo");
+  assert.equal(
+    (await backend.readFile("files", `${root}/note.txt`)).toString(),
+    "héllo",
+  );
+  await assert.rejects(
+    backend.createFile("files", `${root}/note.txt`),
+    /already exists/,
+  );
+  await backend.renamePath("files", `${root}/note.txt`, `${root}/b.txt`);
+  assert.deepEqual(
+    (await backend.listDirectory("files", root)).map((entry) => entry.name),
+    ["b.txt"],
+  );
+  assert.equal((await backend.statFile("files", `${root}/gone`)).exists, false);
+
+  const payload = randomBytes(700_000);
+  const local = path.join(workDirectory, "local.bin");
+  fs.writeFileSync(local, payload);
+  await backend.uploadFileFromLocalPath("files", local, `${root}/big.bin`);
+  await backend.downloadFileToLocalPath(
+    "files",
+    `${root}/big.bin`,
+    `${local}.back`,
+  );
+  assert.ok(fs.readFileSync(`${local}.back`).equals(payload));
+
+  const copy = `${root}/chunks.bin`;
+  for (let offset = 0; offset < payload.length; ) {
+    const part = await backend.readFileChunk(
+      "files",
+      `${root}/big.bin`,
+      offset,
+      256 * 1024,
+    );
+    await backend.writeFileChunk("files", copy, offset, part.chunk, {
+      truncate: offset === 0,
+      close: part.eof,
+    });
+    offset = part.nextOffset;
+  }
+  assert.ok(fs.readFileSync(copy).equals(payload));
+  assert.equal(target.openHandles.size, 0, "no handle may stay open");
+
+  assert.deepEqual(
+    await backend.execOnSession("files", "cat; echo err >&2", 5000, {
+      stdin: "piped",
+    }),
+    { stdout: "piped", stderr: "err\n" },
+  );
+  assert.equal((await backend.getSystemInfo("files")).isRemote, true);
+  await backend.deletePath("files", root, { recursive: true });
+  assert.equal(fs.existsSync(root), false);
+  backend.kill("files");
+  await waitFor("connection close", () => target.connections.size === 0);
+});
+
+const localPort = await freePort();
+const socksPort = await freePort();
+const tunnels: SSHConnectionConfig["tunnels"] = [
+  {
+    id: "local",
+    name: "local",
+    type: PortForwardType.Local,
+    host: HOST,
+    port: localPort,
+    targetAddress: HOST,
+    targetPort: echoPort,
+  },
+  {
+    id: "socks",
+    name: "socks",
+    type: PortForwardType.Dynamic,
+    host: HOST,
+    port: socksPort,
+  },
+  {
+    id: "remote",
+    name: "remote",
+    type: PortForwardType.Remote,
+    host: HOST,
+    port: 45_678,
+    targetAddress: HOST,
+    targetPort: echoPort,
+  },
+];
+
+for (const end of ["kill", "remote exit", "broken transport"] as const) {
+  await runCase(
+    `tunnels carry data and everything a session opened is released on ${end}`,
+    async () => {
+      const backend = new SSHBackend();
+      const id = `tunnels-${end}`;
+      const observed = await open(
+        backend,
+        createConfig(id, target.port, { tunnels }),
+      );
+      const token = backend.getCommandProtocolToken(id);
+
+      const viaLocal = await connect(localPort);
+      assert.equal(
+        String(await exchange(viaLocal, Buffer.from("local"), 5)),
+        "local",
+      );
+      const viaSocks = await connect(socksPort);
+      assert.deepEqual(
+        [...(await exchange(viaSocks, Buffer.from([5, 1, 0]), 2))],
+        [5, 0],
+      );
+      const port = [echoPort >> 8, echoPort & 0xff];
+      const reply = await exchange(
+        viaSocks,
+        Buffer.from([5, 1, 0, 1, 127, 0, 0, 1, ...port]),
+        10,
+      );
+      assert.equal(reply[1], 0, "the SOCKS request should succeed");
+      assert.equal(
+        String(await exchange(viaSocks, Buffer.from("socks"), 5)),
+        "socks",
+      );
+      assert.deepEqual([...target.forwards], [`${HOST}:45678`]);
+      const [connection] = target.connections;
+      const viaRemote = await new Promise<ssh2.ServerChannel>(
+        (resolve, reject) =>
+          connection.forwardOut(HOST, 45_678, HOST, 1, (error, channel) =>
+            error ? reject(error) : resolve(channel as ssh2.ServerChannel),
+          ),
+      );
+      const remoteReply = await new Promise((resolve) => {
+        viaRemote.on("data", (data: Buffer) => resolve(String(data)));
+        viaRemote.write("remote");
+      });
+      assert.equal(remoteReply, "remote");
+
+      const chunkFile = path.join(workDirectory, "unfinished.bin");
+      await backend.writeFileChunk(id, chunkFile, 0, Buffer.from("half"));
+      assert.equal(target.openHandles.size, 1, "a chunk write stays open");
+
+      const accepted = [viaLocal, viaSocks];
+      for (const socket of accepted) socket.on("error", () => {});
+      if (end === "kill") backend.kill(id);
+      else if (end === "remote exit") backend.write(id, "exit 0\r");
+      else (connection as any)._sock.destroy();
+
+      await waitFor("connection close", () => target.connections.size === 0);
+      await waitFor("tunnel sockets close", () =>
+        accepted.every((socket) => socket.destroyed),
+      );
+      assert.ok(await refusesConnections(localPort), "local listener closed");
+      assert.ok(await refusesConnections(socksPort), "SOCKS listener closed");
+      await waitFor("remote shell end", () => target.shells.size === 0);
+      assert.equal(backend.getInitializationState(id), undefined);
+      assert.deepEqual(remainingBootstrapFiles(token), []);
+      if (end !== "broken transport") {
+        assert.equal(target.forwards.size, 0, "remote forward withdrawn");
+        assert.equal(target.openHandles.size, 0, "chunk write handle closed");
+      }
+      assert.equal(observed.exits.length, 1, "exactly one exit is reported");
+      target.forwards.clear();
+      target.openHandles.clear();
+      backend.kill(id);
+    },
+  );
+}
+
+await runCase(
+  "a jump host carries the session and ends together with it",
+  async () => {
+    const key = createPrivateKey();
+    const jump = await startServer(key);
+    const backend = new SSHBackend();
+    const observed = await open(
+      backend,
+      createConfig("jumped", target.port, {
+        jumpHost: createConfig("jump", jump.port, {
+          authMethod: "privateKey",
+          password: undefined,
+          privateKey: key,
+        }),
+      }),
+    );
+    assert.ok(observed.status.some((text) => text.includes("Jump host ready")));
+    assert.equal(jump.connections.size, 1);
+    assert.equal(jump.shells.size, 0, "the shell runs on the target only");
+    assert.equal(target.shells.size, 1);
+    backend.kill("jumped");
+    await waitFor(
+      "both connections close",
+      () => jump.connections.size + target.connections.size === 0,
+    );
+    await jump.close();
+  },
+);
+
+await runCase(
+  "a rejected login and an unreachable jump host fail as status and exit",
+  async () => {
+    const backend = new SSHBackend();
+    const attempt = async (config: SSHConnectionConfig) => {
+      const status: string[] = [];
+      let exits = 0;
+      await backend.spawn(config);
+      backend.onStatus(config.id, (event) => status.push(event.text));
+      backend.onExit(config.id, () => (exits += 1));
+      const logError = console.error;
+      console.error = () => {};
+      await waitFor("failed connection", () => exits > 0);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      console.error = logError;
+      assert.equal(exits, 1);
+      return status.join("\n");
+    };
+    assert.match(
+      await attempt(createConfig("denied", target.port, { password: "no" })),
+      /authentication methods failed/,
+    );
+    assert.match(
+      await attempt(
+        createConfig("unreachable", target.port, {
+          jumpHost: createConfig("closed", await freePort()),
+        }),
+      ),
+      /Connection failed: connect ECONNREFUSED/,
+    );
+    await waitFor("connection close", () => target.connections.size === 0);
+  },
+);
+
+echo.close();
+await target.close();
+fs.rmSync(workDirectory, { recursive: true, force: true });
+// Nothing calls process.exit(): a leaked timer, socket or listener would keep
+// this process alive until the watchdog reports it.
+setTimeout(() => {
+  console.error("Still open:", process.getActiveResourcesInfo());
+  process.exit(1);
+}, 40_000).unref();

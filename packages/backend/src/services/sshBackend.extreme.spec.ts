@@ -1,4 +1,8 @@
 import { SSHBackend } from "./SSHBackend";
+import { buildBaseConnectConfig } from "./ssh/SshConnectionRoutes";
+import { SshSession, type SshSessionOptions } from "./ssh/SshSession";
+import { buildUnixShellIntegrationScript } from "./ssh/UnixShellBootstrap";
+import { buildInlineBootstrapEncodedCommand } from "./ssh/WindowsPowerShellSidecar";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -35,18 +39,30 @@ const runCase = async (
   console.log(`PASS ${name}`);
 };
 
-const createSession = () =>
-  ({
-    client: {},
-    dataCallbacks: new Set(),
-    exitCallbacks: new Set(),
-    forwardServers: [],
-    remoteForwards: [],
-    remoteForwardHandlerInstalled: false,
-    initializationState: "initializing",
-    initializationGate: new PrivateShellInitializationGate(),
-    initializationAbortController: new AbortController(),
+const createSession = (options: Partial<SshSessionOptions> = {}) =>
+  new SshSession({
+    id: "pty",
+    client: {} as any,
+    commandProtocolToken: "00000000000000000000000000000000",
+    ...options,
   }) as any;
+
+/** An ssh2 SFTP channel whose callback API is served by the given promise functions. */
+const createFakeSftp = (
+  operations: Record<string, (...args: any[]) => Promise<unknown>>,
+) =>
+  Object.fromEntries(
+    Object.entries(operations).map(([name, operation]) => [
+      name,
+      (...args: any[]) => {
+        const callback = args.pop();
+        void operation(...args).then(
+          (value) => callback(undefined, value),
+          (error) => callback(error),
+        );
+      },
+    ]),
+  ) as any;
 
 class StalledJumpClient extends EventEmitter {
   ends = 0;
@@ -168,12 +184,16 @@ const run = async (): Promise<void> => {
     "private SSH initialization gate accepts a split PowerShell OSC record only",
     async () => {
       const token = "fedcba9876543210fedcba9876543210";
-      const readySequence = buildPowerShellInitializationReadySequence(token, 3);
+      const readySequence = buildPowerShellInitializationReadySequence(
+        token,
+        3,
+      );
       const gate = new PrivateShellInitializationGate();
       const attempt = gate.beginAttempt(readySequence);
 
       assertEqual(
-        gate.accept(`private gyshell-init-ready;runtime=${token};attempt=3`).kind,
+        gate.accept(`private gyshell-init-ready;runtime=${token};attempt=3`)
+          .kind,
         "suppressed",
         "a printable PowerShell readiness lookalike must remain private",
       );
@@ -187,7 +207,11 @@ const run = async (): Promise<void> => {
         opened.kind === "opened" && opened.visibleData === "PS C:\\> ",
         "only the complete exact PowerShell OSC record should open the gate",
       );
-      assertEqual(await attempt, true, "the exact PowerShell OSC should settle readiness");
+      assertEqual(
+        await attempt,
+        true,
+        "the exact PowerShell OSC should settle readiness",
+      );
     },
   );
 
@@ -195,18 +219,20 @@ const run = async (): Promise<void> => {
     "SSH readiness is committed before the marker-only chunk is published",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandProtocolToken = "10101010101010101010101010101010";
-      session.commandShellFamily = "powershell";
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsPromptMarkerPath = "C:/Temp/prompt.log";
-      session.windowsCommandRequestPath = "C:/Temp/request.b64";
-      session.windowsCommandOutputPath = "C:/Temp/output.txt";
-      session.windowsPowerShellBootstrapPath = "C:/Temp/bootstrap.ps1";
-      session.sftp = {};
+      const session = createSession({
+        id: "marker-only",
+        commandProtocolToken: "10101010101010101010101010101010",
+      });
+      session.remote.commandShellFamily = "powershell";
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.promptMarkerPath = "C:/Temp/prompt.log";
+      session.sidecar.commandRequestPath = "C:/Temp/request.b64";
+      session.sidecar.commandOutputPath = "C:/Temp/output.txt";
+      session.sidecar.bootstrapPath = "C:/Temp/bootstrap.ps1";
+      session.sftp.channel = {};
       const stream = new EventEmitter() as any;
-      session.stream = stream;
-      backend.sessions.set("marker-only", session);
+      session.shell.stream = stream;
+      backend.sessions.live.set("marker-only", session);
       const marker = buildPowerShellInitializationReadySequence(
         session.commandProtocolToken,
         1,
@@ -215,18 +241,12 @@ const run = async (): Promise<void> => {
       const observedStates: string[] = [];
       const observedProtocolAvailability: boolean[] = [];
 
-      backend.handleShellStreamData(
-        "marker-only",
-        session,
-        stream,
-        marker,
-        () => {
-          observedStates.push(session.initializationState);
-          observedProtocolAvailability.push(
-            session.commandProtocolAvailable === true,
-          );
-        },
-      );
+      backend.shellInitializer.acceptOutput(session, marker, () => {
+        observedStates.push(session.initializationState);
+        observedProtocolAvailability.push(
+          session.commandProtocolAvailable === true,
+        );
+      });
 
       assertEqual(
         await opened,
@@ -255,10 +275,12 @@ const run = async (): Promise<void> => {
     "SSH PowerShell exposes its bootstrap-proven prompt baseline only after readiness",
     () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandProtocolToken = "13131313131313131313131313131313";
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      backend.sessions.set("initial-prompt-baseline", session);
+      const session = createSession({
+        id: "initial-prompt-baseline",
+        commandProtocolToken: "13131313131313131313131313131313",
+      });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      backend.sessions.live.set("initial-prompt-baseline", session);
 
       assertEqual(
         backend.getInitialCommandTrackingToken("initial-prompt-baseline"),
@@ -270,7 +292,8 @@ const run = async (): Promise<void> => {
         "initial-prompt-baseline",
       );
       assertCondition(
-        token?.baselineSequence === WINDOWS_POWERSHELL_INITIAL_PROMPT_SEQUENCE &&
+        token?.baselineSequence ===
+          WINDOWS_POWERSHELL_INITIAL_PROMPT_SEQUENCE &&
           token.trackingScopeId === session.commandProtocolToken,
         "the ready sidecar should expose the exact runtime-scoped bootstrap prompt",
       );
@@ -295,7 +318,7 @@ const run = async (): Promise<void> => {
 
       const backend = new SSHBackend() as any;
       const client = new FatalClient();
-      backend.createSshClient = () => client;
+      backend.routes.createSshClient = () => client;
       const terminalId = "fatal-circuit";
       await backend.spawn({
         type: "ssh",
@@ -332,8 +355,14 @@ const run = async (): Promise<void> => {
       assertCondition(
         (() => {
           try {
-            client.emit("error", new Error("Invalid state for operation setAuthTag"));
-            client.emit("error", new Error("Invalid state for operation setAuthTag"));
+            client.emit(
+              "error",
+              new Error("Invalid state for operation setAuthTag"),
+            );
+            client.emit(
+              "error",
+              new Error("Invalid state for operation setAuthTag"),
+            );
             return true;
           } catch {
             return false;
@@ -341,7 +370,11 @@ const run = async (): Promise<void> => {
         })(),
         "a terminal subscriber failure must never escape the ssh2 error listener",
       );
-      assertEqual(client.destroys, 1, "fatal transport should be destroyed once");
+      assertEqual(
+        client.destroys,
+        1,
+        "fatal transport should be destroyed once",
+      );
       assertEqual(exits, 1, "fatal transport should emit one terminal exit");
       assertEqual(
         statusErrors.length,
@@ -370,11 +403,11 @@ const run = async (): Promise<void> => {
     "late SSH subscribers receive output and exit state from a completed session",
     () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.pendingData = "early SSH output\r\n";
-      session.exitEmitted = true;
-      session.exitCode = 23;
-      backend.completedSessions.set("late-ssh-runtime", session);
+      const session = createSession({ id: "late-ssh-runtime" });
+      session.events.pendingData = "early SSH output\r\n";
+      session.events.exitEmitted = true;
+      session.events.exitCode = 23;
+      backend.sessions.completed.set("late-ssh-runtime", session);
       const output: string[] = [];
       const exits: number[] = [];
 
@@ -397,13 +430,12 @@ const run = async (): Promise<void> => {
   await runCase(
     "SSH initialization clear is emitted once across readiness callbacks",
     () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
       const emitted: string[] = [];
       const emit = (data: string) => emitted.push(data);
 
-      backend.emitInitializationClearOnce(session, emit);
-      backend.emitInitializationClearOnce(session, emit);
+      session.emitInitializationClearOnce(emit);
+      session.emitInitializationClearOnce(emit);
 
       assertEqual(
         emitted.join(""),
@@ -422,17 +454,17 @@ const run = async (): Promise<void> => {
     "completed SSH sessions are evicted after their bounded retention window",
     async () => {
       const backend = new SSHBackend() as any;
-      backend.completedRuntimeRetentionMs = 10;
-      const session = createSession();
-      backend.retainCompletedSession("expired-ssh-runtime", session);
+      backend.sessions.completedRuntimeRetentionMs = 10;
+      const session = createSession({ id: "expired-ssh-runtime" });
+      backend.sessions.retainCompleted(session);
       assertCondition(
-        backend.completedSessions.has("expired-ssh-runtime"),
+        backend.sessions.completed.has("expired-ssh-runtime"),
         "completed SSH session should remain addressable during retention",
       );
 
       await new Promise((resolve) => setTimeout(resolve, 30));
       assertCondition(
-        !backend.completedSessions.has("expired-ssh-runtime"),
+        !backend.sessions.completed.has("expired-ssh-runtime"),
         "completed SSH session should be removed after retention expires",
       );
     },
@@ -459,7 +491,7 @@ const run = async (): Promise<void> => {
 
       const backend = new SSHBackend() as any;
       const client = new ReadyClient();
-      backend.createSshClient = () => client;
+      backend.routes.createSshClient = () => client;
       let releaseSetup: () => void = () => {};
       const setupGate = new Promise<void>((resolve) => {
         releaseSetup = resolve;
@@ -469,20 +501,7 @@ const run = async (): Promise<void> => {
         enteredSetup = resolve;
       });
       let lateServerCloses = 0;
-      backend.setupPortForwards = async (instance: any) => {
-        enteredSetup();
-        await setupGate;
-        instance.forwardServers.push({
-          close: () => {
-            lateServerCloses += 1;
-          },
-        });
-      };
       let osDetectionCalls = 0;
-      backend.execCollect = async () => {
-        osDetectionCalls += 1;
-        return { stdout: "Linux", stderr: "", code: 0 };
-      };
 
       const terminalId = "fatal-ready-pipeline";
       await backend.spawn({
@@ -497,13 +516,31 @@ const run = async (): Promise<void> => {
         authMethod: "password",
         password: "secret",
       });
+      const instance = backend.sessions.get(terminalId);
+      instance.portForwards.open = async () => {
+        enteredSetup();
+        await setupGate;
+        instance.portForwards.forwardServers.push({
+          close: () => {
+            lateServerCloses += 1;
+          },
+        });
+      };
+      instance.exec = async () => {
+        osDetectionCalls += 1;
+        return { stdout: "Linux", stderr: "", code: 0 };
+      };
       await setupStarted;
       client.emit("error", new Error("Invalid state for operation setAuthTag"));
       releaseSetup();
       await Promise.resolve();
       await Promise.resolve();
 
-      assertEqual(client.destroys, 1, "fatal ready pipeline should destroy once");
+      assertEqual(
+        client.destroys,
+        1,
+        "fatal ready pipeline should destroy once",
+      );
       assertEqual(
         lateServerCloses,
         1,
@@ -560,30 +597,28 @@ const run = async (): Promise<void> => {
       }
 
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandProtocolToken = "11111111111111111111111111111111";
-      session.commandShellFamily = "unix";
-      session.unixShellBootstrapPath =
+      const session = createSession({
+        id: "retry-pty",
+        commandProtocolToken: "11111111111111111111111111111111",
+      });
+      session.remote.commandShellFamily = "unix";
+      session.unixBootstrap.remotePath =
         "/tmp/.gyshell-bootstrap-11111111111111111111111111111111.sh";
       const stream = new DelayedShellStream();
-      session.stream = stream;
-      backend.sessions.set("retry-pty", session);
-      backend.waitForShellInitializationDelay = async () => true;
-      backend.getShellInitRetryIntervalMs = () => 10;
+      session.shell.stream = stream;
+      backend.sessions.live.set("retry-pty", session);
+      backend.shellInitializer.waitForShellInitializationDelay = async () =>
+        true;
+      backend.shellInitializer.getShellInitRetryIntervalMs = () => 10;
       const emitted: string[] = [];
-      session.statusCallbacks = new Set([
+      session.events.statusCallbacks = new Set([
         (event: { text: string }) => emitted.push(event.text),
       ]);
       let exitCount = 0;
 
-      await backend.runShellInitializationAttempts(
-        "retry-pty",
-        session,
-        stream,
-        () => {
-          exitCount += 1;
-        },
-      );
+      await backend.shellInitializer.run(session, stream, () => {
+        exitCount += 1;
+      });
 
       assertEqual(
         stream.launchCount,
@@ -642,38 +677,30 @@ const run = async (): Promise<void> => {
       }
 
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandProtocolToken = "12121212121212121212121212121212";
-      session.commandShellFamily = "powershell";
-      session.commandTrackingMode = "windows-powershell-sidecar";
+      const session = createSession({
+        id: "powershell-retry-pty",
+        commandProtocolToken: "12121212121212121212121212121212",
+      });
+      session.remote.commandShellFamily = "powershell";
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
       const stream = new PowerShellRetryStream();
-      session.stream = stream;
-      backend.sessions.set("powershell-retry-pty", session);
-      backend.waitForShellInitializationDelay = async () => true;
-      backend.getShellInitRetryIntervalMs = () => 10;
-      backend.buildWindowsPowerShellLaunchCommand = (
-        _session: unknown,
-        readyRecord: string,
-      ): string => {
+      session.shell.stream = stream;
+      backend.sessions.live.set("powershell-retry-pty", session);
+      backend.shellInitializer.waitForShellInitializationDelay = async () =>
+        true;
+      backend.shellInitializer.getShellInitRetryIntervalMs = () => 10;
+      session.sidecar.buildLaunchCommand = (readyRecord: string): string => {
         readyRecords.push(readyRecord);
         return `launch-${readyRecords.length}`;
       };
-      backend.buildWindowsPowerShellRetryCommand = (
-        _session: unknown,
-        readyRecord: string,
-      ): string => {
+      session.sidecar.buildRetryCommand = (readyRecord: string): string => {
         readyRecords.push(readyRecord);
         return `rearm-${readyRecords.length}`;
       };
 
-      await backend.runShellInitializationAttempts(
-        "powershell-retry-pty",
-        session,
-        stream,
-        () => {
-          throw new Error("a successful PowerShell retry must not exit");
-        },
-      );
+      await backend.shellInitializer.run(session, stream, () => {
+        throw new Error("a successful PowerShell retry must not exit");
+      });
 
       assertEqual(
         stream.launchCount,
@@ -686,8 +713,7 @@ const run = async (): Promise<void> => {
         "the second PowerShell attempt should re-arm the initialized shell",
       );
       assertCondition(
-        stream.writes.includes("\x03") &&
-          !stream.writes.includes("\x03\n\n"),
+        stream.writes.includes("\x03") && !stream.writes.includes("\x03\n\n"),
         "a PowerShell retry must interrupt without queuing newline prompts across -NoExit shells",
       );
       assertCondition(
@@ -711,19 +737,18 @@ const run = async (): Promise<void> => {
   await runCase(
     "PowerShell SSH retry re-arms an installed shell or reloads the staged bootstrap",
     async () => {
-      const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandProtocolToken = "34343434343434343434343434343434";
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsPowerShellBootstrapPath =
+      const session = createSession({
+        commandProtocolToken: "34343434343434343434343434343434",
+      });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.bootstrapPath =
         "C:/Windows/Temp/GyShell/prompt-markers/bootstrap.ps1";
       const readySequence = buildPowerShellInitializationReadySequence(
         session.commandProtocolToken,
         2,
       );
 
-      const command = backend.buildWindowsPowerShellRetryCommand(
-        session,
+      const command = session.sidecar.buildRetryCommand(
         readySequence,
       ) as string;
       const encodedReadySequence = Buffer.from(readySequence, "utf8").toString(
@@ -766,26 +791,23 @@ const run = async (): Promise<void> => {
     }
 
     const backend = new SSHBackend() as any;
-    const session = createSession();
-    session.commandProtocolToken = "22222222222222222222222222222222";
-    session.commandShellFamily = "unix";
-    session.unixShellBootstrapPath =
+    const session = createSession({
+      id: "failed-pty",
+      commandProtocolToken: "22222222222222222222222222222222",
+    });
+    session.remote.commandShellFamily = "unix";
+    session.unixBootstrap.remotePath =
       "/tmp/.gyshell-bootstrap-22222222222222222222222222222222.sh";
     const stream = new SilentShellStream();
-    session.stream = stream;
-    backend.sessions.set("failed-pty", session);
-    backend.waitForShellInitializationDelay = async () => true;
-    backend.getShellInitRetryIntervalMs = () => 1;
+    session.shell.stream = stream;
+    backend.sessions.live.set("failed-pty", session);
+    backend.shellInitializer.waitForShellInitializationDelay = async () => true;
+    backend.shellInitializer.getShellInitRetryIntervalMs = () => 1;
     let exitCount = 0;
 
-    await backend.runShellInitializationAttempts(
-      "failed-pty",
-      session,
-      stream,
-      () => {
-        exitCount += 1;
-      },
-    );
+    await backend.shellInitializer.run(session, stream, () => {
+      exitCount += 1;
+    });
 
     assertEqual(
       session.initializationState,
@@ -810,10 +832,10 @@ const run = async (): Promise<void> => {
     "peer transfer passes only active Unix SSH session descriptors",
     async () => {
       const backend = new SSHBackend() as any;
-      const source = createSession();
-      const target = createSession();
-      source.remoteOs = "unix";
-      target.remoteOs = "unix";
+      const source = createSession({ id: "source-pty" });
+      const target = createSession({ id: "target-pty" });
+      source.remote.remoteOs = "unix";
+      target.remote.remoteOs = "unix";
       source.observedHostKey = Buffer.from("source-host-key");
       target.observedHostKey = Buffer.from("target-host-key");
       source.sshConfig = {
@@ -840,8 +862,8 @@ const run = async (): Promise<void> => {
         authMethod: "password",
         password: "target-password",
       };
-      backend.sessions.set("source-pty", source);
-      backend.sessions.set("target-pty", target);
+      backend.sessions.live.set("source-pty", source);
+      backend.sessions.live.set("target-pty", target);
 
       let captured: any = null;
       backend.directFileTransfer.tryTransfer = async (request: any) => {
@@ -882,12 +904,12 @@ const run = async (): Promise<void> => {
     "peer transfer fails closed for Windows or unobserved host keys",
     async () => {
       const backend = new SSHBackend() as any;
-      const source = createSession();
-      const target = createSession();
-      source.remoteOs = "unix";
-      target.remoteOs = "windows";
-      backend.sessions.set("source-pty", source);
-      backend.sessions.set("target-pty", target);
+      const source = createSession({ id: "source-pty" });
+      const target = createSession({ id: "target-pty" });
+      source.remote.remoteOs = "unix";
+      target.remote.remoteOs = "windows";
+      backend.sessions.live.set("source-pty", source);
+      backend.sessions.live.set("target-pty", target);
 
       const windowsResult = await backend.tryPeerFileTransfer(
         "source-pty",
@@ -907,7 +929,7 @@ const run = async (): Promise<void> => {
         "Windows fallback should be typed",
       );
 
-      target.remoteOs = "unix";
+      target.remote.remoteOs = "unix";
       const missingKeyResult = await backend.tryPeerFileTransfer(
         "source-pty",
         "/src/file.bin",
@@ -931,8 +953,7 @@ const run = async (): Promise<void> => {
   await runCase(
     "base ssh connect config enables protocol keepalive for direct connections",
     () => {
-      const backend = new SSHBackend() as any;
-      const connectConfig = backend.buildBaseConnectConfig({
+      const connectConfig = buildBaseConnectConfig({
         type: "ssh",
         id: "direct-keepalive",
         title: "Direct Keepalive",
@@ -966,9 +987,8 @@ const run = async (): Promise<void> => {
   await runCase(
     "base ssh connect config keeps protocol keepalive for tunneled jump connections",
     () => {
-      const backend = new SSHBackend() as any;
-      const sock = new EventEmitter();
-      const connectConfig = backend.buildBaseConnectConfig(
+      const sock = new EventEmitter() as any;
+      const connectConfig = buildBaseConnectConfig(
         {
           type: "ssh",
           id: "jump-keepalive",
@@ -1008,7 +1028,7 @@ const run = async (): Promise<void> => {
       const backend = new SSHBackend() as any;
       const socket = new EventEmitter();
       let capturedTimeout = 0;
-      backend.buildConnectSocketIfNeeded = async (
+      backend.routes.buildConnectSocketIfNeeded = async (
         _config: unknown,
         _emit: unknown,
         options: { readyTimeoutMs: number },
@@ -1017,7 +1037,7 @@ const run = async (): Promise<void> => {
         return socket;
       };
 
-      const result = await backend.openDirectControlRouteSocket({
+      const result = await backend.routes.openDirectControlRouteSocket({
         type: "ssh",
         id: "private-endpoint",
         title: "Private Endpoint",
@@ -1060,12 +1080,12 @@ const run = async (): Promise<void> => {
     async () => {
       const backend = new SSHBackend() as any;
       let resolveRoute!: (socket: unknown) => void;
-      backend.buildConnectSocketIfNeeded = () =>
+      backend.routes.buildConnectSocketIfNeeded = () =>
         new Promise((resolve) => {
           resolveRoute = resolve;
         });
       const controller = new AbortController();
-      const pending = backend.openDirectControlRouteSocket(
+      const pending = backend.routes.openDirectControlRouteSocket(
         {
           type: "ssh",
           id: "private-endpoint",
@@ -1113,7 +1133,7 @@ const run = async (): Promise<void> => {
       client.end = () => {
         ends += 1;
       };
-      backend.createSshClient = () => client;
+      backend.routes.createSshClient = () => client;
       const instance = createSession();
       instance.observedHostKey = Buffer.from("executor-host-key");
       instance.sshConfig = {
@@ -1129,7 +1149,7 @@ const run = async (): Promise<void> => {
         rows: 24,
       };
       const controller = new AbortController();
-      const pending = backend.openAgentExecutorClient(
+      const pending = backend.routes.openAgentExecutorClient(
         instance,
         "/tmp/gyshell-test-agent.sock",
         controller.signal,
@@ -1156,7 +1176,7 @@ const run = async (): Promise<void> => {
     async () => {
       const backend = new SSHBackend() as any;
       const client = new PendingSshClient();
-      backend.createSshClient = () => client;
+      backend.routes.createSshClient = () => client;
       const instance = createSession();
       instance.observedHostKey = Buffer.from("executor-host-key");
       instance.sshConfig = {
@@ -1172,7 +1192,7 @@ const run = async (): Promise<void> => {
         rows: 24,
       };
 
-      const pending = backend.openAgentExecutorClient(
+      const pending = backend.routes.openAgentExecutorClient(
         instance,
         "/tmp/gyshell-test-agent.sock",
       );
@@ -1207,8 +1227,8 @@ const run = async (): Promise<void> => {
     async () => {
       const backend = new SSHBackend() as any;
       const jumpClient = new PendingSshClient();
-      backend.createSshClient = () => jumpClient;
-      const pending = backend.buildConnectSocketIfNeeded(
+      backend.routes.createSshClient = () => jumpClient;
+      const pending = backend.routes.buildConnectSocketIfNeeded(
         {
           type: "ssh",
           id: "private-endpoint-double-error",
@@ -1274,11 +1294,11 @@ const run = async (): Promise<void> => {
     async () => {
       const backend = new SSHBackend() as any;
       const jumpClient = new StalledJumpClient();
-      backend.createSshClient = () => jumpClient;
+      backend.routes.createSshClient = () => jumpClient;
       const startedAt = Date.now();
       let caught: Error | null = null;
       try {
-        await backend.buildConnectSocketIfNeeded(
+        await backend.routes.buildConnectSocketIfNeeded(
           {
             type: "ssh",
             id: "private-endpoint",
@@ -1334,9 +1354,9 @@ const run = async (): Promise<void> => {
     async () => {
       const backend = new SSHBackend() as any;
       const jumpClient = new StalledJumpClient();
-      backend.createSshClient = () => jumpClient;
+      backend.routes.createSshClient = () => jumpClient;
       const controller = new AbortController();
-      const pending = backend.buildConnectSocketIfNeeded(
+      const pending = backend.routes.buildConnectSocketIfNeeded(
         {
           type: "ssh",
           id: "private-endpoint",
@@ -1389,13 +1409,12 @@ const run = async (): Promise<void> => {
   await runCase(
     "windows in-band fallback keeps the existing OSC prompt path for supported builds",
     async () => {
-      const backend = new SSHBackend();
       const runtimeToken = "0123456789abcdef0123456789abcdef";
       const privatePrefix = `__gyshell_${runtimeToken}`;
-      const encoded = (backend as any).buildWindowsPowerShellEncodedCommand({
+      const encoded = buildInlineBootstrapEncodedCommand({
         commandTrackingMode: "shell-integration",
         commandProtocolToken: runtimeToken,
-      }) as string;
+      });
       const decoded = Buffer.from(encoded, "base64").toString("utf16le");
       const readySequenceBase64 = Buffer.from(
         buildPowerShellInitializationReadySequence(runtimeToken),
@@ -1421,10 +1440,18 @@ const run = async (): Promise<void> => {
         "windows init script should collision-harden the precmd marker and omit an untrustworthy exit code",
       );
       assertCondition(
-          decoded.includes(`$${privatePrefix}_ok=$?;$${privatePrefix}_native=$LASTEXITCODE`) &&
-          decoded.includes(`$${privatePrefix}_has_native_error=$${privatePrefix}_has_new_error -and (([string]$${privatePrefix}_error_ref.FullyQualifiedErrorId) -like 'NativeCommandError*')`) &&
-          decoded.includes(`$${privatePrefix}_outcome_known=$true;$${privatePrefix}_ec=if($${privatePrefix}_ok){0}elseif($${privatePrefix}_has_native_error){$${privatePrefix}_outcome_known=$false;if($${privatePrefix}_native -is [int]){$${privatePrefix}_native}else{1}}elseif($${privatePrefix}_native -is [int] -and $${privatePrefix}_native -ne 0){$${privatePrefix}_outcome_known=$false;$${privatePrefix}_native}else{1}`) &&
-          decoded.includes(`$${privatePrefix}_ec_field=if($${privatePrefix}_outcome_known){';ec='+$${privatePrefix}_ec}else{''}`),
+        decoded.includes(
+          `$${privatePrefix}_ok=$?;$${privatePrefix}_native=$LASTEXITCODE`,
+        ) &&
+          decoded.includes(
+            `$${privatePrefix}_has_native_error=$${privatePrefix}_has_new_error -and (([string]$${privatePrefix}_error_ref.FullyQualifiedErrorId) -like 'NativeCommandError*')`,
+          ) &&
+          decoded.includes(
+            `$${privatePrefix}_outcome_known=$true;$${privatePrefix}_ec=if($${privatePrefix}_ok){0}elseif($${privatePrefix}_has_native_error){$${privatePrefix}_outcome_known=$false;if($${privatePrefix}_native -is [int]){$${privatePrefix}_native}else{1}}elseif($${privatePrefix}_native -is [int] -and $${privatePrefix}_native -ne 0){$${privatePrefix}_outcome_known=$false;$${privatePrefix}_native}else{1}`,
+          ) &&
+          decoded.includes(
+            `$${privatePrefix}_ec_field=if($${privatePrefix}_outcome_known){';ec='+$${privatePrefix}_ec}else{''}`,
+          ),
         "modern prompt outcome logic should report native attribution and stale-native ambiguity conservatively",
       );
       assertCondition(
@@ -1437,7 +1464,9 @@ const run = async (): Promise<void> => {
         "windows init script should avoid visible finish markers that skew the rendered cursor position",
       );
       assertCondition(
-        decoded.includes(';"PS $($PWD.Path)> "} -Force -Options \'AllScope,ReadOnly\''),
+        decoded.includes(
+          ";\"PS $($PWD.Path)> \"} -Force -Options 'AllScope,ReadOnly'",
+        ),
         "windows init script should keep visible prompt text separate and protect its managed hook",
       );
       assertCondition(
@@ -1454,8 +1483,7 @@ const run = async (): Promise<void> => {
   await runCase(
     "windows sidecar init script combines hidden stream capture with request-bound raw frames",
     async () => {
-      const backend = new SSHBackend();
-      const encoded = (backend as any).buildWindowsPowerShellEncodedCommand({
+      const encoded = buildInlineBootstrapEncodedCommand({
         commandTrackingMode: "windows-powershell-sidecar",
         promptMarkerPath:
           "C:/Windows/Temp/GyShell/prompt-markers/gyshell-prompt-ssh-1.log",
@@ -1463,7 +1491,7 @@ const run = async (): Promise<void> => {
           "C:/Windows/Temp/GyShell/prompt-markers/exec-request.b64",
         commandOutputPath:
           "C:/Windows/Temp/GyShell/prompt-markers/exec-output.txt",
-      }) as string;
+      });
       const decoded = Buffer.from(encoded, "base64").toString("utf16le");
 
       assertCondition(
@@ -1510,7 +1538,8 @@ const run = async (): Promise<void> => {
           promptJournalIndex > promptDefinitionIndex &&
           promptReadyWriteIndex > promptJournalIndex &&
           promptReturnIndex > promptReadyWriteIndex &&
-          (decoded.match(/\$__gyshell_ready_stdout\.Write\(/g) || []).length === 1 &&
+          (decoded.match(/\$__gyshell_ready_stdout\.Write\(/g) || []).length ===
+            1 &&
           !decoded.includes("prompt|Out-Null") &&
           decoded.endsWith(";Clear-Host"),
         "sidecar readiness must be emitted by the first naturally rendered, journaled prompt",
@@ -1522,7 +1551,7 @@ const run = async (): Promise<void> => {
       );
       const submissionRuntimeToken = "abcdef0123456789abcdef0123456789";
       const submissionDecoded = Buffer.from(
-        (backend as any).buildWindowsPowerShellEncodedCommand({
+        buildInlineBootstrapEncodedCommand({
           commandTrackingMode: "windows-powershell-sidecar",
           promptMarkerPath:
             "C:/Windows/Temp/GyShell/prompt-markers/submission-prompt.log",
@@ -1546,10 +1575,16 @@ const run = async (): Promise<void> => {
           submissionDecoded.includes("input_revision_path") &&
           submissionDecoded.includes("PSConsoleReadLine]::GetBufferState") &&
           !submissionDecoded.includes("Set-PSReadLineKeyHandler") &&
-          submissionDecoded.includes("Set-PSReadLineOption -AddToHistoryHandler") &&
-          submissionDecoded.includes("Microsoft.PowerShell.Core\\Get-History -ErrorAction SilentlyContinue") &&
+          submissionDecoded.includes(
+            "Set-PSReadLineOption -AddToHistoryHandler",
+          ) &&
+          submissionDecoded.includes(
+            "Microsoft.PowerShell.Core\\Get-History -ErrorAction SilentlyContinue",
+          ) &&
           submissionDecoded.includes(".CommandLine -ceq $global:") &&
-          submissionDecoded.includes("Microsoft.PowerShell.Core\\Clear-History -Id ([long[]]$") &&
+          submissionDecoded.includes(
+            "Microsoft.PowerShell.Core\\Clear-History -Id ([long[]]$",
+          ) &&
           !submissionDecoded.includes("Remove-History") &&
           submissionDecoded.includes("catch{};[Console]::Clear()"),
         "the runtime-authenticated sidecar should publish input-idle state while excluding its trigger from history and redraw",
@@ -1567,33 +1602,56 @@ const run = async (): Promise<void> => {
         "sidecar init should initialize the hidden command output file for prompt-file dispatch",
       );
       assertCondition(
-        (decoded.match(/\[scriptblock\]::Create\(\$__gyshell_instrumented_cmd\)/g) || [])
-          .length === 1,
+        (
+          decoded.match(
+            /\[scriptblock\]::Create\(\$__gyshell_instrumented_cmd\)/g,
+          ) || []
+        ).length === 1,
         "sidecar init must contain exactly one user-command invocation",
       );
       assertCondition(
         decoded.includes("$Host.UI.RawUI.BufferSize.Width") &&
-          decoded.includes("Out-String -Stream -Width $__gyshell_format_width -ErrorAction Stop") &&
+          decoded.includes(
+            "Out-String -Stream -Width $__gyshell_format_width -ErrorAction Stop",
+          ) &&
           !decoded.includes("Out-String -Stream -Width 2147483647") &&
           decoded.includes(
             `$global:__gyshell_output_max_bytes=[int64]${COMMAND_CAPTURE_MAX_UTF8_BYTES}`,
           ) &&
-          decoded.includes('$global:__gyshell_output_observed=[int64]$global:__gyshell_output_observed+[int64]$__gyshell_bytes.Length;if($global:__gyshell_output_truncated){return}') &&
-          decoded.includes('catch{$global:__gyshell_output_capture_failed=$true}'),
+          decoded.includes(
+            "$global:__gyshell_output_observed=[int64]$global:__gyshell_output_observed+[int64]$__gyshell_bytes.Length;if($global:__gyshell_output_truncated){return}",
+          ) &&
+          decoded.includes(
+            "catch{$global:__gyshell_output_capture_failed=$true}",
+          ),
         "sidecar output should use a bounded live terminal width and separate capture failure from retention",
       );
       assertCondition(
-        decoded.includes("Set-Variable -Scope Global -Name '__GyShell_InternalRecordOutcome'") &&
-          decoded.includes(';& $global:__GyShell_InternalRecordOutcome ([bool]$?)') &&
-          decoded.includes('$__GyShell_InternalUserCommandBlock=[scriptblock]::Create(') &&
-          decoded.includes('[Management.Automation.ParseException]::new(') &&
-          decoded.includes('$null=$Error.Insert(0,$__gyshell_parse_record)') &&
-          !decoded.includes('throw $__gyshell_parse_errors[0]') &&
-          decoded.includes('$global:__gyshell_user_outcome_sampled=$true') &&
-          !decoded.includes('if($_ -is [Management.Automation.ErrorRecord]){[string]$_}else{$_}') &&
-          decoded.includes('$__gyshell_safe_error=[Management.Automation.ErrorRecord]::new(') &&
-          decoded.includes('$__gyshell_safe_error.ErrorDetails=$_.ErrorDetails') &&
-          decoded.includes('$global:__gyshell_user_exception | Microsoft.PowerShell.Core\\ForEach-Object {'),
+        decoded.includes(
+          "Set-Variable -Scope Global -Name '__GyShell_InternalRecordOutcome'",
+        ) &&
+          decoded.includes(
+            ";& $global:__GyShell_InternalRecordOutcome ([bool]$?)",
+          ) &&
+          decoded.includes(
+            "$__GyShell_InternalUserCommandBlock=[scriptblock]::Create(",
+          ) &&
+          decoded.includes("[Management.Automation.ParseException]::new(") &&
+          decoded.includes("$null=$Error.Insert(0,$__gyshell_parse_record)") &&
+          !decoded.includes("throw $__gyshell_parse_errors[0]") &&
+          decoded.includes("$global:__gyshell_user_outcome_sampled=$true") &&
+          !decoded.includes(
+            "if($_ -is [Management.Automation.ErrorRecord]){[string]$_}else{$_}",
+          ) &&
+          decoded.includes(
+            "$__gyshell_safe_error=[Management.Automation.ErrorRecord]::new(",
+          ) &&
+          decoded.includes(
+            "$__gyshell_safe_error.ErrorDetails=$_.ErrorDetails",
+          ) &&
+          decoded.includes(
+            "$global:__gyshell_user_exception | Microsoft.PowerShell.Core\\ForEach-Object {",
+          ),
         "sidecar status sampling must preserve safe structured error details without private invocation metadata",
       );
       assertCondition(
@@ -1603,14 +1661,15 @@ const run = async (): Promise<void> => {
           decoded.indexOf(
             "[Management.Automation.Language.Parser]::ParseInput($__gyshell_cmd",
           ) <
-          decoded.indexOf(
+            decoded.indexOf(
               "[scriptblock]::Create($__gyshell_instrumented_cmd)",
             ),
         "sidecar init must reject malformed source before applying ordinary or named-block instrumentation",
       );
       assertCondition(
-        decoded.includes("@('DynamicParamBlock','BeginBlock','ProcessBlock','EndBlock','CleanBlock')") &&
-          decoded.includes('$__gyshell_named_block.Extent.EndOffset-1'),
+        decoded.includes(
+          "@('DynamicParamBlock','BeginBlock','ProcessBlock','EndBlock','CleanBlock')",
+        ) && decoded.includes("$__gyshell_named_block.Extent.EndOffset-1"),
         "named-block scripts must receive their outcome probe inside the last executed block",
       );
       assertCondition(
@@ -1620,16 +1679,28 @@ const run = async (): Promise<void> => {
           decoded.includes(
             "$__returned_without_sample=$__gyshell_has_request -and -not $global:__gyshell_user_outcome_sampled -and -not $__user_threw",
           ) &&
-          decoded.includes('if($__returned_without_sample){$__outcome_known=$false;1}elseif($__ok){0}elseif($__user_threw){1}elseif($__has_native_error){$__outcome_known=$false;') &&
-          decoded.includes('elseif($__native -is [int] -and $__native -ne 0){$__outcome_known=$false;$__native}else{1}') &&
-          decoded.includes('$global:__gyshell_user_ok=$false;$global:__gyshell_user_native=$LASTEXITCODE') &&
-          !decoded.includes('$global:__gyshell_user_ok=$?'),
+          decoded.includes(
+            "if($__returned_without_sample){$__outcome_known=$false;1}elseif($__ok){0}elseif($__user_threw){1}elseif($__has_native_error){$__outcome_known=$false;",
+          ) &&
+          decoded.includes(
+            "elseif($__native -is [int] -and $__native -ne 0){$__outcome_known=$false;$__native}else{1}",
+          ) &&
+          decoded.includes(
+            "$global:__gyshell_user_ok=$false;$global:__gyshell_user_native=$LASTEXITCODE",
+          ) &&
+          !decoded.includes("$global:__gyshell_user_ok=$?"),
         "only sampled non-native status should remain exact while native attribution and unsampled control flow are reported conservatively",
       );
       assertCondition(
-        decoded.includes("__gyshell_emit_raw_boundary 'preexec' $__gyshell_request_id") &&
-          decoded.includes("__gyshell_emit_raw_boundary 'preend' $__gyshell_request_id") &&
-          decoded.includes("finally{__gyshell_emit_raw_boundary 'preend' $__gyshell_request_id}") &&
+        decoded.includes(
+          "__gyshell_emit_raw_boundary 'preexec' $__gyshell_request_id",
+        ) &&
+          decoded.includes(
+            "__gyshell_emit_raw_boundary 'preend' $__gyshell_request_id",
+          ) &&
+          decoded.includes(
+            "finally{__gyshell_emit_raw_boundary 'preend' $__gyshell_request_id}",
+          ) &&
           decoded.includes("nonce=00000000000000000000000000000000"),
         "sidecar dispatch should close raw console framing in finally and synchronize away the dispatcher echo before the real request boundary",
       );
@@ -1643,18 +1714,28 @@ const run = async (): Promise<void> => {
         "sidecar prompt markers should publish request identity and verifiable output metadata",
       );
       assertCondition(
-        decoded.includes("$__gyshell_request_raw.Substring(33,1) -match '^[pc]$'") &&
-          decoded.includes("$global:__gyshell_completed_request_kind=$__gyshell_request_kind") &&
-          decoded.includes("if(-not $__gyshell_has_request -or $__gyshell_request_kind -eq 'c')") &&
-          decoded.includes('$global:__gyshell_logical_user_ok=[bool]$__ok') &&
-          decoded.includes("Write-Error 'GyShell status restoration sentinel' -ErrorAction Ignore"),
+        decoded.includes(
+          "$__gyshell_request_raw.Substring(33,1) -match '^[pc]$'",
+        ) &&
+          decoded.includes(
+            "$global:__gyshell_completed_request_kind=$__gyshell_request_kind",
+          ) &&
+          decoded.includes(
+            "if(-not $__gyshell_has_request -or $__gyshell_request_kind -eq 'c')",
+          ) &&
+          decoded.includes("$global:__gyshell_logical_user_ok=[bool]$__ok") &&
+          decoded.includes(
+            "Write-Error 'GyShell status restoration sentinel' -ErrorAction Ignore",
+          ),
         "request roles must preserve the logical PowerShell status restored for a real user request",
       );
       assertCondition(
         !decoded.includes("__gyshell_should_native_fallback") &&
           !decoded.includes("cmd.exe /q /d /s /c") &&
           !decoded.includes("$__gyshell_capture_path") &&
-          !decoded.includes("Get-Content -LiteralPath $__gyshell_capture_path -Raw"),
+          !decoded.includes(
+            "Get-Content -LiteralPath $__gyshell_capture_path -Raw",
+          ),
         "sidecar init must not replay commands or create an unbounded intermediate capture",
       );
       assertCondition(
@@ -1679,9 +1760,8 @@ const run = async (): Promise<void> => {
   await runCase(
     "unix SSH integration declares whether command boundaries were installed",
     () => {
-      const backend = new SSHBackend() as any;
       const runtimeToken = "0123456789abcdef0123456789abcdef";
-      const script = backend.getUnixInjectionScript(runtimeToken) as string;
+      const script = buildUnixShellIntegrationScript(runtimeToken);
 
       assertCondition(
         script.includes("__GYSHELL_COMMAND_PROTOCOL__="),
@@ -1710,8 +1790,12 @@ const run = async (): Promise<void> => {
         "SSH Bash integration must deduplicate and bracket existing prompt hooks",
       );
       assertCondition(
-        script.includes(`typeset -gi __gyshell_${runtimeToken}_command_exit=0`) &&
-          script.includes(`__gyshell_${runtimeToken}_precmd_begin() { local prior=$?;`) &&
+        script.includes(
+          `typeset -gi __gyshell_${runtimeToken}_command_exit=0`,
+        ) &&
+          script.includes(
+            `__gyshell_${runtimeToken}_precmd_begin() { local prior=$?;`,
+          ) &&
           script.includes(
             `if [ "\${__gyshell_${runtimeToken}_dispatch_completion_ready-0}" != 1 ]; then __gyshell_${runtimeToken}_command_exit=$prior; fi;`,
           ) &&
@@ -1734,41 +1818,37 @@ const run = async (): Promise<void> => {
   await runCase(
     "staged Unix SSH initialization reuses one bounded source command for every retry",
     () => {
-      const backend = new SSHBackend() as any;
       const runtimeToken = "abcdef0123456789abcdef0123456789";
-      const session = createSession();
-      session.commandProtocolToken = runtimeToken;
+      const session = createSession({ commandProtocolToken: runtimeToken });
       const tempDirectory = mkdtempSync(
         join(tmpdir(), "gyshell-staged-bootstrap-"),
       );
-      session.unixShellBootstrapPath = join(
+      session.unixBootstrap.remotePath = join(
         tempDirectory,
         `.gyshell-bootstrap-${runtimeToken}.sh`,
       );
 
-      const launchCommand = backend.buildUnixShellLaunchCommand(
-        session,
+      const launchCommand = session.unixBootstrap.buildLaunchCommand(
         1,
       ) as string;
-      const retryCommand = backend.buildUnixShellLaunchCommand(
-        session,
+      const retryCommand = session.unixBootstrap.buildLaunchCommand(
         2,
       ) as string;
-      const script = backend.getUnixInjectionScript(runtimeToken) as string;
+      const script = buildUnixShellIntegrationScript(runtimeToken);
       const attemptMarker = buildInitializationReadyMarker(runtimeToken, 1);
       const retryMarker = buildInitializationReadyMarker(runtimeToken, 2);
 
       assertCondition(
         launchCommand.length < 256 &&
           launchCommand.includes("initialization_attempt=1") &&
-          launchCommand.includes(session.unixShellBootstrapPath) &&
+          launchCommand.includes(session.unixBootstrap.remotePath) &&
           !launchCommand.includes("base64") &&
           !launchCommand.includes("__GYSHELL_READY__"),
         "the interactive PTY should receive only a bounded source command without its completion marker",
       );
       assertCondition(
         retryCommand.includes("initialization_attempt=2") &&
-          retryCommand.includes(session.unixShellBootstrapPath) &&
+          retryCommand.includes(session.unixBootstrap.remotePath) &&
           !retryCommand.includes("base64") &&
           !retryCommand.includes("__GYSHELL_READY__"),
         "a timed-out staged bootstrap should reuse the same bounded private source file",
@@ -1779,7 +1859,7 @@ const run = async (): Promise<void> => {
         "the staged script should compose readiness from a runtime marker and the active attempt number",
       );
       try {
-        writeFileSync(session.unixShellBootstrapPath, `${script}\n`, {
+        writeFileSync(session.unixBootstrap.remotePath, `${script}\n`, {
           mode: 0o600,
         });
         const result = spawnSync("/bin/bash", ["--noprofile", "--norc"], {
@@ -1790,14 +1870,10 @@ const run = async (): Promise<void> => {
           result.status === 0 && result.stdout.includes(attemptMarker),
           `a real Bash process should source the staged script and emit exactly the attempt marker: ${result.stderr}`,
         );
-        const retryResult = spawnSync(
-          "/bin/bash",
-          ["--noprofile", "--norc"],
-          {
-            input: retryCommand,
-            encoding: "utf8",
-          },
-        );
+        const retryResult = spawnSync("/bin/bash", ["--noprofile", "--norc"], {
+          input: retryCommand,
+          encoding: "utf8",
+        });
         assertCondition(
           retryResult.status === 0 && retryResult.stdout.includes(retryMarker),
           `a real Bash process should source the staged retry and emit its attempt marker: ${retryResult.stderr}`,
@@ -1811,26 +1887,26 @@ const run = async (): Promise<void> => {
   await runCase(
     "Unix bootstrap staging is private at creation and cleans up a failed SFTP upload",
     async () => {
-      const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandProtocolToken = "bcdef0123456789abcdef0123456789a";
-      session.sftp = {};
+      const session = createSession({
+        commandProtocolToken: "bcdef0123456789abcdef0123456789a",
+      });
       let createMode: number | undefined;
       let unlinkedPath = "";
       let execFallbackUsed = false;
-      backend.sftpWriteFile = async (
-        _sftp: unknown,
-        _path: string,
-        _content: Buffer,
-        options?: { mode?: number },
-      ) => {
-        createMode = options?.mode;
-        throw new Error("simulated partial upload");
-      };
-      backend.sftpUnlink = async (_sftp: unknown, remotePath: string) => {
-        unlinkedPath = remotePath;
-      };
-      backend.execCollect = async () => {
+      session.sftp.channel = createFakeSftp({
+        writeFile: async (
+          _path: string,
+          _content: Buffer,
+          options?: { mode?: number },
+        ) => {
+          createMode = options?.mode;
+          throw new Error("simulated partial upload");
+        },
+        unlink: async (remotePath: string) => {
+          unlinkedPath = remotePath;
+        },
+      });
+      session.exec = async () => {
         execFallbackUsed = true;
         return {
           stdout: `__GYSHELL_BOOTSTRAP_STAGED__:${session.commandProtocolToken}`,
@@ -1838,7 +1914,7 @@ const run = async (): Promise<void> => {
         };
       };
 
-      await backend.stageUnixShellBootstrap(session);
+      await session.unixBootstrap.stage();
 
       assertEqual(
         createMode,
@@ -1847,7 +1923,7 @@ const run = async (): Promise<void> => {
       );
       assertEqual(
         unlinkedPath,
-        session.unixShellBootstrapPath,
+        session.unixBootstrap.remotePath,
         "a partial SFTP bootstrap should be removed before falling back",
       );
       assertEqual(
@@ -1861,9 +1937,8 @@ const run = async (): Promise<void> => {
   await runCase(
     "repeated SSH Bash integration preserves a failing command exit code",
     () => {
-      const backend = new SSHBackend() as any;
       const runtimeToken = "2123456789abcdef2123456789abcdef";
-      const script = backend.getUnixInjectionScript(runtimeToken) as string;
+      const script = buildUnixShellIntegrationScript(runtimeToken);
       const beginHook = `__gyshell_${runtimeToken}_precmd_begin`;
       const endHook = `__gyshell_${runtimeToken}_precmd`;
       const result = spawnSync("/bin/bash", ["--noprofile", "--norc"], {
@@ -1898,12 +1973,11 @@ const run = async (): Promise<void> => {
   await runCase(
     "SSH command shell detection is independent from the remote host OS",
     async () => {
-      const backend = new SSHBackend() as any;
-      const unixPowerShell = createSession();
-      unixPowerShell.remoteOs = "unix";
-      unixPowerShell.commandProtocolToken =
-        "0123456789abcdef0123456789abcdef";
-      backend.execCollect = async (_client: unknown, command: string) => ({
+      const unixPowerShell = createSession({
+        commandProtocolToken: "0123456789abcdef0123456789abcdef",
+      });
+      unixPowerShell.remote.remoteOs = "unix";
+      unixPowerShell.exec = async (command: string) => ({
         stdout: command.includes("$PSVersionTable")
           ? "__GYSHELL_SHELL_POWERSHELL__0123456789abcdef0123456789abcdef"
           : "",
@@ -1911,38 +1985,38 @@ const run = async (): Promise<void> => {
       });
 
       assertEqual(
-        await backend.detectCommandShellFamily(unixPowerShell),
+        await unixPowerShell.remote.detectCommandShellFamily(),
         "powershell",
         "a Unix host with a pwsh login shell must select PowerShell lifecycle semantics",
       );
       assertEqual(
-        unixPowerShell.powerShellExecutable,
+        unixPowerShell.remote.powerShellExecutable,
         "pwsh",
         "Unix-hosted PowerShell must launch through pwsh",
       );
       assertEqual(
-        unixPowerShell.remoteOs,
+        unixPowerShell.remote.remoteOs,
         "unix",
         "shell detection must not alter Unix filesystem semantics",
       );
 
-      const windowsBash = createSession();
-      windowsBash.remoteOs = "windows";
-      windowsBash.commandProtocolToken =
-        "fedcba9876543210fedcba9876543210";
-      backend.execCollect = async (_client: unknown, command: string) => ({
+      const windowsBash = createSession({
+        commandProtocolToken: "fedcba9876543210fedcba9876543210",
+      });
+      windowsBash.remote.remoteOs = "windows";
+      windowsBash.exec = async (command: string) => ({
         stdout: command.includes("BASH_VERSION")
           ? "__GYSHELL_SHELL_UNIX__fedcba9876543210fedcba9876543210"
           : "",
         stderr: "",
       });
       assertEqual(
-        await backend.detectCommandShellFamily(windowsBash),
+        await windowsBash.remote.detectCommandShellFamily(),
         "unix",
         "a Windows host with a Bash login shell must select Unix lifecycle semantics",
       );
       assertEqual(
-        windowsBash.remoteOs,
+        windowsBash.remote.remoteOs,
         "windows",
         "Unix shell detection must not alter Windows filesystem semantics",
       );
@@ -1952,16 +2026,14 @@ const run = async (): Promise<void> => {
   await runCase(
     "Unix-hosted pwsh receives a Unix-path PowerShell sidecar",
     async () => {
-      const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.remoteOs = "unix";
-      session.commandShellFamily = "powershell";
-      session.powerShellExecutable = "pwsh";
-      session.commandProtocolToken =
-        "1234567890abcdef1234567890abcdef";
-      session.sftp = {};
+      const session = createSession({
+        commandProtocolToken: "1234567890abcdef1234567890abcdef",
+      });
+      session.remote.remoteOs = "unix";
+      session.remote.commandShellFamily = "powershell";
+      session.remote.powerShellExecutable = "pwsh";
       const invocations: string[] = [];
-      backend.execCollect = async (_client: unknown, command: string) => {
+      session.exec = async (command: string) => {
         invocations.push(command);
         return invocations.length === 1
           ? {
@@ -1975,30 +2047,27 @@ const run = async (): Promise<void> => {
             }
           : { stdout: "", stderr: "" };
       };
-      backend.cleanupStaleWindowsPromptMarkers = async () => {};
-      backend.initializeSftp = async () => session.sftp;
+      session.sidecar.cleanupStaleWindowsPromptMarkers = async () => {};
       let uploadedPath = "";
       let uploadedBootstrap = "";
-      backend.sftpWriteFile = async (
-        _sftp: unknown,
-        remotePath: string,
-        data: Buffer,
-      ) => {
-        uploadedPath = remotePath;
-        uploadedBootstrap = data.toString("utf8");
-      };
+      session.sftp.channel = createFakeSftp({
+        writeFile: async (remotePath: string, data: Buffer) => {
+          uploadedPath = remotePath;
+          uploadedBootstrap = data.toString("utf8");
+        },
+      });
 
-      await backend.bootstrapWindowsSession(session);
+      await session.sidecar.bootstrap();
 
       assertEqual(
-        session.commandTrackingMode,
+        session.sidecar.commandTrackingMode,
         "windows-powershell-sidecar",
         "Unix pwsh should use the same exact sidecar lifecycle as Windows PowerShell",
       );
       assertCondition(
-        session.windowsPromptMarkerPath.startsWith("/tmp/GyShell/") &&
-          session.windowsCommandRequestPath.startsWith("/tmp/GyShell/") &&
-          session.windowsCommandOutputPath.startsWith("/tmp/GyShell/") &&
+        session.sidecar.promptMarkerPath.startsWith("/tmp/GyShell/") &&
+          session.sidecar.commandRequestPath.startsWith("/tmp/GyShell/") &&
+          session.sidecar.commandOutputPath.startsWith("/tmp/GyShell/") &&
           uploadedPath.startsWith("/tmp/GyShell/"),
         "Unix pwsh sidecar paths must retain Unix separators",
       );
@@ -2010,15 +2079,15 @@ const run = async (): Promise<void> => {
         session.commandProtocolToken,
         2,
       );
-      const launchCommand = backend.buildWindowsPowerShellLaunchCommand(
-        session,
+      const launchCommand = session.sidecar.buildLaunchCommand(
         readySequence,
       ) as string;
       const loaderEncoded = launchCommand.split("-EncodedCommand ")[1] || "";
       const loader = Buffer.from(loaderEncoded, "base64").toString("utf16le");
-      const encodedBootstrapPath = Array.from(
-        loader.matchAll(/FromBase64String\('([^']+)'\)/g),
-      ).at(-1)?.[1] || "";
+      const encodedBootstrapPath =
+        Array.from(loader.matchAll(/FromBase64String\('([^']+)'\)/g)).at(
+          -1,
+        )?.[1] || "";
       const decodedBootstrapPath = Buffer.from(
         encodedBootstrapPath,
         "base64",
@@ -2047,97 +2116,100 @@ const run = async (): Promise<void> => {
   await runCase(
     "windows powershell prefers sidecar tracking whenever its private channel is available and falls back safely",
     async () => {
-      const backend = new SSHBackend();
-
       const sidecarSession = createSession();
-      sidecarSession.sftp = {} as any;
+      sidecarSession.sftp.channel = {} as any;
       sidecarSession.sshConfig = { id: "ssh-2016" } as any;
-      sidecarSession.systemInfo = { shell: "powershell.exe" };
-      sidecarSession.windowsBuildNumber = 14393;
+      sidecarSession.systemInfo.value = { shell: "powershell.exe" };
+      sidecarSession.sidecar.buildNumber = 14393;
       assertEqual(
-        (backend as any).shouldUseWindowsPowerShellSidecar(sidecarSession),
+        sidecarSession.sidecar.shouldUseWindowsPowerShellSidecar(),
         true,
         "downlevel Windows PowerShell should opt into the sidecar route",
       );
-      sidecarSession.commandTrackingMode = "windows-powershell-sidecar";
-      sidecarSession.windowsPromptMarkerPath = "C:/Temp/prompt.log";
-      sidecarSession.windowsCommandRequestPath = "C:/Temp/request.b64";
-      sidecarSession.windowsCommandOutputPath = "C:/Temp/output.txt";
-      sidecarSession.windowsPowerShellBootstrapPath = "C:/Temp/bootstrap.ps1";
+      sidecarSession.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      sidecarSession.sidecar.promptMarkerPath = "C:/Temp/prompt.log";
+      sidecarSession.sidecar.commandRequestPath = "C:/Temp/request.b64";
+      sidecarSession.sidecar.commandOutputPath = "C:/Temp/output.txt";
+      sidecarSession.sidecar.bootstrapPath = "C:/Temp/bootstrap.ps1";
       assertEqual(
-        (backend as any).hasReliableWindowsCommandProtocol(sidecarSession),
+        sidecarSession.sidecar.hasReliableCommandProtocol(),
         true,
         "sidecar mode should advertise exec_command only after every private channel exists",
       );
 
       const modernSession = createSession();
-      modernSession.sftp = {} as any;
+      modernSession.sftp.channel = {} as any;
       modernSession.sshConfig = { id: "ssh-2022" } as any;
-      modernSession.systemInfo = { shell: "powershell.exe" };
-      modernSession.windowsBuildNumber = 17763;
+      modernSession.systemInfo.value = { shell: "powershell.exe" };
+      modernSession.sidecar.buildNumber = 17763;
       assertEqual(
-        (backend as any).shouldUseWindowsPowerShellSidecar(modernSession),
+        modernSession.sidecar.shouldUseWindowsPowerShellSidecar(),
         true,
         "modern Windows PowerShell should prefer exact sidecar capture when SFTP is available",
       );
-      modernSession.commandTrackingMode = "windows-powershell-sidecar";
-      modernSession.windowsPromptMarkerPath = "C:/Temp/modern-prompt.log";
-      modernSession.windowsCommandRequestPath = "C:/Temp/modern-request.b64";
-      modernSession.windowsCommandOutputPath = "C:/Temp/modern-output.txt";
-      modernSession.windowsPowerShellBootstrapPath = "C:/Temp/modern-bootstrap.ps1";
+      modernSession.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      modernSession.sidecar.promptMarkerPath = "C:/Temp/modern-prompt.log";
+      modernSession.sidecar.commandRequestPath = "C:/Temp/modern-request.b64";
+      modernSession.sidecar.commandOutputPath = "C:/Temp/modern-output.txt";
+      modernSession.sidecar.bootstrapPath = "C:/Temp/modern-bootstrap.ps1";
       assertEqual(
-        (backend as any).hasReliableWindowsCommandProtocol(modernSession),
+        modernSession.sidecar.hasReliableCommandProtocol(),
         true,
         "modern sidecar mode should be command-capable after all private paths are installed",
       );
 
       const modernFallbackSession = createSession();
-      modernFallbackSession.systemInfo = { shell: "powershell.exe" };
-      modernFallbackSession.windowsBuildNumber = 17763;
-      modernFallbackSession.sftpInitError = "unavailable";
-      modernFallbackSession.commandTrackingMode = "shell-integration";
+      modernFallbackSession.systemInfo.value = { shell: "powershell.exe" };
+      modernFallbackSession.sidecar.buildNumber = 17763;
+      modernFallbackSession.sftp.openError = "unavailable";
+      modernFallbackSession.sidecar.commandTrackingMode = "shell-integration";
       assertEqual(
-        (backend as any).shouldUseWindowsPowerShellSidecar(modernFallbackSession),
+        modernFallbackSession.sidecar.shouldUseWindowsPowerShellSidecar(),
         false,
         "a missing private channel should select the in-band fallback",
       );
       assertEqual(
-        (backend as any).hasReliableWindowsCommandProtocol(modernFallbackSession),
+        modernFallbackSession.sidecar.hasReliableCommandProtocol(),
         true,
         "a known modern build should retain the existing in-band command fallback",
       );
 
       const noSftpSession = createSession();
-      noSftpSession.systemInfo = { shell: "powershell.exe" };
-      noSftpSession.windowsBuildNumber = 14393;
-      noSftpSession.sftpInitError = "unavailable";
-      noSftpSession.commandTrackingMode = "shell-integration";
+      noSftpSession.systemInfo.value = { shell: "powershell.exe" };
+      noSftpSession.sidecar.buildNumber = 14393;
+      noSftpSession.sftp.openError = "unavailable";
+      noSftpSession.sidecar.commandTrackingMode = "shell-integration";
       assertEqual(
-        (backend as any).shouldUseWindowsPowerShellSidecar(noSftpSession),
+        noSftpSession.sidecar.shouldUseWindowsPowerShellSidecar(),
         false,
         "the sidecar route should stay disabled when the hidden marker channel is unavailable",
       );
       assertEqual(
-        (backend as any).hasReliableWindowsCommandProtocol(noSftpSession),
+        noSftpSession.sidecar.hasReliableCommandProtocol(),
         false,
         "downlevel Windows without SFTP must fail closed instead of advertising shell integration",
       );
 
       const unknownBuildSession = createSession();
-      unknownBuildSession.sftp = {} as any;
-      unknownBuildSession.commandTrackingMode = "windows-powershell-sidecar";
-      unknownBuildSession.windowsPromptMarkerPath = "C:/Temp/unknown-prompt.log";
-      unknownBuildSession.windowsCommandRequestPath = "C:/Temp/unknown-request.b64";
-      unknownBuildSession.windowsCommandOutputPath = "C:/Temp/unknown-output.txt";
-      unknownBuildSession.windowsPowerShellBootstrapPath = "C:/Temp/unknown-bootstrap.ps1";
+      unknownBuildSession.sftp.channel = {} as any;
+      unknownBuildSession.sidecar.commandTrackingMode =
+        "windows-powershell-sidecar";
+      unknownBuildSession.sidecar.promptMarkerPath =
+        "C:/Temp/unknown-prompt.log";
+      unknownBuildSession.sidecar.commandRequestPath =
+        "C:/Temp/unknown-request.b64";
+      unknownBuildSession.sidecar.commandOutputPath =
+        "C:/Temp/unknown-output.txt";
+      unknownBuildSession.sidecar.bootstrapPath =
+        "C:/Temp/unknown-bootstrap.ps1";
       assertEqual(
-        (backend as any).hasReliableWindowsCommandProtocol(unknownBuildSession),
+        unknownBuildSession.sidecar.hasReliableCommandProtocol(),
         true,
         "a fully installed sidecar protocol should not depend on OS build detection",
       );
-      unknownBuildSession.commandTrackingMode = "shell-integration";
+      unknownBuildSession.sidecar.commandTrackingMode = "shell-integration";
       assertEqual(
-        (backend as any).hasReliableWindowsCommandProtocol(unknownBuildSession),
+        unknownBuildSession.sidecar.hasReliableCommandProtocol(),
         false,
         "unknown Windows builds must not assume that the in-band fallback is available",
       );
@@ -2147,8 +2219,22 @@ const run = async (): Promise<void> => {
   await runCase(
     "reconnected SSH runtimes receive distinct Windows sidecar paths",
     async () => {
-      const backend = new SSHBackend() as any;
-      backend.execCollect = async () => ({
+      const uploaded = new Map<string, Buffer>();
+      const sftp = createFakeSftp({
+        writeFile: async (remotePath: string, data: Buffer) => {
+          uploaded.set(remotePath, data);
+        },
+      });
+      const first = createSession({
+        commandProtocolToken: "0123456789abcdef0123456789abcdef",
+      });
+      const second = createSession({
+        commandProtocolToken: "fedcba9876543210fedcba9876543210",
+      });
+      first.sftp.channel = second.sftp.channel = sftp;
+      first.sidecar.cleanupStaleWindowsPromptMarkers =
+        second.sidecar.cleanupStaleWindowsPromptMarkers = async () => {};
+      first.exec = second.exec = async () => ({
         stdout: JSON.stringify({
           Version: "10.0.14393.0",
           TempPath: "C:/Windows/Temp",
@@ -2157,37 +2243,32 @@ const run = async (): Promise<void> => {
         }),
         stderr: "",
       });
-      backend.cleanupStaleWindowsPromptMarkers = async () => {};
-      backend.initializeSftp = async () => ({});
-      const uploaded = new Map<string, Buffer>();
-      backend.sftpWriteFile = async (_sftp: unknown, remotePath: string, data: Buffer) => {
-        uploaded.set(remotePath, data);
-      };
-      const first = createSession();
-      const second = createSession();
       first.sshConfig = second.sshConfig = { id: "stable-public-id" } as any;
-      first.commandProtocolToken = "0123456789abcdef0123456789abcdef";
-      second.commandProtocolToken = "fedcba9876543210fedcba9876543210";
 
-      await backend.bootstrapWindowsSession(first);
-      await backend.bootstrapWindowsSession(second);
+      await first.sidecar.bootstrap();
+      await second.sidecar.bootstrap();
 
       assertCondition(
-        first.windowsCommandRequestPath.includes(first.commandProtocolToken) &&
-          second.windowsCommandRequestPath.includes(second.commandProtocolToken),
+        first.sidecar.commandRequestPath.includes(first.commandProtocolToken) &&
+          second.sidecar.commandRequestPath.includes(
+            second.commandProtocolToken,
+          ),
         "each request path should be scoped by the random runtime protocol token",
       );
       assertCondition(
-        first.windowsCommandRequestPath !== second.windowsCommandRequestPath &&
-          first.windowsPromptMarkerPath !== second.windowsPromptMarkerPath &&
-          first.windowsCommandOutputPath !== second.windowsCommandOutputPath &&
-          first.windowsPowerShellBootstrapPath !==
-            second.windowsPowerShellBootstrapPath,
+        first.sidecar.commandRequestPath !==
+          second.sidecar.commandRequestPath &&
+          first.sidecar.promptMarkerPath !== second.sidecar.promptMarkerPath &&
+          first.sidecar.commandOutputPath !==
+            second.sidecar.commandOutputPath &&
+          first.sidecar.bootstrapPath !== second.sidecar.bootstrapPath,
         "a reconnect must never reuse marker, request, output, or bootstrap files from the abandoned runtime",
       );
-      const firstBootstrap = uploaded.get(first.windowsPowerShellBootstrapPath);
+      const firstBootstrap = uploaded.get(first.sidecar.bootstrapPath);
       assertCondition(
-        firstBootstrap?.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) &&
+        firstBootstrap
+          ?.subarray(0, 3)
+          .equals(Buffer.from([0xef, 0xbb, 0xbf])) &&
           firstBootstrap
             .subarray(3)
             .toString("utf8")
@@ -2198,8 +2279,7 @@ const run = async (): Promise<void> => {
         first.commandProtocolToken,
         1,
       );
-      const launchCommand = backend.buildWindowsPowerShellLaunchCommand(
-        first,
+      const launchCommand = first.sidecar.buildLaunchCommand(
         readySequence,
       ) as string;
       const loaderEncoded = launchCommand.split("-EncodedCommand ")[1] || "";
@@ -2223,16 +2303,16 @@ const run = async (): Promise<void> => {
     "prepareCommandTracking rejects cached marker state when the live read and reset both fail",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsPromptMarkerState = { sequence: 7, exitCode: 0 };
-      session.windowsCommandRequestPath =
+      const session = createSession({ id: "pty-prepare-fallback" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.promptMarkerState = { sequence: 7, exitCode: 0 };
+      session.sidecar.commandRequestPath =
         "C:/Windows/Temp/GyShell/prompt-markers/exec-request.b64";
-      backend.sessions.set("pty-prepare-fallback", session);
-      backend.refreshWindowsPromptMarkerState = async () => {
+      backend.sessions.live.set("pty-prepare-fallback", session);
+      session.tracking.refreshPromptMarkerState = async () => {
         throw new Error("temporary sftp failure");
       };
-      backend.resetWindowsPromptMarker = async () => false;
+      session.sidecar.resetPromptMarker = async () => false;
 
       const outcome = await Promise.allSettled([
         backend.prepareCommandTracking("pty-prepare-fallback"),
@@ -2250,17 +2330,17 @@ const run = async (): Promise<void> => {
     "prepareCommandTracking resets an unreadable marker before using sequence zero",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsCommandRequestPath =
+      const session = createSession({ id: "pty-await-fresh" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.commandRequestPath =
         "C:/Windows/Temp/GyShell/prompt-markers/exec-request.b64";
-      session.windowsCommandOutputPath =
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/exec-output.txt";
-      backend.sessions.set("pty-await-fresh", session);
-      backend.refreshWindowsPromptMarkerState = async () => {
+      backend.sessions.live.set("pty-await-fresh", session);
+      session.tracking.refreshPromptMarkerState = async () => {
         throw new Error("temporary sftp failure");
       };
-      backend.resetWindowsPromptMarker = async () => true;
+      session.sidecar.resetPromptMarker = async () => true;
 
       const token = await backend.prepareCommandTracking("pty-await-fresh");
 
@@ -2286,7 +2366,7 @@ const run = async (): Promise<void> => {
       );
       assertEqual(
         token?.commandOutputPath,
-        session.windowsCommandOutputPath,
+        session.sidecar.commandOutputPath,
         "downlevel SSH prompt-file dispatch should carry the hidden output file path",
       );
     },
@@ -2296,25 +2376,35 @@ const run = async (): Promise<void> => {
     "prepareCommandTracking bounds a readable SSH marker journal after taking its baseline",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsCommandRequestPath =
+      const session = createSession({ id: "pty-readable-journal" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.commandRequestPath =
         "C:/Windows/Temp/GyShell/prompt-markers/request.b64";
-      backend.sessions.set("pty-readable-journal", session);
-      backend.refreshWindowsPromptMarkerState = async () => ({
+      backend.sessions.live.set("pty-readable-journal", session);
+      session.tracking.refreshPromptMarkerState = async () => ({
         sequence: 7,
         exitCode: 0,
       });
       let resetCount = 0;
-      backend.resetWindowsPromptMarker = async () => {
+      session.sidecar.resetPromptMarker = async () => {
         resetCount += 1;
         return true;
       };
 
-      const token = await backend.prepareCommandTracking("pty-readable-journal");
+      const token = await backend.prepareCommandTracking(
+        "pty-readable-journal",
+      );
 
-      assertEqual(token?.baselineSequence, 7, "preparation should keep the live monotonic sequence");
-      assertEqual(resetCount, 1, "every command should truncate the append-only journal after reading it");
+      assertEqual(
+        token?.baselineSequence,
+        7,
+        "preparation should keep the live monotonic sequence",
+      );
+      assertEqual(
+        resetCount,
+        1,
+        "every command should truncate the append-only journal after reading it",
+      );
     },
   );
 
@@ -2322,16 +2412,16 @@ const run = async (): Promise<void> => {
     "prepareCommandTracking clears the remote marker file when no baseline could be read",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsPromptMarkerPath =
+      const session = createSession({ id: "pty-reset-marker" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/gyshell-prompt-ssh-reset.log";
-      backend.sessions.set("pty-reset-marker", session);
-      backend.refreshWindowsPromptMarkerState = async () => null;
-      backend.resetWindowsPromptMarker = async (current: unknown) => {
+      backend.sessions.live.set("pty-reset-marker", session);
+      session.tracking.refreshPromptMarkerState = async () => null;
+      session.sidecar.resetPromptMarker = async function (this: unknown) {
         assertEqual(
-          current,
-          session,
+          this,
+          session.sidecar,
           "prepare should reset the marker file on the active SSH session",
         );
         return true;
@@ -2356,16 +2446,18 @@ const run = async (): Promise<void> => {
     "pollCommandTracking falls back to exec-based marker reads when SFTP marker reads fail",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.client = {};
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsCommandOutputPath =
+      const session = createSession({
+        id: "pty-poll-fallback",
+        client: {} as any,
+      });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/exec-output.txt";
-      backend.sessions.set("pty-poll-fallback", session);
-      backend.readWindowsPromptMarkerState = async () => {
+      backend.sessions.live.set("pty-poll-fallback", session);
+      session.tracking.reader.readPromptMarkerState = async () => {
         throw Object.assign(new Error("sftp channel reset"), { code: "EIO" });
       };
-      backend.readWindowsPromptMarkerStateViaExec = async () => ({
+      session.tracking.reader.readPromptMarkerStateViaExec = async () => ({
         sequence: 5,
         exitCode: 0,
         outputObservedUtf8Bytes: 33554432,
@@ -2374,17 +2466,16 @@ const run = async (): Promise<void> => {
         cwd: "C:/Windows",
         homeDir: "C:/Users/Administrator",
       });
-      backend.readWindowsCommandOutputViaExec = async () =>
-        ({
-          text: "fallback-output\r\n",
-          observedUtf8Bytes: 17,
-          truncated: false,
-        });
+      session.tracking.reader.readCommandOutputViaExec = async () => ({
+        text: "fallback-output\r\n",
+        observedUtf8Bytes: 17,
+        truncated: false,
+      });
 
       const update = await backend.pollCommandTracking("pty-poll-fallback", {
         mode: "windows-powershell-sidecar",
         baselineSequence: 4,
-        commandOutputPath: session.windowsCommandOutputPath,
+        commandOutputPath: session.sidecar.commandOutputPath,
       });
 
       assertEqual(
@@ -2418,44 +2509,37 @@ const run = async (): Promise<void> => {
   await runCase(
     "large Windows sidecar output is read through a bounded concurrent SFTP pipeline",
     async () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
       const source = Buffer.from("0123456789abcdef".repeat(40_000), "utf8");
       let activeReads = 0;
       let maxActiveReads = 0;
-      backend.initializeSftp = async () => ({});
-      backend.sftpStat = async () => ({ size: source.length });
-      backend.sftpOpen = async () => Buffer.from("handle");
-      backend.sftpClose = async () => {};
-      backend.sftpReadDirect = async (
-        _sftp: unknown,
-        _handle: Buffer,
-        target: Buffer,
-        targetOffset: number,
-        length: number,
-        position: number,
-      ) => {
-        activeReads += 1;
-        maxActiveReads = Math.max(maxActiveReads, activeReads);
-        await Promise.resolve();
-        const bytesRead = Math.max(
-          0,
-          Math.min(length, source.length - position),
-        );
-        if (bytesRead > 0) {
-          source.copy(
-            target,
-            targetOffset,
-            position,
-            position + bytesRead,
+      session.sftp.channel = createFakeSftp({
+        stat: async () => ({ size: source.length }),
+        open: async () => Buffer.from("handle"),
+        close: async () => {},
+        read: async (
+          _handle: Buffer,
+          target: Buffer,
+          targetOffset: number,
+          length: number,
+          position: number,
+        ) => {
+          activeReads += 1;
+          maxActiveReads = Math.max(maxActiveReads, activeReads);
+          await Promise.resolve();
+          const bytesRead = Math.max(
+            0,
+            Math.min(length, source.length - position),
           );
-        }
-        activeReads -= 1;
-        return bytesRead;
-      };
+          if (bytesRead > 0) {
+            source.copy(target, targetOffset, position, position + bytesRead);
+          }
+          activeReads -= 1;
+          return bytesRead;
+        },
+      });
 
-      const output = await backend.readWindowsCommandOutput(
-        session,
+      const output = await session.tracking.reader.readCommandOutput(
         "C:/Windows/Temp/GyShell/output.txt",
       );
 
@@ -2479,7 +2563,6 @@ const run = async (): Promise<void> => {
   await runCase(
     "failed concurrent SFTP reads settle before their shared handle is closed",
     async () => {
-      const backend = new SSHBackend() as any;
       const sourceLength = 2 * 1024 * 1024;
       let activeReads = 0;
       let startedReads = 0;
@@ -2493,40 +2576,40 @@ const run = async (): Promise<void> => {
         reportAllStarted = resolve;
       });
 
-      backend.initializeSftp = async () => ({});
-      backend.sftpStat = async () => ({ size: sourceLength });
-      backend.sftpOpen = async () => Buffer.from("handle");
-      backend.sftpClose = async () => {
-        closeActiveReads = activeReads;
-      };
-      backend.sftpReadDirect = async (
-        _sftp: unknown,
-        _handle: Buffer,
-        target: Buffer,
-        targetOffset: number,
-        length: number,
-        position: number,
-      ) => {
-        activeReads += 1;
-        startedReads += 1;
-        if (startedReads === 16) {
-          reportAllStarted?.();
-        }
-        await allStarted;
-        if (position === 0) {
-          setTimeout(() => releasePendingReads?.(), 20);
+      const session = createSession();
+      session.sftp.channel = createFakeSftp({
+        stat: async () => ({ size: sourceLength }),
+        open: async () => Buffer.from("handle"),
+        close: async () => {
+          closeActiveReads = activeReads;
+        },
+        read: async (
+          _handle: Buffer,
+          target: Buffer,
+          targetOffset: number,
+          length: number,
+          position: number,
+        ) => {
+          activeReads += 1;
+          startedReads += 1;
+          if (startedReads === 16) {
+            reportAllStarted?.();
+          }
+          await allStarted;
+          if (position === 0) {
+            setTimeout(() => releasePendingReads?.(), 20);
+            activeReads -= 1;
+            throw new Error("synthetic SFTP read failure");
+          }
+          await pendingReadsReleased;
+          target.fill(0x52, targetOffset, targetOffset + length);
           activeReads -= 1;
-          throw new Error("synthetic SFTP read failure");
-        }
-        await pendingReadsReleased;
-        target.fill(0x52, targetOffset, targetOffset + length);
-        activeReads -= 1;
-        return length;
-      };
+          return length;
+        },
+      });
 
       const outcome = await Promise.allSettled([
-        backend.readWindowsCommandOutput(
-          createSession(),
+        session.tracking.reader.readCommandOutput(
           "C:/Windows/Temp/GyShell/output.txt",
         ),
       ]);
@@ -2547,32 +2630,31 @@ const run = async (): Promise<void> => {
   await runCase(
     "a short SFTP prefix read fails before completion can be consumed",
     async () => {
-      const backend = new SSHBackend() as any;
       let readCount = 0;
       let closeCount = 0;
-      backend.initializeSftp = async () => ({});
-      backend.sftpStat = async () => ({ size: 128 });
-      backend.sftpOpen = async () => Buffer.from("handle");
-      backend.sftpClose = async () => {
-        closeCount += 1;
-      };
-      backend.sftpReadDirect = async (
-        _sftp: unknown,
-        _handle: Buffer,
-        target: Buffer,
-        targetOffset: number,
-        length: number,
-      ) => {
-        readCount += 1;
-        if (readCount > 1) return 0;
-        const bytesRead = Math.min(64, length);
-        target.fill(0x53, targetOffset, targetOffset + bytesRead);
-        return bytesRead;
-      };
+      const session = createSession();
+      session.sftp.channel = createFakeSftp({
+        stat: async () => ({ size: 128 }),
+        open: async () => Buffer.from("handle"),
+        close: async () => {
+          closeCount += 1;
+        },
+        read: async (
+          _handle: Buffer,
+          target: Buffer,
+          targetOffset: number,
+          length: number,
+        ) => {
+          readCount += 1;
+          if (readCount > 1) return 0;
+          const bytesRead = Math.min(64, length);
+          target.fill(0x53, targetOffset, targetOffset + bytesRead);
+          return bytesRead;
+        },
+      });
 
       const outcome = await Promise.allSettled([
-        backend.readWindowsCommandOutput(
-          createSession(),
+        session.tracking.reader.readCommandOutput(
           "C:/Windows/Temp/GyShell/output.txt",
         ),
       ]);
@@ -2581,37 +2663,44 @@ const run = async (): Promise<void> => {
         "rejected",
         "stat-length output must never be accepted after an early EOF",
       );
-      assertEqual(closeCount, 1, "the failed short-read handle should still close once");
+      assertEqual(
+        closeCount,
+        1,
+        "the failed short-read handle should still close once",
+      );
     },
   );
 
   await runCase(
     "a leading U+FEFF remains verified Windows sidecar output",
     async () => {
-      const backend = new SSHBackend() as any;
       const source = Buffer.from("\ufeffVISIBLE", "utf8");
-      backend.initializeSftp = async () => ({});
-      backend.sftpStat = async () => ({ size: source.length });
-      backend.sftpOpen = async () => Buffer.from("handle");
-      backend.sftpClose = async () => {};
-      backend.sftpReadDirect = async (
-        _sftp: unknown,
-        _handle: Buffer,
-        target: Buffer,
-        targetOffset: number,
-        length: number,
-        position: number,
-      ) => {
-        const bytesRead = Math.min(length, source.length - position);
-        source.copy(target, targetOffset, position, position + bytesRead);
-        return bytesRead;
-      };
+      const session = createSession();
+      session.sftp.channel = createFakeSftp({
+        stat: async () => ({ size: source.length }),
+        open: async () => Buffer.from("handle"),
+        close: async () => {},
+        read: async (
+          _handle: Buffer,
+          target: Buffer,
+          targetOffset: number,
+          length: number,
+          position: number,
+        ) => {
+          const bytesRead = Math.min(length, source.length - position);
+          source.copy(target, targetOffset, position, position + bytesRead);
+          return bytesRead;
+        },
+      });
 
-      const output = await backend.readWindowsCommandOutput(
-        createSession(),
+      const output = await session.tracking.reader.readCommandOutput(
         "C:/Windows/Temp/GyShell/output.txt",
       );
-      assertEqual(output?.text, "\ufeffVISIBLE", "U+FEFF must not be stripped as a BOM");
+      assertEqual(
+        output?.text,
+        "\ufeffVISIBLE",
+        "U+FEFF must not be stripped as a BOM",
+      );
       assertEqual(
         output?.observedUtf8Bytes,
         source.length,
@@ -2623,25 +2712,26 @@ const run = async (): Promise<void> => {
   await runCase(
     "exec-based Windows sidecar reads propagate bounded-output metadata",
     async () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
       let decodedScript = "";
-      backend.execCollect = async (_client: unknown, command: string) => {
+      session.exec = async (command: string) => {
         const encoded = command.split(" ").at(-1) || "";
         decodedScript = Buffer.from(encoded, "base64").toString("utf16le");
         return {
           stdout: "😀",
-          stderr:
-            "__GYSHELL_OUTPUT_BYTES__=4\r\n__GYSHELL_OUTPUT_READ__=4\r\n",
+          stderr: "__GYSHELL_OUTPUT_BYTES__=4\r\n__GYSHELL_OUTPUT_READ__=4\r\n",
         };
       };
 
-      const output = await backend.readWindowsCommandOutputViaExec(
-        session,
+      const output = await session.tracking.reader.readCommandOutputViaExec(
         "C:/Windows/Temp/GyShell/output.txt",
       );
 
-      assertEqual(output?.text, "😀", "exec fallback should preserve Unicode output");
+      assertEqual(
+        output?.text,
+        "😀",
+        "exec fallback should preserve Unicode output",
+      );
       assertEqual(
         output?.observedUtf8Bytes,
         4,
@@ -2662,30 +2752,28 @@ const run = async (): Promise<void> => {
         "the bounded fallback must not load the whole sidecar file into memory",
       );
 
-      backend.execCollect = async () => ({
+      session.exec = async () => ({
         stdout: "\ufeffVISIBLE",
-        stderr:
-          "__GYSHELL_OUTPUT_BYTES__=10\r\n__GYSHELL_OUTPUT_READ__=10\r\n",
+        stderr: "__GYSHELL_OUTPUT_BYTES__=10\r\n__GYSHELL_OUTPUT_READ__=10\r\n",
       });
-      const leadingOutput = await backend.readWindowsCommandOutputViaExec(
-        session,
-        "C:/Windows/Temp/GyShell/output.txt",
-      );
+      const leadingOutput =
+        await session.tracking.reader.readCommandOutputViaExec(
+          "C:/Windows/Temp/GyShell/output.txt",
+        );
       assertEqual(
         leadingOutput?.text,
         "\ufeffVISIBLE",
         "the exec fallback must preserve a leading U+FEFF as transcript data",
       );
 
-      backend.execCollect = async () => ({
+      session.exec = async () => ({
         stdout: "short",
-        stderr:
-          "__GYSHELL_OUTPUT_BYTES__=8\r\n__GYSHELL_OUTPUT_READ__=8\r\n",
+        stderr: "__GYSHELL_OUTPUT_BYTES__=8\r\n__GYSHELL_OUTPUT_READ__=8\r\n",
       });
-      const shortOutput = await backend.readWindowsCommandOutputViaExec(
-        session,
-        "C:/Windows/Temp/GyShell/output.txt",
-      );
+      const shortOutput =
+        await session.tracking.reader.readCommandOutputViaExec(
+          "C:/Windows/Temp/GyShell/output.txt",
+        );
       assertEqual(
         shortOutput,
         undefined,
@@ -2697,30 +2785,44 @@ const run = async (): Promise<void> => {
   await runCase(
     "exec-based SSH marker reads use the durable request-specific completion file",
     async () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
-      session.windowsPromptMarkerPath =
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/prompt.log";
       const cwdB64 = Buffer.from("C:/Windows", "utf8").toString("base64");
       const homeB64 = Buffer.from("C:/Users/Admin", "utf8").toString("base64");
       const expectedRequestId = "0123456789abcdef0123456789abcdef";
       let decodedScript = "";
-      backend.execCollect = async (_client: unknown, command: string) => {
-        decodedScript = Buffer.from(command.split(" ").at(-1) || "", "base64").toString("utf16le");
+      session.exec = async (command: string) => {
+        decodedScript = Buffer.from(
+          command.split(" ").at(-1) || "",
+          "base64",
+        ).toString("utf16le");
         return {
           stdout: `__GYSHELL_PROMPT__::seq=8;ec=9;request_id=${expectedRequestId};output_bytes=5;retained_bytes=5;output_truncated=0;cwd_b64=${cwdB64};home_b64=${homeB64}`,
           stderr: "",
         };
       };
 
-      const marker = await backend.readWindowsPromptMarkerStateViaExec(
-        session,
-        expectedRequestId,
-      );
+      const marker =
+        await session.tracking.reader.readPromptMarkerStateViaExec(
+          expectedRequestId,
+        );
 
-      assertEqual(marker?.sequence, 8, "the matching completion should survive a later no-request prompt");
-      assertEqual(marker?.requestId, expectedRequestId, "exec fallback must filter by expected request identity");
-      assertEqual(marker?.outputRetainedUtf8Bytes, 5, "journal parsing should preserve retained byte metadata");
+      assertEqual(
+        marker?.sequence,
+        8,
+        "the matching completion should survive a later no-request prompt",
+      );
+      assertEqual(
+        marker?.requestId,
+        expectedRequestId,
+        "exec fallback must filter by expected request identity",
+      );
+      assertEqual(
+        marker?.outputRetainedUtf8Bytes,
+        5,
+        "journal parsing should preserve retained byte metadata",
+      );
       assertCondition(
         decodedScript.includes(`prompt.log.${expectedRequestId}`) &&
           decodedScript.includes("ReadAllText") &&
@@ -2735,25 +2837,26 @@ const run = async (): Promise<void> => {
   await runCase(
     "exec-based request polling distinguishes a missing commit from a corrupt empty commit",
     async () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
-      session.windowsPromptMarkerPath =
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/prompt.log";
       const requestId = "3123456789abcdef3123456789abcdef";
-      backend.execCollect = async () => ({ stdout: "", stderr: "" });
+      session.exec = async () => ({ stdout: "", stderr: "" });
 
-      const missing = await backend.readWindowsPromptMarkerStateViaExec(
-        session,
-        requestId,
+      const missing =
+        await session.tracking.reader.readPromptMarkerStateViaExec(requestId);
+      assertEqual(
+        missing,
+        null,
+        "an absent exact marker should remain a normal pending poll",
       );
-      assertEqual(missing, null, "an absent exact marker should remain a normal pending poll");
 
-      backend.execCollect = async () => ({
+      session.exec = async () => ({
         stdout: "",
         stderr: "__GYSHELL_REQUEST_MARKER_EXISTS__=1\r\n",
       });
       const corrupt = await Promise.allSettled([
-        backend.readWindowsPromptMarkerStateViaExec(session, requestId),
+        session.tracking.reader.readPromptMarkerStateViaExec(requestId),
       ]);
       assertEqual(
         corrupt[0]?.status,
@@ -2766,63 +2869,67 @@ const run = async (): Promise<void> => {
   await runCase(
     "SFTP request polling reads an immutable completion file instead of a bounded journal tail",
     async () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
       const expectedRequestId = "1123456789abcdef1123456789abcdef";
       const cwdB64 = Buffer.from("C:/Windows", "utf8").toString("base64");
       const homeB64 = Buffer.from("C:/Users/Admin", "utf8").toString("base64");
       const markerText = `__GYSHELL_PROMPT__::seq=41;ec=0;request_id=${expectedRequestId};output_bytes=0;retained_bytes=0;output_truncated=0;cwd_b64=${cwdB64};home_b64=${homeB64}\n`;
-      session.windowsPromptMarkerPath =
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/prompt.log";
-      session.sftp = {};
       let statPath = "";
       let openPath = "";
-      backend.initializeSftp = async () => session.sftp;
-      backend.sftpStat = async (_sftp: unknown, targetPath: string) => {
-        statPath = targetPath;
-        return { size: Buffer.byteLength(markerText), mtime: 1 };
-      };
-      backend.sftpOpen = async (_sftp: unknown, targetPath: string) => {
-        openPath = targetPath;
-        return Buffer.from("handle");
-      };
-      backend.sftpReadDirect = async (
-        _sftp: unknown,
-        _handle: Buffer,
-        buffer: Buffer,
-      ) => {
-        const source = Buffer.from(markerText, "utf8");
-        source.copy(buffer);
-        return source.length;
-      };
-      backend.sftpClose = async () => {};
+      session.sftp.channel = createFakeSftp({
+        stat: async (targetPath: string) => {
+          statPath = targetPath;
+          return { size: Buffer.byteLength(markerText), mtime: 1 };
+        },
+        open: async (targetPath: string) => {
+          openPath = targetPath;
+          return Buffer.from("handle");
+        },
+        read: async (_handle: Buffer, buffer: Buffer) => {
+          const source = Buffer.from(markerText, "utf8");
+          source.copy(buffer);
+          return source.length;
+        },
+        close: async () => {},
+      });
 
-      const marker = await backend.readWindowsPromptMarkerState(
-        session,
-        expectedRequestId,
+      const marker =
+        await session.tracking.reader.readPromptMarkerState(expectedRequestId);
+      const expectedPath = `${session.sidecar.promptMarkerPath}.${expectedRequestId}`;
+
+      assertEqual(
+        marker?.sequence,
+        41,
+        "the request-specific SFTP marker should complete normally",
       );
-      const expectedPath = `${session.windowsPromptMarkerPath}.${expectedRequestId}`;
-
-      assertEqual(marker?.sequence, 41, "the request-specific SFTP marker should complete normally");
-      assertEqual(statPath, expectedPath, "SFTP stat must target the durable request commit file");
-      assertEqual(openPath, expectedPath, "SFTP read must never fall back to the shared journal tail");
+      assertEqual(
+        statPath,
+        expectedPath,
+        "SFTP stat must target the durable request commit file",
+      );
+      assertEqual(
+        openPath,
+        expectedPath,
+        "SFTP read must never fall back to the shared journal tail",
+      );
     },
   );
 
   await runCase(
     "SFTP request polling rejects an oversized immutable completion marker",
     async () => {
-      const backend = new SSHBackend() as any;
       const session = createSession();
       const requestId = "4123456789abcdef4123456789abcdef";
-      session.windowsPromptMarkerPath =
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/prompt.log";
-      session.sftp = {};
-      backend.initializeSftp = async () => session.sftp;
-      backend.sftpStat = async () => ({ size: 16 * 1024 + 1, mtime: 1 });
+      session.sftp.channel = createFakeSftp({
+        stat: async () => ({ size: 16 * 1024 + 1, mtime: 1 }),
+      });
 
       const outcome = await Promise.allSettled([
-        backend.readWindowsPromptMarkerState(session, requestId),
+        session.tracking.reader.readPromptMarkerState(requestId),
       ]);
       assertEqual(
         outcome[0]?.status,
@@ -2836,19 +2943,19 @@ const run = async (): Promise<void> => {
     "SSH sidecar polling rejects a truncated marker whose retained output is short",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsCommandOutputPath =
+      const session = createSession({ id: "pty-short-output" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/short-output.txt";
-      backend.sessions.set("pty-short-output", session);
-      backend.refreshWindowsPromptMarkerState = async () => ({
+      backend.sessions.live.set("pty-short-output", session);
+      session.tracking.refreshPromptMarkerState = async () => ({
         sequence: 5,
         exitCode: 0,
         outputObservedUtf8Bytes: 100000000,
         outputRetainedUtf8Bytes: 8,
         outputTruncated: true,
       });
-      backend.readWindowsCommandOutputBestEffort = async () => ({
+      session.tracking.reader.readCommandOutputBestEffort = async () => ({
         text: "short",
         observedUtf8Bytes: 5,
         truncated: false,
@@ -2858,7 +2965,7 @@ const run = async (): Promise<void> => {
         backend.pollCommandTracking("pty-short-output", {
           mode: "windows-powershell-sidecar",
           baselineSequence: 4,
-          commandOutputPath: session.windowsCommandOutputPath,
+          commandOutputPath: session.sidecar.commandOutputPath,
           expectCommandOutput: true,
         }),
       ]);
@@ -2875,15 +2982,15 @@ const run = async (): Promise<void> => {
     "SSH sidecar does not delete a completion commit before decoded output validation",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
+      const session = createSession({ id: "pty-short-decoded-output" });
       const requestId = "7123456789abcdef7123456789abcdef";
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsPromptMarkerPath =
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/prompt.log";
-      session.windowsCommandOutputPath =
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/short-output.txt";
-      backend.sessions.set("pty-short-decoded-output", session);
-      backend.refreshWindowsPromptMarkerState = async () => ({
+      backend.sessions.live.set("pty-short-decoded-output", session);
+      session.tracking.refreshPromptMarkerState = async () => ({
         sequence: 5,
         exitCode: 0,
         requestId,
@@ -2892,7 +2999,7 @@ const run = async (): Promise<void> => {
         outputTruncated: false,
       });
       let outputReadCount = 0;
-      backend.readWindowsCommandOutputBestEffort = async () => {
+      session.tracking.reader.readCommandOutputBestEffort = async () => {
         outputReadCount += 1;
         return {
           text: outputReadCount === 1 ? "short" : "12345678",
@@ -2901,16 +3008,17 @@ const run = async (): Promise<void> => {
         };
       };
       let unlinkCount = 0;
-      backend.initializeSftp = async () => ({});
-      backend.sftpUnlink = async () => {
-        unlinkCount += 1;
-      };
+      session.sftp.channel = createFakeSftp({
+        unlink: async () => {
+          unlinkCount += 1;
+        },
+      });
 
       const token = {
         mode: "windows-powershell-sidecar",
         baselineSequence: 4,
         expectedRequestId: requestId,
-        commandOutputPath: session.windowsCommandOutputPath,
+        commandOutputPath: session.sidecar.commandOutputPath,
         expectCommandOutput: true,
       } as const;
       const outcome = await Promise.allSettled([
@@ -2947,25 +3055,26 @@ const run = async (): Promise<void> => {
     "SSH sidecar polling rejects a completion whose owned output file is unreadable",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsCommandOutputPath =
+      const session = createSession({ id: "pty-missing-output" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/missing-output.txt";
-      backend.sessions.set("pty-missing-output", session);
-      backend.refreshWindowsPromptMarkerState = async () => ({
+      backend.sessions.live.set("pty-missing-output", session);
+      session.tracking.refreshPromptMarkerState = async () => ({
         sequence: 5,
         exitCode: 0,
         outputObservedUtf8Bytes: 3,
         outputRetainedUtf8Bytes: 3,
         outputTruncated: false,
       });
-      backend.readWindowsCommandOutputBestEffort = async () => undefined;
+      session.tracking.reader.readCommandOutputBestEffort = async () =>
+        undefined;
 
       const outcome = await Promise.allSettled([
         backend.pollCommandTracking("pty-missing-output", {
           mode: "windows-powershell-sidecar",
           baselineSequence: 4,
-          commandOutputPath: session.windowsCommandOutputPath,
+          commandOutputPath: session.sidecar.commandOutputPath,
           expectCommandOutput: true,
         }),
       ]);
@@ -2982,12 +3091,12 @@ const run = async (): Promise<void> => {
     "SSH sidecar capture failure retries when retained partial output is unreadable",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsCommandOutputPath =
+      const session = createSession({ id: "pty-missing-partial-output" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/missing-partial-output.txt";
-      backend.sessions.set("pty-missing-partial-output", session);
-      backend.refreshWindowsPromptMarkerState = async () => ({
+      backend.sessions.live.set("pty-missing-partial-output", session);
+      session.tracking.refreshPromptMarkerState = async () => ({
         sequence: 5,
         exitCode: 1,
         outputObservedUtf8Bytes: 9,
@@ -2995,13 +3104,14 @@ const run = async (): Promise<void> => {
         outputTruncated: false,
         outputCaptureFailed: true,
       });
-      backend.readWindowsCommandOutputBestEffort = async () => undefined;
+      session.tracking.reader.readCommandOutputBestEffort = async () =>
+        undefined;
 
       const outcome = await Promise.allSettled([
         backend.pollCommandTracking("pty-missing-partial-output", {
           mode: "windows-powershell-sidecar",
           baselineSequence: 4,
-          commandOutputPath: session.windowsCommandOutputPath,
+          commandOutputPath: session.sidecar.commandOutputPath,
           expectCommandOutput: true,
         }),
       ]);
@@ -3018,16 +3128,16 @@ const run = async (): Promise<void> => {
     "pollCommandTracking accepts a greater sequence despite remote and client clock skew",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      backend.sessions.set("pty-stale-marker", session);
+      const session = createSession({ id: "pty-stale-marker" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      backend.sessions.live.set("pty-stale-marker", session);
 
-      backend.refreshWindowsPromptMarkerState = async () => {
+      session.tracking.refreshPromptMarkerState = async () => {
         throw new Error(
           "the legacy compatibility path should use its explicit exec read",
         );
       };
-      backend.refreshWindowsPromptMarkerStateViaExec = async () => ({
+      session.tracking.refreshPromptMarkerStateViaExec = async () => ({
         sequence: 2,
         exitCode: 0,
         cwd: "C:/Windows",
@@ -3059,15 +3169,15 @@ const run = async (): Promise<void> => {
     "pollCommandTracking uses exec-based marker reads for same-second fresh-marker checks",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      backend.sessions.set("pty-highres-marker", session);
-      backend.refreshWindowsPromptMarkerState = async () => {
+      const session = createSession({ id: "pty-highres-marker" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      backend.sessions.live.set("pty-highres-marker", session);
+      session.tracking.refreshPromptMarkerState = async () => {
         throw new Error(
           "same-second freshness checks should bypass the sftp marker path",
         );
       };
-      backend.refreshWindowsPromptMarkerStateViaExec = async () => ({
+      session.tracking.refreshPromptMarkerStateViaExec = async () => ({
         sequence: 3,
         exitCode: 0,
         cwd: "C:/Windows",
@@ -3103,25 +3213,24 @@ const run = async (): Promise<void> => {
   await runCase(
     "windows marker cleanup removes the current temp file and clears cached tracking state",
     async () => {
-      const backend = new SSHBackend() as any;
       const removedPaths: string[] = [];
       const removedDirs: string[] = [];
       const session = createSession();
-      session.sftp = {} as any;
-      session.windowsPromptMarkerPath =
+      session.sftp.channel = createFakeSftp({
+        unlink: async (normalizedPath: string) => {
+          removedPaths.push(normalizedPath);
+        },
+        rmdir: async (normalizedPath: string) => {
+          removedDirs.push(normalizedPath);
+        },
+      });
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/gyshell-prompt-ssh-clean.log";
-      session.windowsCommandOutputPath =
+      session.sidecar.commandOutputPath =
         "C:/Windows/Temp/GyShell/prompt-markers/gyshell-output-ssh-clean.txt";
-      session.windowsPromptMarkerState = { sequence: 4, exitCode: 0 };
+      session.sidecar.promptMarkerState = { sequence: 4, exitCode: 0 };
 
-      backend.sftpUnlink = async (_sftp: unknown, normalizedPath: string) => {
-        removedPaths.push(normalizedPath);
-      };
-      backend.sftpRmdir = async (_sftp: unknown, normalizedPath: string) => {
-        removedDirs.push(normalizedPath);
-      };
-
-      await backend.cleanupWindowsPromptMarker(session);
+      await session.sidecar.release();
 
       assertEqual(
         removedPaths[0],
@@ -3144,17 +3253,17 @@ const run = async (): Promise<void> => {
         "cleanup should also try to prune the parent GyShell temp directory when empty",
       );
       assertEqual(
-        session.windowsPromptMarkerPath,
+        session.sidecar.promptMarkerPath,
         undefined,
         "cleanup should clear the marker path from the session",
       );
       assertEqual(
-        session.windowsCommandOutputPath,
+        session.sidecar.commandOutputPath,
         undefined,
         "cleanup should clear the output path from the session",
       );
       assertEqual(
-        session.windowsPromptMarkerState,
+        session.sidecar.promptMarkerState,
         undefined,
         "cleanup should clear cached marker state",
       );
@@ -3166,12 +3275,12 @@ const run = async (): Promise<void> => {
     async () => {
       const backend = new SSHBackend() as any;
       assertEqual(
-        backend.getShellInitRetryIntervalMs("powershell"),
+        backend.shellInitializer.getShellInitRetryIntervalMs("powershell"),
         20000,
         "PowerShell bootstrap should tolerate slow startup before retrying",
       );
       assertEqual(
-        backend.getShellInitRetryIntervalMs("unix"),
+        backend.shellInitializer.getShellInitRetryIntervalMs("unix"),
         8000,
         "unix bootstrap should keep the existing faster retry cadence",
       );
@@ -3182,12 +3291,12 @@ const run = async (): Promise<void> => {
     "PowerShell input revision commits after the interactive SSH write barrier",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
-      session.commandTrackingMode = "windows-powershell-sidecar";
-      session.windowsPromptMarkerPath =
+      const session = createSession({ id: "pty-input-barrier" });
+      session.sidecar.commandTrackingMode = "windows-powershell-sidecar";
+      session.sidecar.promptMarkerPath =
         "C:/Windows/Temp/GyShell/prompt-markers/input-barrier.log";
       let finishInteractiveWrite: ((error?: Error | null) => void) | undefined;
-      session.stream = {
+      session.shell.stream = {
         write: (
           _input: string,
           callback?: (error?: Error | null) => void,
@@ -3196,7 +3305,7 @@ const run = async (): Promise<void> => {
           return false;
         },
       };
-      backend.sessions.set("pty-input-barrier", session);
+      backend.sessions.live.set("pty-input-barrier", session);
       const fileWrites: Array<{ path: string; content: string }> = [];
       backend.writeFile = async (
         _ptyId: string,
@@ -3234,28 +3343,28 @@ const run = async (): Promise<void> => {
     "resize requests before SSH shell stream opens are cached and applied on attach",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
+      const session = createSession({ id: "pty-window-race" });
       const windowCalls: Array<{
         rows: number;
         cols: number;
         height: number;
         width: number;
       }> = [];
-      (backend as any).sessions.set("pty-window-race", session);
+      (backend as any).sessions.live.set("pty-window-race", session);
 
       backend.resize("pty-window-race", 132.9, 43.8);
       assertEqual(
-        session.requestedCols,
+        session.shell.requestedCols,
         132,
         "pending SSH resize should store normalized cols",
       );
       assertEqual(
-        session.requestedRows,
+        session.shell.requestedRows,
         43,
         "pending SSH resize should store normalized rows",
       );
 
-      session.stream = {
+      session.shell.stream = {
         setWindow: (
           rows: number,
           cols: number,
@@ -3265,7 +3374,7 @@ const run = async (): Promise<void> => {
           windowCalls.push({ rows, cols, height, width });
         },
       };
-      backend.applyRequestedWindowSize(session);
+      session.shell.applyRequestedWindowSize();
 
       assertEqual(
         windowCalls.length,
@@ -3289,27 +3398,29 @@ const run = async (): Promise<void> => {
     "client-level disconnect notifies exit callbacks exactly once",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
+      const session = createSession({
+        id: "pty-disconnect-once",
+        client: {
+          endCalls: 0,
+          end() {
+            this.endCalls += 1;
+          },
+          unforwardIn() {},
+        } as any,
+      });
       let exitCount = 0;
       let exitCode: number | undefined;
-      session.client = {
-        endCalls: 0,
-        end() {
-          this.endCalls += 1;
-        },
-        unforwardIn() {},
-      };
-      session.sftp = {
+      session.sftp.channel = {
         end() {},
       };
-      session.exitCallbacks.add((code: number) => {
+      session.events.exitCallbacks.add((code: number) => {
         exitCount += 1;
         exitCode = code;
       });
-      backend.sessions.set("pty-disconnect-once", session);
+      backend.sessions.live.set("pty-disconnect-once", session);
 
-      backend.emitExitOnce("pty-disconnect-once", session, -1);
-      backend.emitExitOnce("pty-disconnect-once", session, 0);
+      backend.shutdown.exitOnce(session, -1);
+      backend.shutdown.exitOnce(session, 0);
 
       assertEqual(
         exitCount,
@@ -3322,7 +3433,7 @@ const run = async (): Promise<void> => {
         "the first observed disconnect code should be preserved",
       );
       assertEqual(
-        backend.sessions.has("pty-disconnect-once"),
+        backend.sessions.live.has("pty-disconnect-once"),
         false,
         "disconnect should remove the dead SSH runtime session",
       );
@@ -3338,40 +3449,50 @@ const run = async (): Promise<void> => {
     "SSH shutdown waits for staged Unix bootstrap cleanup without delaying logical exit",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
+      const session = createSession({
+        id: "unix-cleanup-exit",
+        client: {
+          end: () => (clientEnds += 1),
+          unforwardIn() {},
+        } as any,
+      });
       let settleCleanup!: () => void;
       let cleanupCalls = 0;
       let exitCalls = 0;
       let streamEnds = 0;
       let sftpEnds = 0;
       let clientEnds = 0;
-      session.unixShellBootstrapPath = "/tmp/.gyshell-bootstrap-test.sh";
-      session.stream = { end: () => (streamEnds += 1) };
-      session.sftp = { end: () => (sftpEnds += 1) };
-      session.client = {
-        end: () => (clientEnds += 1),
-        unforwardIn() {},
-      };
-      session.exitCallbacks.add(() => (exitCalls += 1));
-      backend.cleanupUnixShellBootstrap = () => {
+      session.unixBootstrap.remotePath = "/tmp/.gyshell-bootstrap-test.sh";
+      session.shell.stream = { end: () => (streamEnds += 1) };
+      session.sftp.channel = { end: () => (sftpEnds += 1) };
+      session.events.exitCallbacks.add(() => (exitCalls += 1));
+      session.unixBootstrap.release = () => {
         cleanupCalls += 1;
         return new Promise<void>((resolve) => {
           settleCleanup = resolve;
         });
       };
-      backend.sessions.set("unix-cleanup-exit", session);
+      backend.sessions.live.set("unix-cleanup-exit", session);
 
-      backend.emitExitOnce("unix-cleanup-exit", session, -1);
-      backend.emitExitOnce("unix-cleanup-exit", session, 0);
+      backend.shutdown.exitOnce(session, -1);
+      backend.shutdown.exitOnce(session, 0);
 
       assertEqual(exitCalls, 1, "logical exit should still be synchronous");
       assertEqual(
-        backend.sessions.has("unix-cleanup-exit"),
+        backend.sessions.live.has("unix-cleanup-exit"),
         false,
         "logical exit should remove the runtime immediately",
       );
-      assertEqual(streamEnds, 1, "the interactive shell should stop immediately");
-      assertEqual(clientEnds, 0, "SSH must remain open while cleanup is pending");
+      assertEqual(
+        streamEnds,
+        1,
+        "the interactive shell should stop immediately",
+      );
+      assertEqual(
+        clientEnds,
+        0,
+        "SSH must remain open while cleanup is pending",
+      );
       settleCleanup();
       await Promise.resolve();
       await Promise.resolve();
@@ -3386,79 +3507,92 @@ const run = async (): Promise<void> => {
     "SSH shutdown closes once when Unix bootstrap cleanup rejects",
     async () => {
       const backend = new SSHBackend() as any;
-      const session = createSession();
+      const session = createSession({
+        id: "unix-cleanup-reject",
+        client: {
+          end: () => (clientEnds += 1),
+          unforwardIn() {},
+        } as any,
+      });
       let clientEnds = 0;
-      session.unixShellBootstrapPath = "/tmp/.gyshell-bootstrap-test.sh";
-      session.client = {
-        end: () => (clientEnds += 1),
-        unforwardIn() {},
-      };
-      backend.cleanupUnixShellBootstrap = async () => {
+      session.unixBootstrap.remotePath = "/tmp/.gyshell-bootstrap-test.sh";
+      session.unixBootstrap.release = async () => {
         throw new Error("simulated cleanup failure");
       };
-      backend.sessions.set("unix-cleanup-reject", session);
+      backend.sessions.live.set("unix-cleanup-reject", session);
 
       backend.kill("unix-cleanup-reject");
-      backend.emitExitOnce("unix-cleanup-reject", session, -1);
+      backend.shutdown.exitOnce(session, -1);
       await Promise.resolve();
       await Promise.resolve();
 
       assertEqual(
-        backend.sessions.has("unix-cleanup-reject"),
+        backend.sessions.live.has("unix-cleanup-reject"),
         false,
         "kill should remove the runtime immediately",
       );
-      assertEqual(clientEnds, 1, "cleanup rejection should still close SSH once");
+      assertEqual(
+        clientEnds,
+        1,
+        "cleanup rejection should still close SSH once",
+      );
     },
   );
 
-  await runCase(
-    "SSH shutdown cleanup has a bounded grace period",
-    () => {
-      const backend = new SSHBackend() as any;
-      const session = createSession();
-      const originalSetTimeout = globalThis.setTimeout;
-      const originalClearTimeout = globalThis.clearTimeout;
-      let deadline: (() => void) | undefined;
-      let clientEnds = 0;
-      session.unixShellBootstrapPath = "/tmp/.gyshell-bootstrap-test.sh";
-      session.client = {
+  await runCase("SSH shutdown cleanup has a bounded grace period", () => {
+    const backend = new SSHBackend() as any;
+    const session = createSession({
+      id: "unix-cleanup-timeout",
+      client: {
         end: () => (clientEnds += 1),
         unforwardIn() {},
-      };
-      backend.cleanupUnixShellBootstrap = () => new Promise<void>(() => {});
-      (globalThis as any).setTimeout = (callback: () => void) => {
-        deadline = callback;
-        return { fake: true } as any;
-      };
-      (globalThis as any).clearTimeout = () => {};
+      } as any,
+    });
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    let deadline: (() => void) | undefined;
+    let clientEnds = 0;
+    session.unixBootstrap.remotePath = "/tmp/.gyshell-bootstrap-test.sh";
+    session.unixBootstrap.release = () => new Promise<void>(() => {});
+    (globalThis as any).setTimeout = (callback: () => void) => {
+      deadline = callback;
+      return { fake: true } as any;
+    };
+    (globalThis as any).clearTimeout = () => {};
 
-      try {
-        backend.sessions.set("unix-cleanup-timeout", session);
-        backend.kill("unix-cleanup-timeout");
-        assertEqual(clientEnds, 0, "cleanup grace should not close SSH early");
-        assertCondition(deadline, "cleanup shutdown should install a deadline");
-        deadline?.();
-        assertEqual(clientEnds, 1, "cleanup deadline should close SSH exactly once");
-      } finally {
-        globalThis.setTimeout = originalSetTimeout;
-        globalThis.clearTimeout = originalClearTimeout;
-      }
-    },
-  );
+    try {
+      backend.sessions.live.set("unix-cleanup-timeout", session);
+      backend.kill("unix-cleanup-timeout");
+      assertEqual(clientEnds, 0, "cleanup grace should not close SSH early");
+      assertCondition(deadline, "cleanup shutdown should install a deadline");
+      deadline?.();
+      assertEqual(
+        clientEnds,
+        1,
+        "cleanup deadline should close SSH exactly once",
+      );
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
+    }
+  });
 
   await runCase(
     "a delayed old SSH close cannot delete a replacement runtime with the same public id",
     async () => {
       const backend = new SSHBackend() as any;
-      const oldSession = createSession();
-      const replacementSession = createSession();
-      oldSession.client = { end() {}, unforwardIn() {} };
-      replacementSession.client = { end() {}, unforwardIn() {} };
-      backend.cleanupWindowsPromptMarker = async () => {};
-      backend.sessions.set("stable-pty-id", replacementSession);
+      const oldSession = createSession({
+        id: "stable-pty-id",
+        client: { end() {}, unforwardIn() {} } as any,
+      });
+      const replacementSession = createSession({
+        id: "stable-pty-id",
+        client: { end() {}, unforwardIn() {} } as any,
+      });
+      oldSession.sidecar.release = async () => {};
+      backend.sessions.live.set("stable-pty-id", replacementSession);
 
-      backend.emitExitOnce("stable-pty-id", oldSession, -1);
+      backend.shutdown.exitOnce(oldSession, -1);
 
       assertEqual(
         backend.sessions.get("stable-pty-id"),
@@ -3472,8 +3606,8 @@ const run = async (): Promise<void> => {
     "getSystemInfo schedules a backend retry when remote os is not ready yet",
     async () => {
       const backend = new SSHBackend();
-      const session = createSession();
-      (backend as any).sessions.set("pty-a", session);
+      const session = createSession({ id: "pty-a" });
+      (backend as any).sessions.live.set("pty-a", session);
       const originalSetTimeout = globalThis.setTimeout;
       const originalClearTimeout = globalThis.clearTimeout;
       const scheduled: Array<() => void> = [];
@@ -3486,8 +3620,8 @@ const run = async (): Promise<void> => {
 
       let remoteOs: "windows" | undefined;
       let execCallCount = 0;
-      (backend as any).waitForRemoteOs = async () => remoteOs;
-      (backend as any).execCollect = async () => {
+      (backend as any).systemInfo.waitForRemoteOs = async () => remoteOs;
+      session.exec = async () => {
         execCallCount += 1;
         return {
           stdout: JSON.stringify({
@@ -3508,7 +3642,7 @@ const run = async (): Promise<void> => {
           "system info should stay undefined while remote os is unresolved",
         );
         assertEqual(
-          session.systemInfo,
+          session.systemInfo.value,
           undefined,
           "unresolved system info should not be cached",
         );
@@ -3529,7 +3663,7 @@ const run = async (): Promise<void> => {
           "scheduled retry should probe system info without more terminal output",
         );
         assertEqual(
-          session.systemInfo?.hostname,
+          session.systemInfo.value?.hostname,
           "QUIET-HOST",
           "scheduled retry should eventually populate system info",
         );
@@ -3544,13 +3678,13 @@ const run = async (): Promise<void> => {
     "getSystemInfo retries after a temporary windows collection failure",
     async () => {
       const backend = new SSHBackend();
-      const session = createSession();
+      const session = createSession({ id: "pty-b" });
       session.initializationState = "ready";
-      session.remoteOs = "windows";
-      (backend as any).sessions.set("pty-b", session);
+      session.remote.remoteOs = "windows";
+      (backend as any).sessions.live.set("pty-b", session);
 
       let callCount = 0;
-      (backend as any).execCollect = async () => {
+      session.exec = async () => {
         callCount += 1;
         if (callCount === 1) {
           throw new Error("temporary failure");
@@ -3583,7 +3717,7 @@ const run = async (): Promise<void> => {
         "retried collection should parse hostname",
       );
       assertEqual(
-        session.systemInfo?.hostname,
+        session.systemInfo.value?.hostname,
         "TUOTUO-SERVER",
         "successful retry should populate the cache",
       );
@@ -3608,17 +3742,19 @@ const run = async (): Promise<void> => {
       const backend = new SSHBackend();
       const stream = new FakeStream();
       let observedCommand = "";
-      const session = createSession();
-      session.client = {
-        exec: (
-          command: string,
-          callback: (err: Error | null, stream: FakeStream) => void,
-        ) => {
-          observedCommand = command;
-          callback(null, stream);
-        },
-      };
-      (backend as any).sessions.set("pty-c", session);
+      const session = createSession({
+        id: "pty-c",
+        client: {
+          exec: (
+            command: string,
+            callback: (err: Error | null, stream: FakeStream) => void,
+          ) => {
+            observedCommand = command;
+            callback(null, stream);
+          },
+        } as any,
+      });
+      (backend as any).sessions.live.set("pty-c", session);
 
       const result = await backend.execOnSession(
         "pty-c",

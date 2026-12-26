@@ -1,19 +1,6 @@
-import { DEFAULT_MODEL_MAX_TOKENS, modelImageInputSupport, type ModelImageInputSource } from '@gyshell/shared'
-import type { BackendSettings } from '../../../types'
+import { modelImageInputSupport, type ModelImageInputSource } from '@gyshell/shared'
 import { resolveBuiltInToolCapabilityName } from '../tool_capabilities'
 import { BUILTIN_TOOL_INFO } from '../builtInToolMetadata'
-
-export function getMaxTokensForModel(modelName: string, settings: BackendSettings | null): number {
-  if (!settings || !modelName || modelName === 'unknown') return DEFAULT_MODEL_MAX_TOKENS
-
-  const modelItem = settings.models.items.find((m) => m.model === modelName)
-  if (typeof modelItem?.maxTokens === 'number') return modelItem.maxTokens
-
-  const modelItemByName = settings.models.items.find((m) => m.name === modelName)
-  if (typeof modelItemByName?.maxTokens === 'number') return modelItemByName.maxTokens
-
-  return DEFAULT_MODEL_MAX_TOKENS
-}
 
 /**
  * read_file image support of the models a profile binds: images are offered only when no bound model refuses them

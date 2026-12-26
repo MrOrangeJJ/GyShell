@@ -119,7 +119,7 @@ const createStack = (options: { debugMode: boolean; withUi?: boolean }): Stack =
     uiHistory,
     chatHistory,
   );
-  (agent as any).settings = { memory: { enabled: false }, debugMode: options.debugMode };
+  (agent as any).core.settings.current = { memory: { enabled: false }, debugMode: options.debugMode };
   const sessionId = `export-session-${counter}`;
   store.saveChatSession({
     id: sessionId,
@@ -285,9 +285,9 @@ const run = async (): Promise<void> => {
   await runCase("every export site builds through AgentService_v2.exportHistory", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const sites: Array<[string, string, string, string]> = [
-      [path.resolve(here, "../../runtimes/gybackend/startGyBackend.ts"), "exportHistory: async", "getAllChatHistory", "gybackend bridge"],
-      [path.resolve(here, "../../../../electron/src/main/startElectronMain.ts"), "exportHistory: async", "getAllChatHistory", "Electron bridge"],
-      [path.resolve(here, "../../../../electron/src/gateway/ElectronGatewayIpcAdapter.ts"), '"agent:exportHistory"', "ipcMain.handle(", "save dialog"],
+      // the one bridge of both runtimes (gybackend and the desktop app)
+      [path.resolve(here, "../Gateway/webSocketBridges.ts"), "exportHistory: async", "getAllChatHistory", "WebSocket bridge"],
+      [path.resolve(here, "../../../../electron/src/gateway/ipcHandlers/agentIpcHandlers.ts"), '"agent:exportHistory"', "\n    },", "window handler"],
     ];
     for (const [file, startMarker, endMarker, label] of sites) {
       const source = fs.readFileSync(file, "utf8");
@@ -301,7 +301,12 @@ const run = async (): Promise<void> => {
       for (const forbidden of ["frontendMessages", "getSession(", "toReadableMarkdown(", "exportChatSession(", "writeFile"]) {
         assert.equal(handler.includes(forbidden), false, `${label}: no ${forbidden}`);
       }
-      if (label === "save dialog") assert.ok(handler.includes("writePrivateFileAtomic("), "the save dialog writes privately");
+      if (label === "window handler") assert.ok(handler.includes("saveConversationExport(exported)"), "a window's export goes to the save dialog");
+    }
+    const saveDialog = fs.readFileSync(path.resolve(here, "../../../../electron/src/gateway/ipcHandlers/conversationExport.ts"), "utf8");
+    assert.ok(saveDialog.includes("writePrivateFileAtomic("), "the save dialog writes privately");
+    for (const forbidden of ["frontendMessages", "getSession(", "toReadableMarkdown(", "exportChatSession(", "writeFile"]) {
+      assert.equal(saveDialog.includes(forbidden), false, `save dialog: no ${forbidden}`);
     }
   });
 };

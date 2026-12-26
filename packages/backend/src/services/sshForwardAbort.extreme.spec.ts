@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import * as net from "node:net";
 import { PortForwardType, type SSHConnectionConfig } from "../types";
-import { SSHBackend } from "./SSHBackend";
+import { listenForwardServer, SshPortForwards } from "./ssh/SshPortForwards";
 
 type ForwardCallback = (error?: Error, stream?: LateForwardStream) => void;
 
@@ -36,16 +36,6 @@ class LateForwardStream extends EventEmitter {
     return this;
   }
 }
-
-const createForwardSession = (client: PendingForwardClient) =>
-  ({
-    client,
-    dataCallbacks: new Set(),
-    exitCallbacks: new Set(),
-    forwardServers: [],
-    remoteForwards: [],
-    remoteForwardHandlerInstalled: false,
-  }) as any;
 
 const createForwardConfig = (
   type: PortForwardType.Local | PortForwardType.Dynamic,
@@ -127,16 +117,14 @@ const runCase = async (
 await runCase(
   "fatal cancellation closes a Dynamic SOCKS socket stalled in handshake",
   async () => {
-    const backend = new SSHBackend() as any;
     const client = new PendingForwardClient();
-    const instance = createForwardSession(client);
+    const portForwards = new SshPortForwards(client as any) as any;
     const controller = new AbortController();
-    await backend.setupPortForwards(
-      instance,
-      createForwardConfig(PortForwardType.Dynamic),
+    await portForwards.open(
+      createForwardConfig(PortForwardType.Dynamic).tunnels,
       controller.signal,
     );
-    const server = instance.forwardServers[0] as net.Server;
+    const server = portForwards.forwardServers[0] as net.Server;
 
     try {
       const socket = await connectToServer(server);
@@ -154,16 +142,14 @@ await runCase(
 await runCase(
   "fatal cancellation closes a Local forward and rejects its late SSH channel",
   async () => {
-    const backend = new SSHBackend() as any;
     const client = new PendingForwardClient();
-    const instance = createForwardSession(client);
+    const portForwards = new SshPortForwards(client as any) as any;
     const controller = new AbortController();
-    await backend.setupPortForwards(
-      instance,
-      createForwardConfig(PortForwardType.Local),
+    await portForwards.open(
+      createForwardConfig(PortForwardType.Local).tunnels,
       controller.signal,
     );
-    const server = instance.forwardServers[0] as net.Server;
+    const server = portForwards.forwardServers[0] as net.Server;
 
     try {
       const socket = await connectToServer(server);
@@ -184,16 +170,14 @@ await runCase(
 await runCase(
   "Dynamic SOCKS rechecks cancellation after an asynchronous forwardOut",
   async () => {
-    const backend = new SSHBackend() as any;
     const client = new PendingForwardClient();
-    const instance = createForwardSession(client);
+    const portForwards = new SshPortForwards(client as any) as any;
     const controller = new AbortController();
-    await backend.setupPortForwards(
-      instance,
-      createForwardConfig(PortForwardType.Dynamic),
+    await portForwards.open(
+      createForwardConfig(PortForwardType.Dynamic).tunnels,
       controller.signal,
     );
-    const server = instance.forwardServers[0] as net.Server;
+    const server = portForwards.forwardServers[0] as net.Server;
 
     try {
       const socket = await connectToServer(server);
@@ -229,15 +213,14 @@ await runCase(
       }
     }
 
-    const backend = new SSHBackend() as any;
     const server = new FakeServer();
     const controller = new AbortController();
     const originalConsoleError = console.error;
     const logged: unknown[][] = [];
     console.error = (...args: unknown[]) => logged.push(args);
     try {
-      await backend.listenForwardServer(
-        server,
+      await listenForwardServer(
+        server as any,
         "127.0.0.1",
         0,
         controller.signal,

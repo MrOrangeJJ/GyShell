@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { AgentService_v2 } from './AgentService_v2'
+import { ChatSessionCatalog } from './agent/sessions/chatSessionCatalog'
 import { HistorySqliteStore } from './history/HistorySqliteStore'
 import { buildUiSessionSummary } from './history/uiHistoryHelpers'
 import { UIHistoryService } from './UIHistoryService'
@@ -225,10 +225,10 @@ runCase('the stored chat list orders chats by their activity', () => {
     { id: 'busy-agent', title: 'Busy chat', updatedAt: 100, messagesCount: 9, lastMessagePreview: 'tool output', uiRevision: 1 },
     { id: 'recent-user', title: 'Recent chat', updatedAt: 700, messagesCount: 2, lastMessagePreview: 'question', uiRevision: 1 },
   ]
-  const list = AgentService_v2.prototype.getAllChatHistory.call({
-    listStoredChatSessionSummaries: () => stored,
+  const list = new ChatSessionCatalog({
+    chatHistoryService: { getAllSessionSummaries: () => stored },
     uiHistoryService: { getAllSessionSummaries: () => summaries },
-  } as any) as Array<{ id: string; updatedAt: number; title: string }>
+  } as any).getAllChatHistory() as Array<{ id: string; updatedAt: number; title: string }>
 
   assertDeepEqual(
     list.map((entry) => [entry.id, entry.updatedAt]),
@@ -246,18 +246,17 @@ runCase('renaming a transcript-only chat keeps its place in recency order', () =
   withClock((setNow) => {
     const history = createHistory()
     const transcriptRenames: string[] = []
-    const agent = {
-      deletedSessionIds: new Set<string>(),
+    const sessions = new ChatSessionCatalog({
       uiHistoryService: history,
       chatHistoryService: {
         getSessionSummary: (sessionId: string) =>
           sessionId === 'legacy' ? { id: 'legacy', title: 'Old', updatedAt: 100 } : null,
         renameSession: (sessionId: string) => transcriptRenames.push(sessionId),
       },
-    }
+    } as any)
 
     setNow(10_000)
-    AgentService_v2.prototype.renameChatSession.call(agent as any, 'legacy', 'Renamed legacy')
+    sessions.renameChatSession('legacy', 'Renamed legacy')
     assertDeepEqual(transcriptRenames, ['legacy'], 'the transcript is renamed too')
     assertEqual(
       updatedAtOf(history, 'legacy'),
@@ -270,7 +269,7 @@ runCase('renaming a transcript-only chat keeps its place in recency order', () =
       'the rename is stored'
     )
 
-    AgentService_v2.prototype.renameChatSession.call(agent as any, 'brand-new', 'Named first')
+    sessions.renameChatSession('brand-new', 'Named first')
     assertEqual(
       updatedAtOf(history, 'brand-new'),
       10_000,

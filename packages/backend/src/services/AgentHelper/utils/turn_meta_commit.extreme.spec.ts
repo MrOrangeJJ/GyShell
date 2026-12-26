@@ -186,7 +186,7 @@ const createHarness = (opts: {
   });
   const gate = binding.gate;
   const completed: TurnResult[] = [];
-  (agent as any).sessionModelBindings.set(sessionId, {
+  (agent as any).core.modelBindings.bindings.set(sessionId, {
     ...binding,
     gate: {
       roles: gate.roles,
@@ -216,7 +216,7 @@ const createHarness = (opts: {
     completed,
     realGate: gate,
     runNode: async (nodeOpts = {}) =>
-      await (agent as any).createModelRequestNode().invoke(
+      await (agent as any).core.nodes.model_request.invoke(
         {
           sessionId,
           physicalRunId: `${sessionId}-run`,

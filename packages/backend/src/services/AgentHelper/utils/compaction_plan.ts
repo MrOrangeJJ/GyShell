@@ -23,7 +23,7 @@ const COMPACTION_KEEP_RECENT_TOKENS = 60_000;
 const COMPACTION_KEEP_RECENT_USABLE_RATIO = 0.5;
 // Space held back for the generated summary when checking whether a cut fits.
 const COMPACTION_SUMMARY_RESERVE_USABLE_RATIO = 0.25;
-// Longest deterministic fallback summary (AgentService_v2.buildDeterministicFallbackSummary clips to it); the summary
+// Longest deterministic fallback summary (agent/compaction/fallbackSummary.ts clips to it); the summary
 // reserve is its token estimate, capped by the ratio above.
 export const FALLBACK_COMPACTION_SUMMARY_MAX_CHARS = 60_000;
 
@@ -90,7 +90,7 @@ function resolveCompactionKeepRecentTokens(
   );
 }
 
-/** Replayed native reasoning of `messages`: the estimates of AgentService_v2.estimateReplayTokens, by persisted id. */
+/** Replayed native reasoning of `messages`: the estimates of NativeReplay.estimateReplayTokens, by persisted id. */
 function sumReplayTokens(
   messages: readonly BaseMessage[],
   replayTokens: ReadonlyMap<string, number>,
@@ -104,7 +104,7 @@ function sumReplayTokens(
   return total;
 }
 
-/** A request the provider rejected for its length, by the estimate (AgentService_v2.tryCompactHistory). */
+/** A request the provider rejected for its length, by the estimate (HistoryCompactor.planCompaction). */
 export interface ReplayRejection {
   /** its content and tools: the request without the reasoning it sent back */
   otherTokens: number;
@@ -273,7 +273,7 @@ export function isCompactionPlanWithinBudget(
     Math.ceil(FALLBACK_COMPACTION_SUMMARY_MAX_CHARS / 4),
     Math.floor(usableTokens * COMPACTION_SUMMARY_RESERVE_USABLE_RATIO),
   );
-  // the summary carries the latest memory message across the cut (AgentService_v2.buildCompactionCandidate), so the
+  // the summary carries the latest memory message across the cut (buildCompactionCandidate), so the
   // retained tail counts it next to the system prompt
   const memoryCarry = globalMemoryCarryForCompaction(messages, cutIndex, () => "");
   const retained = [

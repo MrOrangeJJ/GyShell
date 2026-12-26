@@ -6,6 +6,7 @@ import {
   CONTINUE_INSTRUCTION_TAG,
   createBaseSystemPromptText,
 } from "../AgentHelper/prompts";
+import { markEphemeral } from "../AgentHelper/utils/common";
 import {
   buildExecCommandNowaitCompletedInsertion,
   buildFileTransferFinishedInsertion,
@@ -322,7 +323,7 @@ const run = async (): Promise<void> => {
         tool_calls: [reconnectCall, editCall, stdinCall],
       });
 
-      const node = (agent as any).createBatchToolcallExecutorNode();
+      const node = (agent as any).core.nodes.batch_toolcall_executor;
       const result = await node.invoke({
         sessionId: "session-reconnect-boundary",
         messages: [assistantMessage],
@@ -368,7 +369,7 @@ const run = async (): Promise<void> => {
     async () => {
       for (const toolName of ["create_terminal_tab", "close_terminal_tab"]) {
         const agent = createAgentService();
-        (agent as any).builtInToolEnabled[toolName] = true;
+        (agent as any).core.settings.builtInToolEnabled[toolName] = true;
         const lifecycleCall = {
           id: `call-${toolName}`,
           name: toolName,
@@ -387,7 +388,7 @@ const run = async (): Promise<void> => {
           tool_calls: [lifecycleCall, laterCall],
         });
 
-        const node = (agent as any).createBatchToolcallExecutorNode();
+        const node = (agent as any).core.nodes.batch_toolcall_executor;
         const result = await node.invoke({
           sessionId: `session-${toolName}-boundary`,
           messages: [assistantMessage],
@@ -433,10 +434,10 @@ const run = async (): Promise<void> => {
         },
       });
       agent.setEventPublisher(() => {});
-      (agent as any).getSessionModelBinding = () => ({});
+      (agent as any).core.modelBindings.getSessionModelBinding = () => ({});
 
       assertEqual(
-        (agent as any).routeModelOutput({
+        (agent as any).core.routing.routeModelOutput({
           pendingToolCalls: [
             {
               id: "call-disabled-create-terminal",
@@ -449,7 +450,7 @@ const run = async (): Promise<void> => {
         "disabled terminal mutation should route through the rejection node",
       );
 
-      const node = (agent as any).createToolsNode();
+      const node = (agent as any).core.nodes.tools;
       const result = await node.invoke({
         sessionId: "session-disabled-terminal-mutation",
         messages: [],
@@ -522,7 +523,7 @@ const run = async (): Promise<void> => {
       const events: any[] = [];
       let actionModelCalls = 0;
       agent.setEventPublisher((_sessionId, event) => events.push(event));
-      (agent as any).sessionModelBindings.set("session-write-stdin-precheck", createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set("session-write-stdin-precheck", createFakeSessionModelBinding({
         actionModel: {
           async invoke() {
             actionModelCalls += 1;
@@ -536,7 +537,7 @@ const run = async (): Promise<void> => {
         name: "write_stdin",
         args: { terminalId: terminal.id, sequence: ["ETX"] },
       };
-      const node = (agent as any).createToolsNode();
+      const node = (agent as any).core.nodes.tools;
       const result = await node.invoke({
         sessionId: "session-write-stdin-precheck",
         writeStdinActionModelEnabled: true,
@@ -841,7 +842,7 @@ const run = async (): Promise<void> => {
       _gyshellQueuedInsertion: true,
     };
     const ephemeralMessage = new HumanMessage("<test>ephemeral</test>");
-    (agent as any).helpers.markEphemeral(ephemeralMessage);
+    markEphemeral(ephemeralMessage);
     (ephemeralMessage as any).additional_kwargs = {
       ...(ephemeralMessage as any).additional_kwargs,
       _gyshellMessageId: "ephemeral-message-id",
@@ -854,7 +855,7 @@ const run = async (): Promise<void> => {
       lastCheckpointOffset: 0,
     };
 
-    (agent as any).updateSessionFromMessages(session, [
+    (agent as any).core.transcript.updateSessionFromMessages(session, [
       queuedMessage,
       ephemeralMessage,
     ]);
@@ -901,17 +902,17 @@ const run = async (): Promise<void> => {
           },
         ],
       );
-      (agent as any).activeAgentRunIdsBySession.set(
+      (agent as any).core.runs.agentRunIdBySession.set(
         "session-guard",
         "agent-run-1",
       );
-      (agent as any).getThinkingModelDecision = async () => {
+      (agent as any).core.decisions.getThinkingModelDecision = async () => {
         throw new Error(
           "Task finish guard should not run when unfinished task guard fires",
         );
       };
 
-      const node = (agent as any).createTaskCompletionGuardNode();
+      const node = (agent as any).core.nodes.task_completion_guard;
       const result = await node.invoke({
         sessionId: "session-guard",
         messages: [
@@ -955,19 +956,19 @@ const run = async (): Promise<void> => {
     async () => {
       const agent = createAgentService();
       agent.setEventPublisher(() => {});
-      (agent as any).activeAgentRunIdsBySession.set(
+      (agent as any).core.runs.agentRunIdBySession.set(
         "session-task-guard",
         "agent-run-1",
       );
       let decisionCall = 0;
-      (agent as any).getThinkingModelDecision = async () => {
+      (agent as any).core.decisions.getThinkingModelDecision = async () => {
         decisionCall += 1;
         return decisionCall === 1
           ? { is_fully_completed: false, reason: "missing verification" }
           : { continue_instruction: "Verify the command output." };
       };
 
-      const node = (agent as any).createTaskCompletionGuardNode();
+      const node = (agent as any).core.nodes.task_completion_guard;
       const result = await node.invoke({
         sessionId: "session-task-guard",
         messages: [
@@ -1424,7 +1425,7 @@ const run = async (): Promise<void> => {
       const agent = createAgentService();
       const events: any[] = [];
       agent.setEventPublisher((_sessionId, event) => events.push(event));
-      (agent as any).activeAgentRunIdsBySession.set(
+      (agent as any).core.runs.agentRunIdBySession.set(
         "session-final-drain",
         "agent-run-final-drain",
       );
@@ -1443,7 +1444,7 @@ const run = async (): Promise<void> => {
           : [],
       );
 
-      const node = (agent as any).createFinalOutputNode();
+      const node = (agent as any).core.nodes.final_output;
       const result = await node.invoke({
         sessionId: "session-final-drain",
         taskFinishGuardEnabled: false,
@@ -1476,7 +1477,7 @@ const run = async (): Promise<void> => {
         "final-output queued insertion should retain its ack marker",
       );
       assertEqual(
-        (agent as any).routeFinalOutput(result),
+        (agent as any).core.routing.routeFinalOutput(result),
         "token_pruner_runtime",
         "final output should route back to the model request pipeline after draining",
       );
@@ -1543,10 +1544,10 @@ const run = async (): Promise<void> => {
       const agent = createAgentService();
       const events: any[] = [];
       agent.setEventPublisher((_sessionId, event) => events.push(event));
-      (agent as any).sessionModelBindings.set("session-wait-interrupt", createFakeSessionModelBinding({
+      (agent as any).core.modelBindings.bindings.set("session-wait-interrupt", createFakeSessionModelBinding({
         actionModel: null,
       }));
-      (agent as any).activeAgentRunIdsBySession.set(
+      (agent as any).core.runs.agentRunIdBySession.set(
         "session-wait-interrupt",
         "agent-run-wait-interrupt",
       );
@@ -1562,7 +1563,7 @@ const run = async (): Promise<void> => {
         name: "read_terminal_tab",
         args: { terminalId: "Local" },
       };
-      const node = (agent as any).createToolsNode();
+      const node = (agent as any).core.nodes.tools;
       const result = await node.invoke({
         sessionId: "session-wait-interrupt",
         messages: [
@@ -1620,7 +1621,7 @@ const run = async (): Promise<void> => {
         "interrupted wait should explicitly mark the trailing call as not executed",
       );
       assertEqual(
-        (agent as any).routeAfterToolCall(result),
+        (agent as any).core.routing.routeAfterToolCall(result),
         "token_pruner_runtime",
         "interrupted wait should route directly back to the model request pipeline",
       );

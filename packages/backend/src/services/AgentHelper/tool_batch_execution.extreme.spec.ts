@@ -11,6 +11,8 @@ import {
   mapStoredMessagesToChatMessages
 } from '@langchain/core/messages'
 import { AgentService_v2 } from '../AgentService_v2'
+import { buildAbortedModelStreamMessages } from '../agent/graph/nodes/interruptedModelStream'
+import { buildActionModelHistoryBeforeActiveToolBatch } from '../agent/tools/actionModelHistory'
 import { ChatHistoryService } from '../ChatHistoryService'
 import { HistorySqliteStore } from '../history/HistorySqliteStore'
 import { toolImplementations } from './tools'
@@ -219,12 +221,12 @@ await runCase(
       { id: 'error', name: 'mcp_error', args: {} }
     ]
     const source = new AIMessage({ content: '', tool_calls: toolCalls })
-    const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+    const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
       sessionId: 'parallel-mcp',
       messages: [source]
     })
 
-    const result = await (agent as any).createParallelToolsNode().invoke({
+    const result = await (agent as any).core.nodes.parallel_tools.invoke({
       ...batch,
       pendingToolSupplementMessages: []
     })
@@ -248,11 +250,11 @@ await runCase('valid opaque call ids match source and result byte-for-byte', asy
     content: '',
     tool_calls: [{ id: ' call-with-spaces ', name: 'mcp_lookup', args: {} }]
   })
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'opaque-id',
     messages: [source]
   })
-  const result = await (agent as any).createMcpToolsNode().invoke(batch)
+  const result = await (agent as any).core.nodes.mcp_tools.invoke(batch)
 
   assert.equal(source.tool_calls?.[0].id, ' call-with-spaces ')
   assert.equal(batch.pendingToolCalls[0].id, ' call-with-spaces ')
@@ -276,13 +278,13 @@ await runCase('runtime disable and MCP annotation drift break a parallel wave be
       { id: 'lookup', name: 'mcp_lookup', args: {} }
     ]
   })
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'runtime-drift',
     messages: [source]
   })
   mcpReadOnly = false
   const result = await (agent as any)
-    .createParallelToolsNode()
+    .core.nodes.parallel_tools
     .invoke({ ...batch, pendingToolSupplementMessages: [] })
 
   assert.equal(result.messages.length, 1)
@@ -293,14 +295,14 @@ await runCase('runtime disable and MCP annotation drift break a parallel wave be
     true
   )
 
-  ;(agent as any).builtInToolEnabled.read_file = false
-  assert.equal((agent as any).routeAfterToolCall(result), 'tools')
+  ;(agent as any).core.settings.builtInToolEnabled.read_file = false
+  assert.equal((agent as any).core.routing.routeAfterToolCall(result), 'tools')
   assert.equal(result.pendingToolCalls[0]._gyshellExecution.mode, 'not_executed')
 })
 
 await runCase('any rejected parallel command has an unknown non-retryable outcome', async () => {
   const agent = createAgent()
-  ;(agent as any).createToolBatchPlanningEnvironment = () => ({
+  ;(agent as any).core.planning.createToolBatchPlanningEnvironment = () => ({
     isToolEnabled: () => true,
     isMcpTool: () => false,
     isMcpToolReadOnly: () => false,
@@ -308,7 +310,7 @@ await runCase('any rejected parallel command has an unknown non-retryable outcom
     resolveMachineId: (reference: string) => `machine-${reference}`,
     createParallelGroupId: () => 'parallel'
   })
-  ;(agent as any).getSingleToolNode = () => ({
+  ;(agent as any).core.toolNodes.getSingleToolNode = () => ({
     invoke: async () => {
       throw new Error('post-dispatch adapter failure')
     }
@@ -323,7 +325,7 @@ await runCase('any rejected parallel command has an unknown non-retryable outcom
       parallelGroupId: 'parallel'
     }
   }))
-  const result = await (agent as any).createParallelToolsNode().invoke({
+  const result = await (agent as any).core.nodes.parallel_tools.invoke({
     sessionId: 'command-rejection',
     messages: [new AIMessage({ content: '', tool_calls: calls })],
     pendingToolCalls: calls,
@@ -372,11 +374,11 @@ await runCase('a wait command switched to background defers its same-terminal ta
         }
       ]
     })
-    const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+    const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
       sessionId: 'runtime-background-boundary',
       messages: [source]
     })
-    const result = await (agent as any).createCommandToolsNode().invoke({
+    const result = await (agent as any).core.nodes.command_tools.invoke({
       ...batch,
       execCommandActionModelEnabled: false
     })
@@ -428,11 +430,11 @@ await runCase('a terminal exit during wait defers its same-terminal tail', async
         }
       ]
     })
-    const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+    const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
       sessionId: 'runtime-terminal-exit-boundary',
       messages: [source]
     })
-    const result = await (agent as any).createCommandToolsNode().invoke({
+    const result = await (agent as any).core.nodes.command_tools.invoke({
       ...batch,
       execCommandActionModelEnabled: false
     })
@@ -521,13 +523,13 @@ await runCase('a parallel command switched to background defers its parent-batch
         }
       ]
     })
-    const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+    const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
       sessionId: 'parallel-runtime-boundary',
       messages: [source]
     })
     assert.equal(batch.pendingToolCalls[2]._gyshellExecution.mode, 'execute')
 
-    const result = await (agent as any).createParallelToolsNode().invoke({
+    const result = await (agent as any).core.nodes.parallel_tools.invoke({
       ...batch,
       execCommandActionModelEnabled: false,
       pendingToolSupplementMessages: []
@@ -574,11 +576,11 @@ await runCase('an existing active terminal task defers the preserved mutation ta
         }
       ]
     })
-    const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+    const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
       sessionId: 'existing-active-task',
       messages: [source]
     })
-    const result = await (agent as any).createCommandToolsNode().invoke({
+    const result = await (agent as any).core.nodes.command_tools.invoke({
       ...batch,
       execCommandActionModelEnabled: false
     })
@@ -597,12 +599,12 @@ await runCase('a malformed blank-name call is preserved and explicitly completed
     content: '',
     tool_calls: [{ id: 'blank-name', name: '', args: {} }]
   })
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'blank-name',
     messages: [source]
   })
-  assert.equal((agent as any).routeModelOutput(batch), 'tools')
-  const result = await (agent as any).createToolsNode().invoke(batch)
+  assert.equal((agent as any).core.routing.routeModelOutput(batch), 'tools')
+  const result = await (agent as any).core.nodes.tools.invoke(batch)
 
   assert.equal(source.tool_calls?.[0].id, 'blank-name')
   assert.equal(source.tool_calls?.[0].name, 'gyshell_invalid_tool_call')
@@ -625,7 +627,7 @@ await runCase('invalid streamed calls retain their IDs and receive explicit erro
       }
     ]
   } as any)
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'invalid-stream-call',
     messages: [source]
   })
@@ -637,7 +639,7 @@ await runCase('invalid streamed calls retain their IDs and receive explicit erro
   assert.equal(batch.pendingToolCalls[0]._gyshellExecution.mode, 'not_executed')
   assert.equal(batch.pendingToolCalls[0]._gyshellExecution.outcomeStatus, 'error')
 
-  const result = await (agent as any).createToolsNode().invoke(batch)
+  const result = await (agent as any).core.nodes.tools.invoke(batch)
   const toolMessage = result.messages[1] as ToolMessage
   assert.equal(toolMessage.tool_call_id, 'invalid-stream-call')
   assert.deepEqual(JSON.parse(String(toolMessage.content)), {
@@ -648,7 +650,6 @@ await runCase('invalid streamed calls retain their IDs and receive explicit erro
 })
 
 await runCase('stop during a multi-call stream preserves every call and cancelled result', async () => {
-  const agent = createAgent()
   const rawChunks = [
     {
       choices: [
@@ -724,7 +725,7 @@ await runCase('stop during a multi-call stream preserves every call and cancelle
   }
   assert.equal(terminalType, 'cancelled')
   assert.equal(partial?.partialText, 'partial assistant text')
-  const messages = (agent as any).buildAbortedModelStreamMessages({
+  const messages: any[] = buildAbortedModelStreamMessages({
     assistant: partial?.message ?? null,
     partialText: partial?.partialText ?? '',
     messageId: 'stopped-assistant'
@@ -776,14 +777,14 @@ await runCase('default-disabled lifecycle tools retain their call id and structu
       }
     ]
   })
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'default-disabled-lifecycle',
     messages: [source]
   })
 
   assert.equal(batch.pendingToolCalls[0]._gyshellExecution.mode, 'not_executed')
-  assert.equal((agent as any).routeModelOutput(batch), 'tools')
-  const result = await (agent as any).createToolsNode().invoke(batch)
+  assert.equal((agent as any).core.routing.routeModelOutput(batch), 'tools')
+  const result = await (agent as any).core.nodes.tools.invoke(batch)
   const toolMessage = result.messages[1] as ToolMessage
   assert.equal(toolMessage.tool_call_id, 'default-disabled-create')
   assert.deepEqual(JSON.parse(String(toolMessage.content)), {
@@ -797,7 +798,7 @@ await runCase('default-disabled lifecycle tools retain their call id and structu
 await runCase('a lifecycle tool disabled after planning fails closed with a structured result', async () => {
   const events: any[] = []
   const agent = createAgent({ onEvent: (event) => events.push(event) })
-  ;(agent as any).builtInToolEnabled.close_terminal_tab = true
+  ;(agent as any).core.settings.builtInToolEnabled.close_terminal_tab = true
   const source = new AIMessage({
     content: '',
     tool_calls: [
@@ -808,14 +809,14 @@ await runCase('a lifecycle tool disabled after planning fails closed with a stru
       }
     ]
   })
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'runtime-disabled-lifecycle',
     messages: [source]
   })
   assert.equal(batch.pendingToolCalls[0]._gyshellExecution.mode, 'execute')
 
-  ;(agent as any).builtInToolEnabled.close_terminal_tab = false
-  const result = await (agent as any).createToolsNode().invoke(batch)
+  ;(agent as any).core.settings.builtInToolEnabled.close_terminal_tab = false
+  const result = await (agent as any).core.nodes.tools.invoke(batch)
   const toolMessage = result.messages[1] as ToolMessage
   assert.equal(toolMessage.tool_call_id, 'runtime-disabled-close')
   assert.deepEqual(JSON.parse(String(toolMessage.content)), {
@@ -836,8 +837,8 @@ await runCase('a lifecycle tool disabled after planning fails closed with a stru
 
 await runCase('lifecycle tool AbortError is never converted into a validation result', async () => {
   const agent = createAgent()
-  ;(agent as any).builtInToolEnabled.create_terminal_tab = true
-  ;(agent as any).builtInToolEnabled.close_terminal_tab = true
+  ;(agent as any).core.settings.builtInToolEnabled.create_terminal_tab = true
+  ;(agent as any).core.settings.builtInToolEnabled.close_terminal_tab = true
   const originalCreate = toolImplementations.createTerminalTab
   const originalClose = toolImplementations.closeTerminalTab
   const abort = async (): Promise<string> => {
@@ -863,7 +864,7 @@ await runCase('lifecycle tool AbortError is never converted into a validation re
     ]) {
       await assert.rejects(
         () =>
-          (agent as any).createToolsNode().invoke({
+          (agent as any).core.nodes.tools.invoke({
             sessionId: `abort-${toolCall.id}`,
             messages: [new AIMessage({ content: '', tool_calls: [toolCall] })],
             pendingToolCalls: [
@@ -894,7 +895,7 @@ await runCase('an MCP adapter that ignores stop cannot publish a late result eve
     onEvent: (event) => events.push(event)
   })
   const controller = new AbortController()
-  const invocation = (agent as any).createMcpToolsNode().invoke(
+  const invocation = (agent as any).core.nodes.mcp_tools.invoke(
     {
       sessionId: 'late-mcp',
       messages: [
@@ -935,11 +936,11 @@ await runCase('a read_file adapter that ignores stop cannot publish a late resul
     terminalRuntime,
     onEvent: (event) => events.push(event)
   })
-  ;(agent as any).sessionModelBindings.set('late-read-file', {
+  ;(agent as any).core.modelBindings.bindings.set('late-read-file', {
     readFileSupport: { image: false }
   })
   const controller = new AbortController()
-  const invocation = (agent as any).createReadFileNode().invoke(
+  const invocation = (agent as any).core.nodes.read_file.invoke(
     {
       sessionId: 'late-read-file',
       messages: [
@@ -1018,7 +1019,7 @@ await runCase('a stopped file mutation settles before a restarted run can overwr
     }
   }
   const controller = new AbortController()
-  const staleInvocation = (agent as any).createFileToolsNode().invoke(
+  const staleInvocation = (agent as any).core.nodes.file_tools.invoke(
     {
       sessionId: 'stale-write-file',
       messages: [new AIMessage({ content: '', tool_calls: [staleToolCall] })],
@@ -1041,7 +1042,7 @@ await runCase('a stopped file mutation settles before a restarted run can overwr
   }
   let freshSettled = false
   const freshInvocation = (agent as any)
-    .createFileToolsNode()
+    .core.nodes.file_tools
     .invoke({
       sessionId: 'fresh-write-file',
       messages: [new AIMessage({ content: '', tool_calls: [freshToolCall] })],
@@ -1066,7 +1067,7 @@ await runCase('a stopped file mutation settles before a restarted run can overwr
   )
   assert.equal(events.length, 1)
   await new Promise((resolve) => setTimeout(resolve, 0))
-  assert.equal((agent as any).fileMutationTailByMachine.size, 0)
+  assert.equal((agent as any).core.fileMutationTurns.tailByMachine.size, 0)
 })
 
 await runCase('specialized built-in nodes fail closed when disabled after routing', async () => {
@@ -1101,7 +1102,7 @@ await runCase('specialized built-in nodes fail closed when disabled after routin
           intent: 'Run touch /tmp/should-not-run',
           waitMode: 'nowait'
         },
-        node: () => (agent as any).createCommandToolsNode(),
+        node: () => (agent as any).core.nodes.command_tools,
         callCount: () => adapterCalls.command
       },
       {
@@ -1114,7 +1115,7 @@ await runCase('specialized built-in nodes fail closed when disabled after routin
           filePath: '/tmp/should-not-write',
           content: 'blocked'
         },
-        node: () => (agent as any).createFileToolsNode(),
+        node: () => (agent as any).core.nodes.file_tools,
         callCount: () => adapterCalls.file
       },
       {
@@ -1126,26 +1127,26 @@ await runCase('specialized built-in nodes fail closed when disabled after routin
           terminalId: 'local-terminal',
           filePath: '/tmp/pixel.png'
         },
-        node: () => (agent as any).createReadFileNode(),
+        node: () => (agent as any).core.nodes.read_file,
         callCount: () => adapterCalls.read
       }
     ]
 
     for (const testCase of cases) {
-      ;(agent as any).builtInToolEnabled[testCase.capability] = true
+      ;(agent as any).core.settings.builtInToolEnabled[testCase.capability] = true
       const source = new AIMessage({
         content: '',
         tool_calls: [
           { id: testCase.id, name: testCase.name, args: testCase.args }
         ]
       })
-      const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+      const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
         sessionId: testCase.id,
         messages: [source]
       })
-      assert.equal((agent as any).routeModelOutput(batch), testCase.route)
+      assert.equal((agent as any).core.routing.routeModelOutput(batch), testCase.route)
 
-      ;(agent as any).builtInToolEnabled[testCase.capability] = false
+      ;(agent as any).core.settings.builtInToolEnabled[testCase.capability] = false
       const result = await testCase.node().invoke({
         ...batch,
         execCommandActionModelEnabled: false
@@ -1178,14 +1179,14 @@ await runCase('an MCP tool deactivated after routing receives a structured resul
     content: '',
     tool_calls: [{ id: 'deactivated-mcp', name: 'mcp_dynamic', args: {} }]
   })
-  const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+  const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
     sessionId: 'deactivated-mcp',
     messages: [source]
   })
-  assert.equal((agent as any).routeModelOutput(batch), 'mcp_tools')
+  assert.equal((agent as any).core.routing.routeModelOutput(batch), 'mcp_tools')
 
-  ;(agent as any).mcpToolService.isMcpToolName = () => false
-  const result = await (agent as any).createMcpToolsNode().invoke(batch)
+  ;(agent as any).core.planning.ports.mcpToolService.isMcpToolName = () => false
+  const result = await (agent as any).core.nodes.mcp_tools.invoke(batch)
   const toolMessage = result.messages[1] as ToolMessage
   assert.equal(invokeCalls, 0)
   assert.equal(toolMessage.tool_call_id, 'deactivated-mcp')
@@ -1229,7 +1230,7 @@ await runCase(
         }
       }
       const source = new AIMessage({ content: '', tool_calls: [toolCall] })
-      const result = await (agent as any).createCommandToolsNode().invoke({
+      const result = await (agent as any).core.nodes.command_tools.invoke({
         sessionId: 'completion-before-save',
         messages: [source],
         pendingToolCalls: [toolCall],
@@ -1284,7 +1285,7 @@ await runCase(
       lastCheckpointOffset: 0
     }
 
-    const patched = (agent as any).persistSettledExecCommandToolResult({
+    const patched = (agent as any).core.settlements.persistSettledExecCommandToolResult({
       sessionId: 'durable-nowait',
       messageId: 'exec-message',
       content: finished,
@@ -1307,11 +1308,11 @@ await runCase(
       messages: new Map(),
       lastCheckpointOffset: 0
     }
-    ;(agent as any).updateSessionFromMessages(staleSession, [
+    ;(agent as any).core.transcript.updateSessionFromMessages(staleSession, [
       stale.assistant,
       stale.tool
     ])
-    ;(agent as any).chatHistoryService.saveSession(staleSession)
+    ;(agent as any).core.sessions.ports.chatHistoryService.saveSession(staleSession)
     assert.equal(
       parseCommandOutputEnvelopeContract(
         durableSession.messages.get('exec-message').data.content
@@ -1336,7 +1337,7 @@ await runCase(
     )
 
     const savesBeforeMismatch = saveCount
-    const mismatched = (agent as any).persistSettledExecCommandToolResult({
+    const mismatched = (agent as any).core.settlements.persistSettledExecCommandToolResult({
       sessionId: 'durable-nowait',
       messageId: 'exec-message',
       content: commandEnvelope('finished', {
@@ -1351,7 +1352,7 @@ await runCase(
 
     durableSession.messages.delete('exec-message')
     const savesBeforeDeletion = saveCount
-    const resurrected = (agent as any).persistSettledExecCommandToolResult({
+    const resurrected = (agent as any).core.settlements.persistSettledExecCommandToolResult({
       sessionId: 'durable-nowait',
       messageId: 'exec-message',
       content: finished,
@@ -1394,7 +1395,7 @@ await runCase(
       })
 
       assert.equal(
-        (agent as any).persistSettledExecCommandToolResult({
+        (agent as any).core.settlements.persistSettledExecCommandToolResult({
           sessionId: durableSession.id,
           messageId: 'exec-message',
           content,
@@ -1445,7 +1446,7 @@ await runCase(
 
       const agent = createAgent({ chatHistoryRuntime: history })
       assert.equal(
-        (agent as any).persistSettledExecCommandToolResult({
+        (agent as any).core.settlements.persistSettledExecCommandToolResult({
           sessionId: 'sqlite-nowait',
           messageId: 'exec-message',
           content: finished,
@@ -1462,7 +1463,7 @@ await runCase(
         messages: new Map(),
         lastCheckpointOffset: 0
       }
-      ;(agent as any).updateSessionFromMessages(staleSession, [
+      ;(agent as any).core.transcript.updateSessionFromMessages(staleSession, [
         stale.assistant,
         stale.tool
       ])
@@ -1526,7 +1527,10 @@ await runCase(
 
     const agent = createAgent()
     const physicalRunId = 'stopped-command-run'
-    ;(agent as any).activePhysicalRunIds.add(physicalRunId)
+    const run = (agent as any).core.runs.open({
+      physicalRunId,
+      sessionId: 'stopped-command-session'
+    })
     try {
       const toolCall = {
         id: 'exec-call',
@@ -1541,7 +1545,7 @@ await runCase(
       const source = new AIMessage({ content: '', tool_calls: [toolCall] })
       await assert.rejects(
         () =>
-          (agent as any).createCommandToolsNode().invoke({
+          (agent as any).core.nodes.command_tools.invoke({
             sessionId: 'stopped-command-session',
             physicalRunId,
             messages: [source],
@@ -1551,9 +1555,7 @@ await runCase(
         /AbortError/
       )
 
-      const preserved = (agent as any).abortedMessagesByRunId.get(
-        physicalRunId
-      ) as ToolMessage[] | undefined
+      const preserved = run.abortedMessages as ToolMessage[] | undefined
       assert.equal(preserved?.length, 1)
       assert.equal(
         parseCommandOutputEnvelopeContract(String(preserved?.[0]?.content))
@@ -1574,8 +1576,7 @@ await runCase(
         'finished'
       )
     } finally {
-      ;(agent as any).activePhysicalRunIds.delete(physicalRunId)
-      ;(agent as any).abortedMessagesByRunId.delete(physicalRunId)
+      ;(agent as any).core.runs.close(run)
       ;(toolImplementations as any).runCommand = originalRunCommand
     }
   }
@@ -1587,7 +1588,7 @@ await runCase('checkpoint stop preserves image supplements and isolates partial 
   const agent = createAgent({
     saveSession: (session) => saved.set(session.id, session)
   })
-  ;(agent as any).graph = {
+  ;(agent as any).core.graph.compiled = {
     getState: async (config: any) =>
       snapshots.get(String(config.configurable.thread_id))
   }
@@ -1608,7 +1609,7 @@ await runCase('checkpoint stop preserves image supplements and isolates partial 
       ]
     }
   })
-  await (agent as any).trySaveSessionFromCheckpoint('image-stop', 'image-run')
+  await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint('image-stop', 'image-run')
   const imageHistory = mapStoredMessagesToChatMessages([
     ...saved.get('image-stop').messages.values()
   ])
@@ -1619,10 +1620,13 @@ await runCase('checkpoint stop preserves image supplements and isolates partial 
 
   snapshots.set('session-a', { values: { messages: [new HumanMessage('A')] } })
   snapshots.set('session-b', { values: { messages: [new HumanMessage('B')] } })
-  ;(agent as any).abortedMessagesByRunId.set('run-a', [new AIMessage('partial A')])
-  ;(agent as any).abortedMessagesByRunId.set('run-b', [new AIMessage('partial B')])
-  await (agent as any).trySaveSessionFromCheckpoint('session-a', 'run-a')
-  await (agent as any).trySaveSessionFromCheckpoint('session-b', 'run-b')
+  const runs = (agent as any).core.runs
+  runs.open({ physicalRunId: 'run-a', sessionId: 'session-a' })
+  runs.open({ physicalRunId: 'run-b', sessionId: 'session-b' })
+  runs.captureAbortedMessages('run-a', [new AIMessage('partial A')])
+  runs.captureAbortedMessages('run-b', [new AIMessage('partial B')])
+  await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint('session-a', 'run-a')
+  await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint('session-b', 'run-b')
 
   const historyA = mapStoredMessagesToChatMessages([...saved.get('session-a').messages.values()])
   const historyB = mapStoredMessagesToChatMessages([...saved.get('session-b').messages.values()])
@@ -1637,21 +1641,21 @@ await runCase('late model failure cannot resurrect partial output for a finished
   const providerGate = new Promise<void>((resolve) => {
     releaseProvider = resolve
   })
-  ;(agent as any).activePhysicalRunIds.add(physicalRunId)
+  const runs = (agent as any).core.runs
+  const run = runs.open({ physicalRunId, sessionId: 'finished-session' })
   const lateCapture = providerGate.then(() =>
-    (agent as any).captureAbortedMessageForActiveRun(
+    runs.captureAbortedMessages(
       physicalRunId,
       new AIMessage('late partial')
     )
   )
 
-  ;(agent as any).activePhysicalRunIds.delete(physicalRunId)
-  ;(agent as any).abortedMessagesByRunId.delete(physicalRunId)
+  runs.close(run)
   releaseProvider()
 
   assert.equal(await lateCapture, false)
   assert.equal(
-    (agent as any).abortedMessagesByRunId.has(physicalRunId),
+    Boolean(runs.find(physicalRunId)?.abortedMessages),
     false
   )
 })
@@ -1660,7 +1664,7 @@ await runCase(
   'image supplements are committed only after every result in a mixed read wave',
   async () => {
     const agent = createAgent({ mcpToolNames: ['mcp_lookup'] })
-    ;(agent as any).sessionModelBindings.set('image-wave', {
+    ;(agent as any).core.modelBindings.bindings.set('image-wave', {
       readFileSupport: { image: true }
     })
     const toolCalls = [
@@ -1675,12 +1679,12 @@ await runCase(
       { id: 'lookup', name: 'mcp_lookup', args: {} }
     ]
     const source = new AIMessage({ content: '', tool_calls: toolCalls })
-    const batch = await (agent as any).createBatchToolcallExecutorNode().invoke({
+    const batch = await (agent as any).core.nodes.batch_toolcall_executor.invoke({
       sessionId: 'image-wave',
       messages: [source]
     })
     const parallelResult = await (agent as any)
-      .createParallelToolsNode()
+      .core.nodes.parallel_tools
       .invoke({ ...batch, pendingToolSupplementMessages: [] })
 
     assert.deepEqual(
@@ -1692,9 +1696,9 @@ await runCase(
       ['image', 'lookup']
     )
     assert.equal(parallelResult.pendingToolSupplementMessages.length, 2)
-    assert.equal((agent as any).routeAfterToolCall(parallelResult), 'flush_tool_supplements')
+    assert.equal((agent as any).core.routing.routeAfterToolCall(parallelResult), 'flush_tool_supplements')
 
-    const flushed = await (agent as any).createFlushToolSupplementsNode().invoke(parallelResult)
+    const flushed = await (agent as any).core.nodes.flush_tool_supplements.invoke(parallelResult)
     assert.deepEqual(
       flushed.messages.map((message: any) => message.getType()),
       ['ai', 'tool', 'tool', 'ai', 'human']
@@ -1729,7 +1733,7 @@ await runCase('persistence completes interrupted calls before later partial assi
     messages: new Map(),
     lastCheckpointOffset: 0
   }
-  ;(agent as any).updateSessionFromMessages(session, [
+  ;(agent as any).core.transcript.updateSessionFromMessages(session, [
     source,
     new ToolMessage({
       content: 'done result',
@@ -1762,7 +1766,7 @@ await runCase(
       messages: new Map(),
       lastCheckpointOffset: 0
     }
-    ;(agent as any).updateSessionFromMessages(session, [
+    ;(agent as any).core.transcript.updateSessionFromMessages(session, [
       new AIMessage({
         content: '',
         tool_calls: [
@@ -1794,7 +1798,7 @@ await runCase(
     const agent = createAgent()
     await assert.rejects(
       () =>
-        (agent as any).createTokenManagerNode().invoke({
+        (agent as any).core.nodes.token_pruner_runtime.invoke({
           sessionId: 'overflow-unresolved',
           messages: [new HumanMessage('x'.repeat(10_000))],
           pendingToolCalls: [{ id: 'pending', name: 'read_file', args: {} }],
@@ -1807,14 +1811,13 @@ await runCase(
 )
 
 await runCase('action-model policy history never contains the unresolved active tool batch', () => {
-  const agent = createAgent()
   const first = { id: 'first', name: 'exec_command', args: {} }
   const second = { id: 'second', name: 'exec_command', args: {} }
   const source = new AIMessage({
     content: '',
     tool_calls: [first, second]
   })
-  const history = (agent as any).buildActionModelHistoryBeforeActiveToolBatch({
+  const history = buildActionModelHistoryBeforeActiveToolBatch({
     messages: [
       new HumanMessage('<user_input>run checks</user_input>'),
       source,

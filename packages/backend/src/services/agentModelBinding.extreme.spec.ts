@@ -199,6 +199,7 @@ const NO_IMAGE_DESCRIPTION = readFileDescription(buildToolsForModel({ image: fal
 
 interface Harness {
   agent: AgentService_v2;
+  chatHistory: ChatHistoryService;
   uiHistory: UIHistoryService;
   events: Array<{ sessionId: string; event: any; actions: any[] }>;
   /** the agent's event publisher: records each event into the UI history and events */
@@ -211,6 +212,7 @@ const createHarness = (): Harness => {
   const store = new HistorySqliteStore({
     filePath: path.join(tempDir, "history.sqlite3"),
   });
+  const chatHistory = new ChatHistoryService({ store });
   const uiHistory = new UIHistoryService({ store });
   const agent = new AgentService_v2(
     {
@@ -223,7 +225,7 @@ const createHarness = (): Harness => {
     { getEnabledSkills: async () => [] } as any,
     { getMemorySnapshot: async () => ({ enabled: false, content: "" }) } as any,
     uiHistory,
-    new ChatHistoryService({ store }),
+    chatHistory,
   );
   const events: Harness["events"] = [];
   // like GatewayService: every agent event goes to the UI history
@@ -234,6 +236,7 @@ const createHarness = (): Harness => {
   agent.setEventPublisher(publish);
   return {
     agent,
+    chatHistory,
     uiHistory,
     events,
     publish,
@@ -252,7 +255,7 @@ type BindingResult =
   | { binding: null; reason: string; cause?: unknown };
 
 const bind = (agent: AgentService_v2, profileId = "p"): BindingResult =>
-  (agent as any).buildModelBindingFromProfileId(profileId);
+  (agent as any).core.modelBindings.buildModelBindingFromProfileId(profileId);
 
 const harness = createHarness();
 try {
@@ -371,7 +374,7 @@ try {
     {
       name: "settings not loaded",
       setup: (target) => {
-        (target as any).settings = null;
+        (target as any).core.settings.current = null;
       },
       profileId: "p",
       reason: "Model settings are not loaded yet.",
@@ -443,7 +446,7 @@ try {
       // ensureSessionModelBinding throws that reason, keeps the target error as its cause, and binds nothing
       const sessionId = `ensure-${failure.name}`;
       assert.throws(
-        () => (agent as any).ensureSessionModelBinding(sessionId, failure.profileId),
+        () => (agent as any).core.modelBindings.ensureSessionModelBinding(sessionId, failure.profileId),
         (error: any) => {
           assert.equal(error.message, failure.reason, failure.name);
           if (failure.code) {
@@ -455,7 +458,7 @@ try {
           return true;
         },
       );
-      assert.equal((agent as any).sessionModelBindings.has(sessionId), false, failure.name);
+      assert.equal((agent as any).core.modelBindings.bindings.has(sessionId), false, failure.name);
     }
   });
 
@@ -487,8 +490,8 @@ try {
       assert.equal(row.role, "system", failure.name);
       assert.equal(row.type, "error", failure.name);
       assert.equal(row.content, failure.reason, failure.name);
-      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, `${failure.name}: no stale active run`);
-      assert.equal((agent as any).sessionModelBindings.has(sessionId), false, failure.name);
+      assert.equal((agent as any).core.runs.agentRunIdBySession.has(sessionId), false, `${failure.name}: no stale active run`);
+      assert.equal((agent as any).core.modelBindings.bindings.has(sessionId), false, failure.name);
     }
   });
 
@@ -504,8 +507,8 @@ try {
       const messagesBefore = harness.uiHistory.getMessages(sessionId).length;
       harness.events.length = 0;
       const unreadable = new Error("history unreadable");
-      const original = (agent as any).loadRuntimeChatSession;
-      (agent as any).loadRuntimeChatSession = () => {
+      const original = (harness.chatHistory as any).loadRuntimeSession;
+      (harness.chatHistory as any).loadRuntimeSession = () => {
         throw unreadable;
       };
       try {
@@ -518,7 +521,7 @@ try {
           (error: unknown) => error === unreadable,
         );
       } finally {
-        (agent as any).loadRuntimeChatSession = original;
+        (harness.chatHistory as any).loadRuntimeSession = original;
       }
       assert.equal(harness.events.length, 1, "exactly one event");
       const [{ event, actions }] = harness.events;
@@ -528,8 +531,8 @@ try {
       const messages = harness.uiHistory.getMessages(sessionId);
       assert.equal(messages.length, messagesBefore + 1);
       assert.equal((messages[messages.length - 1] as any).content, "history unreadable");
-      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, "no stale active run");
-      assert.equal((agent as any).runRevisionClaims.size, 0, "no claim left");
+      assert.equal((agent as any).core.runs.agentRunIdBySession.has(sessionId), false, "no stale active run");
+      assert.equal((agent as any).core.runs.scopes.size, 0, "no claim left");
     },
   );
 
@@ -543,10 +546,10 @@ try {
     const messagesBefore = harness.uiHistory.getMessages(sessionId).length;
     const unreadable = new Error("transcript unreadable");
     const reportFailure = new Error("ui history write failed");
-    const originalLoad = (agent as any).loadRuntimeChatSession;
+    const originalLoad = (harness.chatHistory as any).loadRuntimeSession;
     const originalError = console.error;
     const logged: unknown[][] = [];
-    (agent as any).loadRuntimeChatSession = () => {
+    (harness.chatHistory as any).loadRuntimeSession = () => {
       throw unreadable;
     };
     agent.setEventPublisher(() => {
@@ -566,7 +569,7 @@ try {
       );
     } finally {
       console.error = originalError;
-      (agent as any).loadRuntimeChatSession = originalLoad;
+      (harness.chatHistory as any).loadRuntimeSession = originalLoad;
       agent.setEventPublisher(harness.publish);
     }
     assert.ok(
@@ -574,8 +577,8 @@ try {
       "the start error and the report failure are logged together",
     );
     assert.equal(harness.uiHistory.getMessages(sessionId).length, messagesBefore, "nothing reaches the chat");
-    assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, "no stale active run");
-    assert.equal((agent as any).runRevisionClaims.size, 0, "no claim left");
+    assert.equal((agent as any).core.runs.agentRunIdBySession.has(sessionId), false, "no stale active run");
+    assert.equal((agent as any).core.runs.scopes.size, 0, "no claim left");
   });
 
   await runCase("a run with no profile set up shows one chat error saying what to fix, and fails", async () => {
@@ -602,9 +605,9 @@ try {
       const messages = harness.uiHistory.getMessages(sessionId);
       assert.equal(messages.length, messagesBefore + 1, sessionId);
       assert.equal((messages[messages.length - 1] as any).content, reason, sessionId);
-      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, `${sessionId}: no active run`);
-      assert.equal((agent as any).runRevisionClaims.size, 0, `${sessionId}: no claim`);
-      assert.equal((agent as any).sessionModelBindings.has(sessionId), false, `${sessionId}: nothing bound`);
+      assert.equal((agent as any).core.runs.agentRunIdBySession.has(sessionId), false, `${sessionId}: no active run`);
+      assert.equal((agent as any).core.runs.scopes.size, 0, `${sessionId}: no claim`);
+      assert.equal((agent as any).core.modelBindings.bindings.has(sessionId), false, `${sessionId}: nothing bound`);
     }
   });
 
@@ -617,10 +620,10 @@ try {
       harness.events.length = 0;
       const stop = new Error("stop after binding");
       let activeWhileRunning: unknown;
-      const original = (agent as any).graph;
-      (agent as any).graph = {
+      const original = (agent as any).core.graph.compiled;
+      (agent as any).core.graph.compiled = {
         invoke: async () => {
-          activeWhileRunning = (agent as any).activeAgentRunIdsBySession.get(sessionId);
+          activeWhileRunning = (agent as any).core.runs.agentRunIdBySession.get(sessionId);
           throw stop;
         },
         // the failed run saves what its checkpoint holds: nothing here
@@ -647,7 +650,7 @@ try {
       } finally {
         console.error = originalError;
         console.warn = originalWarn;
-        (agent as any).graph = original;
+        (agent as any).core.graph.compiled = original;
       }
       assert.deepEqual(
         logged.map(([line, error]) => [line, error]),
@@ -656,13 +659,13 @@ try {
       );
       assert.deepEqual(warned, [], "the failed run's checkpoint save does not fail");
       assert.equal(activeWhileRunning, "agent-run-ok");
-      assert.equal((agent as any).activeAgentRunIdsBySession.has(sessionId), false, "the run's end removes it");
+      assert.equal((agent as any).core.runs.agentRunIdBySession.has(sessionId), false, "the run's end removes it");
       assert.deepEqual(
         harness.events.map(({ event }: any) => event.message),
         ["stop after binding"],
         "only the run's own failure is reported, not the binding step",
       );
-      const binding = (agent as any).sessionModelBindings.get(sessionId);
+      const binding = (agent as any).core.modelBindings.bindings.get(sessionId);
       assert.equal(binding.profileId, "p");
       assert.deepEqual(binding.readFileSupport, { image: false }, "the images switch decides");
     },

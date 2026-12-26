@@ -1,5 +1,7 @@
-import { BrowserWindow, ipcMain } from "electron";
+import { BrowserWindow } from "electron";
 import type { HistoryMigrationState } from "../../../backend/src/services/history/HistoryStorageMigration";
+import type { HistoryMigrationIpcRequests } from "../gateway/ipcContract/desktopIpc";
+import { registerIpcRequests, sendIpcEvent } from "../gateway/ipcRegistration";
 import {
   buildHistoryStartupErrorState,
   buildReadyHistoryStartupState,
@@ -26,9 +28,11 @@ export class HistoryMigrationCoordinator {
       return;
     }
     this.handlersRegistered = true;
-    ipcMain.handle("historyMigration:getState", () => this.getState());
-    ipcMain.handle("historyMigration:waitUntilSettled", async () => {
-      return await this.startupPromise;
+    registerIpcRequests<HistoryMigrationIpcRequests>({
+      "historyMigration:getState": () => this.getState(),
+      "historyMigration:waitUntilSettled": async () => {
+        return await this.startupPromise;
+      },
     });
   }
 
@@ -89,7 +93,11 @@ export class HistoryMigrationCoordinator {
       if (window.isDestroyed() || window.webContents.isDestroyed()) {
         return;
       }
-      window.webContents.send("historyMigration:state", this.getState());
+      sendIpcEvent(
+        window.webContents,
+        "historyMigration:state",
+        this.getState(),
+      );
     });
   }
 }

@@ -1,7 +1,6 @@
 import {
   app,
   BrowserWindow,
-  ipcMain,
   powerSaveBlocker,
   powerMonitor,
   screen,
@@ -30,7 +29,7 @@ import { GatewayService } from "../../../backend/src/services/Gateway/GatewaySer
 import { ElectronGatewayIpcAdapter } from "../gateway/ElectronGatewayIpcAdapter";
 import { ElectronWindowTransport } from "../gateway/ElectronWindowTransport";
 import { WebSocketGatewayAdapter } from "../../../backend/src/services/Gateway/WebSocketGatewayAdapter";
-import { requireLiveTerminalBridgeTarget } from "../../../backend/src/services/Gateway/terminalBridgeAdmission";
+import { createWebSocketGatewayBridges } from "../../../backend/src/services/Gateway/webSocketBridges";
 import {
   WebSocketGatewayControlService,
   resolveWsGatewayPolicyFromEnv,
@@ -45,14 +44,10 @@ import {
   configurePackagedCliEnvironment,
   initializePackagedCliIntegration,
 } from "./CliIntegrationService";
-import {
-  buildBuiltInToolStatusSummary,
-} from "../../../backend/src/services/Gateway/toolingSummary";
 import { TerminalStateStore } from "../../../backend/src/services/terminal/TerminalStateStore";
 import {
   openTerminalPersistenceStore,
 } from "../../../backend/src/services/terminal/TerminalPersistenceStore";
-import { createAutoTerminalConfig } from "../../../backend/src/services/terminal/terminalConnectionSupport";
 import { MobileWebServerService } from "../services/MobileWebServerService";
 import { ResourceMonitorService } from "../../../backend/src/services/ResourceMonitorService";
 import { MonitorWindowRegistry } from "./MonitorWindowRegistry";
@@ -61,8 +56,6 @@ import {
   normalizeDetachedWindowInitialState,
   normalizeDetachedWindowOpenOptions,
   normalizeDetachedWindowTabOwnership,
-  type DetachedWindowOpenOptions,
-  type DetachedWindowTabOwnership,
 } from "./DetachedWindowRegistry";
 import {
   normalizeAppWindowCreationOptions,
@@ -90,11 +83,7 @@ import createHistoryUpgradeWorker from "../../../backend/src/services/history/hi
 import createChatSearchWorker from "../../../backend/src/services/history/chatSearchWorker?nodeWorker";
 import { SleepBlockerService } from "./SleepBlockerService";
 import { AgentSettingProfileService } from "../../../backend/src/services/AgentSettingProfileService";
-import { createModelProfileBridge } from "../../../backend/src/services/settings/modelProfileBridge";
 import { MacOSPermissionService } from "../services/MacOSPermissionService";
-import {
-  isExperimentalToolConfirmationRequired,
-} from "../../../backend/src/services/settings/experimentalToolConsent";
 import {
   decideRendererRecovery,
   shouldRecoverWindowsForChildProcess,
@@ -102,6 +91,17 @@ import {
 } from "./rendererRecovery";
 import { createQuitShutdown } from "./quitShutdown";
 import { isExternallyOpenableUrl } from "./externalUrl";
+import type { SessionOwnershipIpcRequests } from "../gateway/ipcContract/agentIpc";
+import type {
+  MacOSPermissionIpcRequests,
+  MonitorIpcRequests,
+  WindowControlIpcRequests,
+  WindowingIpcRequests,
+} from "../gateway/ipcContract/desktopIpc";
+import {
+  registerIpcRequests,
+  sendIpcEvent,
+} from "../gateway/ipcRegistration";
 import { RendererSessionRegistrationGate } from "../gateway/rendererSessionRegistrationGate";
 import type { IpcMainInvokeEvent } from "electron";
 
@@ -478,7 +478,11 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
     if (!handback || quitting) return;
     BrowserWindow.getAllWindows().forEach((win) => {
       if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send("windowing:reclaimDetachedTabs", handback);
+        sendIpcEvent(
+          win.webContents,
+          "windowing:reclaimDetachedTabs",
+          handback,
+        );
       }
     });
   });
@@ -589,16 +593,12 @@ export async function startElectronMain(): Promise<void> {
   // of surfacing a transient "No handler registered" error to the renderer.
   const rendererSessionRegistrationGate =
     new RendererSessionRegistrationGate<IpcMainInvokeEvent>();
-  ipcMain.handle(
-    "agent:registerSession",
-    (event: IpcMainInvokeEvent, sessionId: string) =>
+  registerIpcRequests<SessionOwnershipIpcRequests>({
+    "agent:registerSession": (event, sessionId) =>
       rendererSessionRegistrationGate.dispatch(event, "register", sessionId),
-  );
-  ipcMain.handle(
-    "agent:unregisterSession",
-    (event: IpcMainInvokeEvent, sessionId: string) =>
+    "agent:unregisterSession": (event, sessionId) =>
       rendererSessionRegistrationGate.dispatch(event, "unregister", sessionId),
-  );
+  });
 
   // Run Electron-only data migrations before services consume persisted state.
   const settingsMigration = new ElectronAppSettingsMigration();
@@ -613,43 +613,44 @@ export async function startElectronMain(): Promise<void> {
     undefined,
     [app.getPath("exe"), app.getAppPath()],
   );
-  ipcMain.handle("system:getMacOSFullDiskAccessState", () =>
-    macOSPermissionService.getFullDiskAccessState(),
-  );
-  ipcMain.handle("system:openMacOSFullDiskAccessSettings", async () => {
-    if (process.platform !== "darwin") return;
-    const urls = [
-      "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-      "x-apple.systempreferences:com.apple.preference.security",
-    ];
-    for (const url of urls) {
-      try {
-        await shell.openExternal(url);
-        return;
-      } catch {
-        // Try the generic Privacy & Security pane on older/newer macOS builds.
+  registerIpcRequests<MacOSPermissionIpcRequests>({
+    "system:getMacOSFullDiskAccessState": () =>
+      macOSPermissionService.getFullDiskAccessState(),
+    "system:openMacOSFullDiskAccessSettings": async () => {
+      if (process.platform !== "darwin") return;
+      const urls = [
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+        "x-apple.systempreferences:com.apple.preference.security",
+      ];
+      for (const url of urls) {
+        try {
+          await shell.openExternal(url);
+          return;
+        } catch {
+          // Try the generic Privacy & Security pane on older/newer macOS builds.
+        }
       }
-    }
+    },
   });
   // Window controls — used by the Linux custom title bar in TopBar (Linux windows have no system frame). Registered
   // before the history upgrade, which runs while the window is up and says the user can quit, and before any startup
   // failure, whose error screen must close as well.
-  ipcMain.handle("window:minimize", (event: any) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    if (win && !win.isDestroyed()) win.minimize();
-  });
-
-  ipcMain.handle("window:maximize", (event: any) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    if (win && !win.isDestroyed()) {
-      if (win.isMaximized()) win.unmaximize();
-      else win.maximize();
-    }
-  });
-
-  ipcMain.handle("window:close", (event: any) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    if (win && !win.isDestroyed()) win.close();
+  registerIpcRequests<WindowControlIpcRequests>({
+    "window:minimize": (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (win && !win.isDestroyed()) win.minimize();
+    },
+    "window:maximize": (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (win && !win.isDestroyed()) {
+        if (win.isMaximized()) win.unmaximize();
+        else win.maximize();
+      }
+    },
+    "window:close": (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (win && !win.isDestroyed()) win.close();
+    },
   });
   themeStore = new ThemeConfigStore();
   await themeStore.loadCustomThemes();
@@ -802,27 +803,22 @@ export async function startElectronMain(): Promise<void> {
           }
         }
         gatewayService.registerTransport(new ElectronWindowTransport());
-        const broadcastAgentSettingResult = (result: {
-          settings: unknown;
-          commandPolicyLists: unknown;
-          mcpTools: unknown;
-          builtInTools: unknown;
-          skills: unknown;
-          memory: unknown;
-        }) => {
-          gatewayService.broadcastRaw("settings:updated", result.settings);
-          gatewayService.broadcastRaw(
-            "settings:commandPolicyListsUpdated",
-            result.commandPolicyLists,
-          );
-          gatewayService.broadcastRaw("tools:mcpUpdated", result.mcpTools);
-          gatewayService.broadcastRaw(
-            "tools:builtInUpdated",
-            result.builtInTools,
-          );
-          gatewayService.broadcastRaw("skills:updated", result.skills);
-          gatewayService.broadcastRaw("memory:updated", result.memory);
-        };
+        const webSocketBridges = createWebSocketGatewayBridges({
+          gatewayService,
+          terminalService,
+          terminalCommandDraftService,
+          fileSystemService,
+          fileTransferService,
+          agentService,
+          uiHistoryService,
+          settingsService,
+          agentSettingProfileService,
+          commandPolicyService,
+          mcpToolService,
+          skillService,
+          memoryService,
+          imageAttachmentService,
+        });
         webSocketGatewayControlService = new WebSocketGatewayControlService({
           createAdapter: (host, port, ipFilter) =>
             new WebSocketGatewayAdapter(gatewayService, {
@@ -834,368 +830,7 @@ export async function startElectronMain(): Promise<void> {
                 allowLocalhostWithoutToken: true,
               },
               ipFilter,
-              terminalBridge: {
-                listTerminals: () =>
-                  terminalService.getDisplayTerminals().map((terminal) => ({
-                    id: terminal.id,
-                    title: terminal.title,
-                    type: terminal.type,
-                    cols: terminal.cols,
-                    rows: terminal.rows,
-                    runtimeState: terminal.runtimeState,
-                    lastExitCode: terminal.lastExitCode,
-                    connectionStatus: terminal.connectionStatus,
-                  })),
-                createTab: async (config) => {
-                  const snapshot = terminalService.getDisplayTerminals();
-                  const normalized = createAutoTerminalConfig(snapshot, config);
-                  const tab = await terminalService.createTerminal(
-                    normalized as any,
-                  );
-                  return { id: tab.id };
-                },
-                write: async (terminalId, data) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  terminalService.write(terminalId, data);
-                },
-                writePaths: async (terminalId, paths) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  terminalService.writePaths(terminalId, paths);
-                },
-                resize: async (terminalId, cols, rows) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  terminalService.resize(terminalId, cols, rows);
-                },
-                kill: async (terminalId) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  if (terminalService.getDisplayTerminals().length <= 1) {
-                    throw new Error("Cannot close the last terminal tab.");
-                  }
-                  terminalService.kill(terminalId);
-                },
-                reconnect: async (terminalId) => {
-                  const tab =
-                    await terminalService.reconnectTerminal(terminalId);
-                  return { id: tab.id };
-                },
-                setSelection: async (terminalId, selectionText) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  terminalService.setSelection(terminalId, selectionText);
-                },
-                getBufferDelta: async (terminalId, fromOffset) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  const data = terminalService.getBufferDelta(
-                    terminalId,
-                    fromOffset,
-                  );
-                  const offset = terminalService.getCurrentOffset(terminalId);
-                  return {
-                    data,
-                    offset,
-                    ...terminalService.getRenderMetadata(terminalId),
-                  };
-                },
-                getActivities: async (terminalId) => {
-                  requireLiveTerminalBridgeTarget(terminalService, terminalId);
-                  return {
-                    activities:
-                      terminalService.getTerminalActivities(terminalId),
-                  };
-                },
-                generateCommandDraft: async (terminalId, prompt, profileId) => {
-                  return await terminalCommandDraftService.generateCommandDraft(
-                    {
-                      terminalId,
-                      prompt,
-                      profileId,
-                    },
-                  );
-                },
-              },
-              filesystemBridge: {
-                listDirectory: async (terminalId, dirPath) => {
-                  return await fileSystemService.listDirectory(
-                    terminalId,
-                    dirPath,
-                  );
-                },
-                readTextFile: async (terminalId, filePath, options) => {
-                  return await fileSystemService.readTextFile(
-                    terminalId,
-                    filePath,
-                    options,
-                  );
-                },
-                readFileBase64: async (terminalId, filePath, options) => {
-                  return await fileSystemService.readFileBase64(
-                    terminalId,
-                    filePath,
-                    options,
-                  );
-                },
-                statPath: async (terminalId, filePath) => {
-                  return await fileSystemService.statPath(terminalId, filePath);
-                },
-                writeTextFile: async (terminalId, filePath, content) => {
-                  await fileSystemService.writeTextFile(
-                    terminalId,
-                    filePath,
-                    content,
-                  );
-                },
-                writeFileBase64: async (
-                  terminalId,
-                  filePath,
-                  contentBase64,
-                  options,
-                ) => {
-                  await fileSystemService.writeFileBase64(
-                    terminalId,
-                    filePath,
-                    contentBase64,
-                    options,
-                  );
-                },
-                transferEntries: async (
-                  sourceTerminalId,
-                  sourcePaths,
-                  targetTerminalId,
-                  targetDirPath,
-                  options,
-                ) => {
-                  return await fileSystemService.transferEntries(
-                    sourceTerminalId,
-                    sourcePaths,
-                    targetTerminalId,
-                    targetDirPath,
-                    options,
-                  );
-                },
-                startTransfer: async (input) => {
-                  return fileTransferService.startTransfer(input);
-                },
-                getTransfer: async (transferId) => {
-                  return fileTransferService.getTransfer(transferId);
-                },
-                listTransfers: async (options) => {
-                  return fileTransferService.listTransfers(options);
-                },
-                cancelTransfer: async (transferId) => {
-                  return fileTransferService.cancelTransfer(transferId);
-                },
-                cancelTransferTask: async (transferId) => {
-                  return fileTransferService.cancelTransfer(transferId);
-                },
-                createDirectory: async (terminalId, dirPath) => {
-                  await fileSystemService.createDirectory(terminalId, dirPath);
-                },
-                createFile: async (terminalId, filePath) => {
-                  await fileSystemService.createFile(terminalId, filePath);
-                },
-                deletePath: async (terminalId, targetPath, options) => {
-                  await fileSystemService.deletePath(
-                    terminalId,
-                    targetPath,
-                    options,
-                  );
-                },
-                renamePath: async (terminalId, sourcePath, targetPath) => {
-                  await fileSystemService.renamePath(
-                    terminalId,
-                    sourcePath,
-                    targetPath,
-                  );
-                },
-              },
-              profileBridge: createModelProfileBridge({
-                settingsService,
-                agentSettingProfileService,
-              }),
-              agentBridge: {
-                exportHistory: async (sessionId, mode) => {
-                  await gatewayService.waitForRunCompletion(sessionId);
-                  const exported = agentService.exportHistory(sessionId, mode);
-                  if (!exported) {
-                    throw new Error(`Session with ID ${sessionId} not found`);
-                  }
-                  return exported;
-                },
-                getAllChatHistory: () => agentService.getAllChatHistory(),
-                loadChatSession: (sessionId) =>
-                  agentService.loadChatSession(sessionId),
-                getUiMessages: (sessionId) =>
-                  uiHistoryService.getMessages(sessionId),
-              },
-              systemBridge: {
-                saveImageAttachment: async (payload: {
-                  dataBase64: string;
-                  fileName?: string;
-                  mimeType?: string;
-                  previewDataUrl?: string;
-                }) => {
-                  return await imageAttachmentService.saveImageAttachment(
-                    payload,
-                  );
-                },
-              },
-              skillBridge: {
-                reload: async () => {
-                  return await agentSettingProfileService.reloadSkills();
-                },
-                getAll: async () => {
-                  return await skillService.getAll();
-                },
-                getEnabled: async () => {
-                  return await skillService.getEnabledSkills();
-                },
-                create: async () => {
-                  return await agentSettingProfileService.createSkillFromTemplate();
-                },
-                delete: async (fileName: string) => {
-                  return await agentSettingProfileService.deleteSkillFile(
-                    fileName,
-                  );
-                },
-                listSkills: async () => {
-                  const settingsSnapshot = settingsService.getSettings();
-                  const enabledMap = settingsSnapshot.tools?.skills ?? {};
-                  const skills = await skillService.getAll();
-                  return skills.map((skill) => ({
-                    name: skill.name,
-                    description: skill.description,
-                    enabled: enabledMap[skill.name] !== false,
-                  }));
-                },
-                setSkillEnabled: async (name: string, enabled: boolean) => {
-                  const summary =
-                    await agentSettingProfileService.setSkillEnabled(
-                      name,
-                      enabled,
-                    );
-                  gatewayService.broadcastRaw("skills:updated", summary);
-                  return summary;
-                },
-              },
-              memoryBridge: {
-                get: async () => {
-                  return await memoryService.getMemorySnapshot(
-                    settingsService.getSettings().agentSettings
-                      ?.activeProfileId || null,
-                  );
-                },
-                setContent: async (content: string) => {
-                  const snapshot = await memoryService.writeMemory(
-                    content,
-                    settingsService.getSettings().agentSettings
-                      ?.activeProfileId || null,
-                  );
-                  gatewayService.broadcastRaw("memory:updated", snapshot);
-                  return snapshot;
-                },
-              },
-              agentSettingsBridge: {
-                get: () => agentSettingProfileService.getState(),
-                saveCurrent: async () => {
-                  const result = await agentSettingProfileService.saveCurrent();
-                  broadcastAgentSettingResult(result);
-                  return result;
-                },
-                apply: async (
-                  profileId: string,
-                  acknowledgedExperimentalToolNames: string[],
-                ) => {
-                  const result =
-                    await agentSettingProfileService.apply(
-                      profileId,
-                      acknowledgedExperimentalToolNames,
-                    );
-                  if (!isExperimentalToolConfirmationRequired(result)) {
-                    broadcastAgentSettingResult(result);
-                  }
-                  return result;
-                },
-                overwrite: async (profileId: string) => {
-                  const result =
-                    await agentSettingProfileService.overwrite(profileId);
-                  broadcastAgentSettingResult(result);
-                  return result;
-                },
-                delete: async (profileId: string) => {
-                  const result =
-                    await agentSettingProfileService.delete(profileId);
-                  broadcastAgentSettingResult(result);
-                  return result;
-                },
-              },
-              settingsBridge: {
-                getSettings: () => settingsService.getSettings(),
-                setSettings: async (patch) => {
-                  if ((patch as any)?.gateway?.ws) {
-                    throw new Error(
-                      "settings.gateway.ws is not configurable via websocket RPC.",
-                    );
-                  }
-                  const next =
-                    await agentSettingProfileService.applySettingsPatch(
-                      patch as any,
-                    );
-                  return next;
-                },
-                changeModels: (change) =>
-                  agentSettingProfileService.changeModelSettings(change),
-              },
-              commandPolicyBridge: {
-                getLists: async () => {
-                  return await commandPolicyService.getLists();
-                },
-                addRule: async (listName, rule) => {
-                  return await agentSettingProfileService.addCommandPolicyRule(
-                    listName,
-                    rule,
-                  );
-                },
-                deleteRule: async (listName, rule) => {
-                  return await agentSettingProfileService.deleteCommandPolicyRule(
-                    listName,
-                    rule,
-                  );
-                },
-              },
-              toolsBridge: {
-                reloadMcp: async () => {
-                  return await agentSettingProfileService.reloadMcpTools();
-                },
-                getMcp: () => mcpToolService.getSummaries(),
-                setMcpEnabled: async (name, enabled) => {
-                  return await agentSettingProfileService.setMcpToolEnabled(
-                    name,
-                    enabled,
-                  );
-                },
-                getBuiltIn: () => {
-                  const settings = settingsService.getSettings();
-                  return buildBuiltInToolStatusSummary(settings.tools?.builtIn);
-                },
-                setBuiltInEnabled: async (
-                  name,
-                  enabled,
-                  acknowledgedExperimentalToolNames,
-                ) => {
-                  const result =
-                    await agentSettingProfileService.setBuiltInToolEnabled(
-                      name,
-                      enabled,
-                      acknowledgedExperimentalToolNames,
-                    );
-                  if (!isExperimentalToolConfirmationRequired(result)) {
-                    gatewayService.broadcastRaw(
-                      "tools:builtInUpdated",
-                      result,
-                    );
-                  }
-                  return result;
-                },
-              },
+              ...webSocketBridges,
             }),
         });
         // Initialize mobile web server
@@ -1217,8 +852,8 @@ export async function startElectronMain(): Promise<void> {
           },
         );
 
-        const ipcAdapter = new ElectronGatewayIpcAdapter(
-          gatewayService,
+        const ipcAdapter = new ElectronGatewayIpcAdapter({
+          gateway: gatewayService,
           terminalService,
           terminalCommandDraftService,
           agentService,
@@ -1232,14 +867,14 @@ export async function startElectronMain(): Promise<void> {
           mcpToolService,
           themeStore,
           versionService,
-          webSocketGatewayControlService,
+          wsGatewayControlService: webSocketGatewayControlService,
           agentSettingProfileService,
           accessTokenService,
           fileSystemService,
           fileTransferService,
           mobileWebServerService,
           rendererSessionRegistrationGate,
-        );
+        });
         ipcAdapter.registerHandlers();
 
         // Resource monitor IPC handlers
@@ -1250,62 +885,40 @@ export async function startElectronMain(): Promise<void> {
           monitorWindowRegistry.publish(channel, data);
         });
 
-        ipcMain.handle(
-          "monitor:start",
-          async (event: any, terminalId: string, intervalMs?: number) => {
+        registerIpcRequests<MonitorIpcRequests>({
+          "monitor:start": async (event, terminalId, intervalMs) => {
             monitorWindowRegistry.retain(event.sender, terminalId, intervalMs);
             return { ok: true };
           },
-        );
-
-        ipcMain.handle(
-          "monitor:stop",
-          async (event: any, terminalId: string) => {
+          "monitor:stop": async (event, terminalId) => {
             monitorWindowRegistry.release(event.sender, terminalId);
             return { ok: true };
           },
-        );
-
-        ipcMain.handle(
-          "monitor:subscribe",
-          async (event: any, terminalId: string) => {
+          "monitor:subscribe": async (event, terminalId) => {
             monitorWindowRegistry.subscribe(event.sender, terminalId);
             return { ok: true };
           },
-        );
-
-        ipcMain.handle(
-          "monitor:unsubscribe",
-          async (event: any, terminalId: string) => {
+          "monitor:unsubscribe": async (event, terminalId) => {
             monitorWindowRegistry.unsubscribe(event.sender, terminalId);
             return { ok: true };
           },
-        );
-
-        ipcMain.handle(
-          "monitor:snapshot",
-          async (_: any, terminalId: string) => {
+          "monitor:snapshot": async (_event, terminalId) => {
             return await resourceMonitorService.collectSnapshot(terminalId);
           },
-        );
-
-        ipcMain.handle(
-          "monitor:isMonitoring",
-          async (_: any, terminalId: string) => {
+          "monitor:isMonitoring": async (_event, terminalId) => {
             return {
               monitoring: resourceMonitorService.isMonitoring(terminalId),
             };
           },
-        );
+        });
 
-        ipcMain.handle(
-          "windowing:openDetached",
-          async (
-            event: any,
-            detachedStateToken: string,
-            sourceClientId: string,
-            initialState: string,
-            options?: DetachedWindowOpenOptions,
+        registerIpcRequests<WindowingIpcRequests>({
+          "windowing:openDetached": async (
+            event,
+            detachedStateToken,
+            sourceClientId,
+            initialState,
+            options,
           ) => {
             const token =
               typeof detachedStateToken === "string"
@@ -1349,7 +962,8 @@ export async function startElectronMain(): Promise<void> {
                 );
               if (existingWindow) {
                 if (!existingWindow.webContents.isDestroyed()) {
-                  existingWindow.webContents.send(
+                  sendIpcEvent(
+                    existingWindow.webContents,
                     "windowing:activateTab",
                     focusTarget,
                   );
@@ -1386,11 +1000,11 @@ export async function startElectronMain(): Promise<void> {
             }
             return { ok: true, reused: false };
           },
-        );
-
-        ipcMain.handle(
-          "windowing:replaceStoredState",
-          async (event: any, detachedStateToken: string, state: string) => {
+          "windowing:replaceStoredState": async (
+            event,
+            detachedStateToken,
+            state,
+          ) => {
             const senderWindow = BrowserWindow.fromWebContents(event.sender);
             if (!senderWindow || senderWindow.isDestroyed()) {
               return { ok: false };
@@ -1405,11 +1019,7 @@ export async function startElectronMain(): Promise<void> {
               ),
             };
           },
-        );
-
-        ipcMain.handle(
-          "windowing:getInitialState",
-          async (event: any, detachedStateToken: string) => {
+          "windowing:getInitialState": async (event, detachedStateToken) => {
             const senderWindow = BrowserWindow.fromWebContents(event.sender);
             if (!senderWindow || senderWindow.isDestroyed()) {
               return null;
@@ -1421,14 +1031,7 @@ export async function startElectronMain(): Promise<void> {
                 : "",
             );
           },
-        );
-
-        ipcMain.handle(
-          "windowing:updateTabOwnership",
-          async (
-            event: any,
-            ownership?: DetachedWindowTabOwnership,
-          ) => {
+          "windowing:updateTabOwnership": async (event, ownership) => {
             const normalizedOwnership =
               normalizeDetachedWindowTabOwnership(ownership);
             if (!normalizedOwnership) {
@@ -1446,11 +1049,7 @@ export async function startElectronMain(): Promise<void> {
               ),
             };
           },
-        );
-
-        ipcMain.handle(
-          "windowing:closeDetachedWindows",
-          async (event: any) => {
+          "windowing:closeDetachedWindows": async (event) => {
             const senderWindow = BrowserWindow.fromWebContents(event.sender);
             if (
               !senderWindow ||
@@ -1502,7 +1101,7 @@ export async function startElectronMain(): Promise<void> {
               tabsByKind,
             };
           },
-        );
+        });
 
         const settingsSnapshot = settingsService.getSettings();
         const startupPolicy = resolveWsGatewayPolicyFromEnv({

@@ -69,7 +69,7 @@ The renderer is kept on ConPTY's row grid. No content is erased; rows are
 moved into scrollback instead:
 
 1. **New runtime hand-off.** Runs when a local pseudoconsole shell becomes
-   ready, and after the banner. Code: `TerminalService.alignRendererWithPseudoconsole`
+   ready, and after the banner. Code: `PseudoconsoleAligner.handOverViewport`
    and `buildPseudoconsoleViewportHandoff`.
    - Every used renderer row is scrolled into scrollback and the cursor is
      moved home. The renderer then matches ConPTY's freshly cleared screen,

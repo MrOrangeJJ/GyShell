@@ -47,6 +47,7 @@ GyShell/
 - Owns transport-agnostic runtime core.
 - `GatewayService` is the session orchestrator and event source of truth.
 - `AgentService_v2`, `TerminalService`, `UIHistoryService`, MCP/skills/policy services, and `ResourceMonitorService` live here.
+- `AgentService_v2`, `TerminalService`, and `SSHBackend` are facades: they keep the public API, wire their collaborators, and hold no domain state. Collaborators never import their facade; they take typed ports or the collaborators they use. See [Core Service Structure](#core-service-structure) before adding state or an operation.
 - Model layer (`services/model`): the registry turns model settings into call targets, the call policy picks each call's reasoning effort, and every model call goes through a `ModelCallGate` (built per profile by `profileGate.ts`). Adapters in `model/adapters` speak OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages (`@anthropic-ai/sdk`); `model/dialects/chatDialects.ts` holds the DeepSeek, Kimi, GLM, and OpenRouter Chat dialects; `model/requestParameters.ts` applies per-model request parameters. Decisions and command drafts are one plain tool call; there is no capability probing or structured output.
 - Model-independent stream and tool-call helpers live in `services/llmCore`.
 - Request identity (`services/userAgent.ts`): every model request is sent with `User-Agent: GyShell/<version>` (the version of the root `package.json`), replacing the client libraries' own (`langchainjs-openai/...`, `OpenAI/JS ...`, `Anthropic/JS ...`); remote MCP servers get the same User-Agent unless their configured headers name one, and the update check uses it too.
@@ -56,7 +57,8 @@ GyShell/
 - Settings (`services/settings`): backend settings schema 8, its migrations, and the settings-file backup and move-aside rules (`settingsFileSafety.ts`).
 - `dataFolderLock.ts`: one GyShell process per data folder (`gyshell.lock`), taken by the desktop app and gybackend before they read or write any data.
 - Websocket transport implementation is in backend:
-  - `WebSocketGatewayAdapter`
+  - `WebSocketGatewayAdapter` (client connections and dispatch), with the methods as typed operations in `services/Gateway/webSocket/`
+  - `webSocketBridges.ts` (the one bridge from those operations to the services, used by both composition roots)
   - `WebSocketGatewayControlService`
 - Standalone bootstrap entry:
   - `packages/backend/src/runtimes/gybackend/startGyBackend.ts`
@@ -68,6 +70,7 @@ GyShell/
   - `startElectronMain`
 - Electron transport and desktop bridge:
   - `ElectronGatewayIpcAdapter`
+  - `gateway/ipcContract/` (types only: the signature of every IPC channel except `gateway:event`, whose shape `electronGatewayEventAdmission.ts` owns, and `window.gyshell`'s type derived from it), `gateway/ipcHandlers/` (the main process's side by domain), and `gateway/surfaces.ts` (which operations only one surface has, and where the two differ on purpose)
   - `ElectronWindowTransport`
 - Desktop-only companion services:
   - `DesktopFileOpenService` for opening a terminal's file with the OS default app (remote files are downloaded first as a read-only copy, up to a size limit) and revealing local files in the OS file manager
@@ -133,6 +136,33 @@ GyShell/
 
 - Must stay thin wrappers with no business-logic duplication.
 - Any reusable runtime logic must be implemented in `packages/*`.
+
+## Core Service Structure
+
+### State with a lifetime
+
+Every piece of mutable state has one owning module and one declared lifetime. New state goes into the record of its lifetime, never into a new map that several cleanup paths must remember:
+
+| State of | Lives in | Dropped by |
+| --- | --- | --- |
+| one terminal runtime or tab | the module in `services/terminal/` that owns the concern, implementing `TerminalStateOwner` (`runtime/terminalStateOwner.ts`) | `TerminalRuntimeRetirement`, through the one `stateOwners` list in `TerminalService` |
+| one running command | `CommandRun` in `terminal/commands/CommandTaskStore.ts` | `endActiveRun` |
+| one agent run | `AgentRunScope` in `services/agent/run/runScope.ts` | one `finally` in `agentRunner.ts` |
+| one SSH session | a part of `SshSession` (`services/ssh/`) with `release()` | the one release list in `SshSessionShutdown` |
+
+The `terminalStateLifetime`, `runScope`, and `SshSessionShutdown` specs fail when an owner is not listed or its state is left behind. State that outlives its tab on purpose, and the modules that release their own state, are declared with a reason at the top of `terminalStateLifetime.extreme.spec.ts`. Files staged on a remote SSH host are deleted best effort: a session that ends abruptly can leave one behind.
+
+### Where the code lives
+
+- `services/terminal/`: `runtime/` (tabs, generations and guards, launch, exit and close), `output/` (buffers, headless screen, flow control, ConPTY alignment), `shell/` (protocol boundaries, input, Windows prompts, Activities), `commands/` (admission, dispatch, tracking, completion, records), `filesystem/`, `persistence/`.
+- `services/agent/`: `agentCore.ts` wires everything; `graph/` (state, routing, one file per node), `run/` (run scope, runner, fenced saves, checkpoint recovery), `tools/`, `compaction/`, `sessions/`.
+- `services/ssh/`: session parts, connection routes, port forwards, shell bootstraps, the Windows sidecar, SFTP and transfers.
+
+### Adding a gateway operation
+
+1. For GyShell's own windows, add the channel to `packages/electron/src/gateway/ipcContract/`. The handler (in `ipcHandlers/`, or in `packages/electron/src/main` for windows, monitoring, and startup) and the preload method do not compile until they exist.
+2. For remote clients (phone, CLI), add the operation to `services/Gateway/webSocket/` and, when it needs a service, its method to `webSocketBridges.ts`.
+3. An operation on one surface only, or one the two surfaces do differently, is placed in `packages/electron/src/gateway/surfaces.ts`; an operation on one surface that is not placed does not compile.
 
 ## Runtime Boot Flow (Desktop)
 

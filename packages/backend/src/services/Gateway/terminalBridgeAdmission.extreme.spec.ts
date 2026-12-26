@@ -29,15 +29,11 @@ for (const invalidSelector of [
 }
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
-// Both runtime bridges require a registered terminal for Activity reads too.
+// The bridge both runtimes use requires a registered terminal for Activity reads too.
 // Exited SSH tabs remain registered so their persisted timeline is still
 // available to a reconnecting client; unknown or closed IDs are rejected.
 const runtimeExpectations = new Map([
-  [
-    join(currentDir, "../../runtimes/gybackend/startGyBackend.ts"),
-    7,
-  ],
-  [join(currentDir, "../../../../electron/src/main/startElectronMain.ts"), 7],
+  [join(currentDir, "webSocketBridges.ts"), 7],
 ]);
 for (const [runtimePath, expectedGuardCount] of runtimeExpectations) {
   const source = readFileSync(runtimePath, "utf8");
@@ -47,6 +43,18 @@ for (const [runtimePath, expectedGuardCount] of runtimeExpectations) {
     )?.length,
     expectedGuardCount,
     `${runtimePath} should guard every live terminal bridge operation`,
+  );
+}
+for (const runtimePath of [
+  join(currentDir, "../../runtimes/gybackend/startGyBackend.ts"),
+  join(currentDir, "../../../../electron/src/main/startElectronMain.ts"),
+]) {
+  assert.equal(
+    readFileSync(runtimePath, "utf8").match(
+      /createWebSocketGatewayBridges\(\{/g,
+    )?.length,
+    1,
+    `${runtimePath} should use the shared, guarded bridge`,
   );
 }
 

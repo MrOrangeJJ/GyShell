@@ -227,7 +227,7 @@ runCase(
     const startupRun = source.indexOf("const startRuntimeInitialization = ");
     assertCondition(startupRun > 0, "the startup run is found");
     for (const channel of ["window:minimize", "window:maximize", "window:close"]) {
-      const registration = `ipcMain.handle("${channel}"`;
+      const registration = `"${channel}": (event) =>`;
       const at = source.indexOf(registration);
       assertCondition(at > 0, `${channel} is registered`);
       assertEqual(source.indexOf(registration, at + 1), -1, `${channel} is registered once`);

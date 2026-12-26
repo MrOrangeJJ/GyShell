@@ -9,7 +9,7 @@ import { UIHistoryService } from "../../services/UIHistoryService";
 import { ChatHistoryService } from "../../services/ChatHistoryService";
 import { GatewayService } from "../../services/Gateway/GatewayService";
 import { WebSocketGatewayAdapter } from "../../services/Gateway/WebSocketGatewayAdapter";
-import { requireLiveTerminalBridgeTarget } from "../../services/Gateway/terminalBridgeAdmission";
+import { createWebSocketGatewayBridges } from "../../services/Gateway/webSocketBridges";
 import {
   WebSocketGatewayControlService,
   resolveWsGatewayAccessFromHost,
@@ -21,24 +21,16 @@ import { NodeMcpToolService } from "../../adapters/node/NodeMcpToolService";
 import { NodeSkillService } from "../../adapters/node/NodeSkillService";
 import { NodeMemoryService } from "../../adapters/node/NodeMemoryService";
 import { NodeAccessTokenService } from "../../adapters/node/NodeAccessTokenService";
-import {
-  buildBuiltInToolStatusSummary,
-} from "../../services/Gateway/toolingSummary";
 import { ImageAttachmentService } from "../../services/ImageAttachmentService";
 import { TerminalStateStore } from "../../services/terminal/TerminalStateStore";
 import {
   openTerminalPersistenceStore,
 } from "../../services/terminal/TerminalPersistenceStore";
-import { createAutoTerminalConfig } from "../../services/terminal/terminalConnectionSupport";
 import { TerminalCommandDraftService } from "../../services/TerminalCommandDraftService";
 import { HistoryStorageMigration } from "../../services/history/HistoryStorageMigration";
 import { HistorySqliteStore } from "../../services/history/HistorySqliteStore";
 import { acquireDataFolderLock } from "../../services/dataFolderLock";
 import { AgentSettingProfileService } from "../../services/AgentSettingProfileService";
-import { createModelProfileBridge } from "../../services/settings/modelProfileBridge";
-import {
-  isExperimentalToolConfirmationRequired,
-} from "../../services/settings/experimentalToolConsent";
 
 function boolFromEnv(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
@@ -208,25 +200,22 @@ export async function startGyBackend(): Promise<void> {
     }
   }
 
-  const broadcastAgentSettingResult = (result: {
-    settings: unknown;
-    commandPolicyLists: unknown;
-    mcpTools: unknown;
-    builtInTools: unknown;
-    skills: unknown;
-    memory: unknown;
-  }) => {
-    gatewayService.broadcastRaw("settings:updated", result.settings);
-    gatewayService.broadcastRaw(
-      "settings:commandPolicyListsUpdated",
-      result.commandPolicyLists,
-    );
-    gatewayService.broadcastRaw("tools:mcpUpdated", result.mcpTools);
-    gatewayService.broadcastRaw("tools:builtInUpdated", result.builtInTools);
-    gatewayService.broadcastRaw("skills:updated", result.skills);
-    gatewayService.broadcastRaw("memory:updated", result.memory);
-  };
-
+  const wsBridges = createWebSocketGatewayBridges({
+    gatewayService,
+    terminalService,
+    terminalCommandDraftService,
+    fileSystemService,
+    fileTransferService,
+    agentService,
+    uiHistoryService,
+    settingsService,
+    agentSettingProfileService,
+    commandPolicyService,
+    mcpToolService,
+    skillService,
+    memoryService,
+    imageAttachmentService,
+  });
   const wsGatewayControlService = new WebSocketGatewayControlService({
     createAdapter: (host, port, ipFilter) =>
       new WebSocketGatewayAdapter(gatewayService, {
@@ -237,342 +226,7 @@ export async function startGyBackend(): Promise<void> {
           allowLocalhostWithoutToken: true,
         },
         ipFilter,
-        terminalBridge: {
-          listTerminals: () =>
-            terminalService.getDisplayTerminals().map((terminal) => ({
-              id: terminal.id,
-              title: terminal.title,
-              type: terminal.type,
-              cols: terminal.cols,
-              rows: terminal.rows,
-              runtimeState: terminal.runtimeState,
-              lastExitCode: terminal.lastExitCode,
-              connectionStatus: terminal.connectionStatus,
-              monitorIdentity:
-                terminalService.getMonitorIdentity(terminal.id) ?? undefined,
-            })),
-          createTab: async (config) => {
-            const snapshot = terminalService.getDisplayTerminals();
-            const normalized = createAutoTerminalConfig(snapshot, config);
-            const tab = await terminalService.createTerminal(normalized as any);
-            return { id: tab.id };
-          },
-          write: async (terminalId, data) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            terminalService.write(terminalId, data);
-          },
-          writePaths: async (terminalId, paths) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            terminalService.writePaths(terminalId, paths);
-          },
-          resize: async (terminalId, cols, rows) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            terminalService.resize(terminalId, cols, rows);
-          },
-          kill: async (terminalId) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            if (terminalService.getDisplayTerminals().length <= 1) {
-              throw new Error("Cannot close the last terminal tab.");
-            }
-            terminalService.kill(terminalId);
-          },
-          reconnect: async (terminalId) => {
-            const tab = await terminalService.reconnectTerminal(terminalId);
-            return { id: tab.id };
-          },
-          setSelection: async (terminalId, selectionText) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            terminalService.setSelection(terminalId, selectionText);
-          },
-          getBufferDelta: async (terminalId, fromOffset) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            const data = terminalService.getBufferDelta(terminalId, fromOffset);
-            const offset = terminalService.getCurrentOffset(terminalId);
-            return {
-              data,
-              offset,
-              ...terminalService.getRenderMetadata(terminalId),
-            };
-          },
-          getActivities: async (terminalId) => {
-            requireLiveTerminalBridgeTarget(terminalService, terminalId);
-            return {
-              activities: terminalService.getTerminalActivities(terminalId),
-            };
-          },
-          generateCommandDraft: async (terminalId, prompt, profileId) => {
-            return await terminalCommandDraftService.generateCommandDraft({
-              terminalId,
-              prompt,
-              profileId,
-            });
-          },
-        },
-        filesystemBridge: {
-          listDirectory: async (terminalId, dirPath) => {
-            return await fileSystemService.listDirectory(terminalId, dirPath);
-          },
-          readTextFile: async (terminalId, filePath, options) => {
-            return await fileSystemService.readTextFile(
-              terminalId,
-              filePath,
-              options,
-            );
-          },
-          readFileBase64: async (terminalId, filePath, options) => {
-            return await fileSystemService.readFileBase64(
-              terminalId,
-              filePath,
-              options,
-            );
-          },
-          statPath: async (terminalId, filePath) => {
-            return await fileSystemService.statPath(terminalId, filePath);
-          },
-          writeTextFile: async (terminalId, filePath, content) => {
-            await fileSystemService.writeTextFile(
-              terminalId,
-              filePath,
-              content,
-            );
-          },
-          writeFileBase64: async (
-            terminalId,
-            filePath,
-            contentBase64,
-            options,
-          ) => {
-            await fileSystemService.writeFileBase64(
-              terminalId,
-              filePath,
-              contentBase64,
-              options,
-            );
-          },
-          transferEntries: async (
-            sourceTerminalId,
-            sourcePaths,
-            targetTerminalId,
-            targetDirPath,
-            options,
-          ) => {
-            return await fileSystemService.transferEntries(
-              sourceTerminalId,
-              sourcePaths,
-              targetTerminalId,
-              targetDirPath,
-              options,
-            );
-          },
-          startTransfer: async (input) => {
-            return fileTransferService.startTransfer(input);
-          },
-          getTransfer: async (transferId) => {
-            return fileTransferService.getTransfer(transferId);
-          },
-          listTransfers: async (options) => {
-            return fileTransferService.listTransfers(options);
-          },
-          cancelTransfer: async (transferId) => {
-            return fileTransferService.cancelTransfer(transferId);
-          },
-          cancelTransferTask: async (transferId) => {
-            return fileTransferService.cancelTransfer(transferId);
-          },
-          createDirectory: async (terminalId, dirPath) => {
-            await fileSystemService.createDirectory(terminalId, dirPath);
-          },
-          createFile: async (terminalId, filePath) => {
-            await fileSystemService.createFile(terminalId, filePath);
-          },
-          deletePath: async (terminalId, targetPath, options) => {
-            await fileSystemService.deletePath(terminalId, targetPath, options);
-          },
-          renamePath: async (terminalId, sourcePath, targetPath) => {
-            await fileSystemService.renamePath(
-              terminalId,
-              sourcePath,
-              targetPath,
-            );
-          },
-        },
-        profileBridge: createModelProfileBridge({
-          settingsService,
-          agentSettingProfileService,
-        }),
-        agentBridge: {
-          exportHistory: async (sessionId, mode) => {
-            await gatewayService.waitForRunCompletion(sessionId);
-            const exported = agentService.exportHistory(sessionId, mode);
-            if (!exported) {
-              throw new Error(`Session with ID ${sessionId} not found`);
-            }
-            return exported;
-          },
-          getAllChatHistory: () => agentService.getAllChatHistory(),
-          loadChatSession: (sessionId) =>
-            agentService.loadChatSession(sessionId),
-          getUiMessages: (sessionId) => uiHistoryService.getMessages(sessionId),
-        },
-        systemBridge: {
-          saveImageAttachment: async (payload: {
-            dataBase64: string;
-            fileName?: string;
-            mimeType?: string;
-            previewDataUrl?: string;
-          }) => {
-            return await imageAttachmentService.saveImageAttachment(payload);
-          },
-        },
-        skillBridge: {
-          reload: async () => {
-            return await agentSettingProfileService.reloadSkills();
-          },
-          getAll: async () => {
-            return await skillService.getAll();
-          },
-          getEnabled: async () => {
-            return await skillService.getEnabledSkills();
-          },
-          create: async () => {
-            return await agentSettingProfileService.createSkillFromTemplate();
-          },
-          delete: async (fileName: string) => {
-            return await agentSettingProfileService.deleteSkillFile(fileName);
-          },
-          listSkills: async () => {
-            const snapshot = settingsService.getSettings();
-            const enabledMap = snapshot.tools?.skills ?? {};
-            const skills = await skillService.getAll();
-            return skills.map((skill) => ({
-              name: skill.name,
-              description: skill.description,
-              enabled: enabledMap[skill.name] !== false,
-            }));
-          },
-          setSkillEnabled: async (name: string, enabled: boolean) => {
-            const summary = await agentSettingProfileService.setSkillEnabled(
-              name,
-              enabled,
-            );
-            gatewayService.broadcastRaw("skills:updated", summary);
-            return summary;
-          },
-        },
-        memoryBridge: {
-          get: async () => {
-            return await memoryService.getMemorySnapshot(
-              settingsService.getSettings().agentSettings?.activeProfileId ||
-                null,
-            );
-          },
-          setContent: async (content: string) => {
-            const snapshot = await memoryService.writeMemory(
-              content,
-              settingsService.getSettings().agentSettings?.activeProfileId ||
-                null,
-            );
-            gatewayService.broadcastRaw("memory:updated", snapshot);
-            return snapshot;
-          },
-        },
-        agentSettingsBridge: {
-          get: () => agentSettingProfileService.getState(),
-          saveCurrent: async () => {
-            const result = await agentSettingProfileService.saveCurrent();
-            broadcastAgentSettingResult(result);
-            return result;
-          },
-          apply: async (
-            profileId: string,
-            acknowledgedExperimentalToolNames: string[],
-          ) => {
-            const result = await agentSettingProfileService.apply(
-              profileId,
-              acknowledgedExperimentalToolNames,
-            );
-            if (!isExperimentalToolConfirmationRequired(result)) {
-              broadcastAgentSettingResult(result);
-            }
-            return result;
-          },
-          overwrite: async (profileId: string) => {
-            const result =
-              await agentSettingProfileService.overwrite(profileId);
-            broadcastAgentSettingResult(result);
-            return result;
-          },
-          delete: async (profileId: string) => {
-            const result = await agentSettingProfileService.delete(profileId);
-            broadcastAgentSettingResult(result);
-            return result;
-          },
-        },
-        settingsBridge: {
-          getSettings: () => settingsService.getSettings(),
-          setSettings: async (patch) => {
-            if ((patch as any)?.gateway?.ws) {
-              throw new Error(
-                "settings.gateway.ws is not configurable via websocket RPC.",
-              );
-            }
-            const next = await agentSettingProfileService.applySettingsPatch(
-              patch as any,
-            );
-            return next;
-          },
-          changeModels: (change) =>
-            agentSettingProfileService.changeModelSettings(change),
-        },
-        commandPolicyBridge: {
-          getLists: async () => {
-            return await commandPolicyService.getLists();
-          },
-          addRule: async (listName, rule) => {
-            return await agentSettingProfileService.addCommandPolicyRule(
-              listName,
-              rule,
-            );
-          },
-          deleteRule: async (listName, rule) => {
-            return await agentSettingProfileService.deleteCommandPolicyRule(
-              listName,
-              rule,
-            );
-          },
-        },
-        toolsBridge: {
-          reloadMcp: async () => {
-            return await agentSettingProfileService.reloadMcpTools();
-          },
-          getMcp: () => mcpToolService.getSummaries(),
-          setMcpEnabled: async (name, enabled) => {
-            return await agentSettingProfileService.setMcpToolEnabled(
-              name,
-              enabled,
-            );
-          },
-          getBuiltIn: () => {
-            const settings = settingsService.getSettings();
-            return buildBuiltInToolStatusSummary(settings.tools?.builtIn);
-          },
-          setBuiltInEnabled: async (
-            name,
-            enabled,
-            acknowledgedExperimentalToolNames,
-          ) => {
-            const result =
-              await agentSettingProfileService.setBuiltInToolEnabled(
-                name,
-                enabled,
-                acknowledgedExperimentalToolNames,
-              );
-            if (!isExperimentalToolConfirmationRequired(result)) {
-              gatewayService.broadcastRaw("tools:builtInUpdated", result);
-            }
-            return result;
-          },
-        },
+        ...wsBridges,
       }),
   });
   await wsGatewayControlService.applyPolicy(startupPolicy);

@@ -143,12 +143,12 @@ await runCase('invalid skill calls publish no execution events', async () => {
   const invokeInvalidCall = async (toolCall: any) => {
     const source = new AIMessage({ content: '', tool_calls: [toolCall] })
     const batch = await (service as any)
-      .createBatchToolcallExecutorNode()
+      .core.nodes.batch_toolcall_executor
       .invoke({
         sessionId: `invalid-skill-events-${String(toolCall.id)}`,
         messages: [source],
       })
-    return await (service as any).createToolsNode().invoke({
+    return await (service as any).core.nodes.tools.invoke({
       ...batch,
       pendingToolSupplementMessages: [],
     })

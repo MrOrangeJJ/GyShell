@@ -736,7 +736,7 @@ void runCase("one session served by Anthropic, Responses and Chat in turn keeps 
       uiHistory,
       chatHistory,
     );
-    (agent as any).fallbackCompactionHistoryExportService = new PassChatTempExportService({
+    (agent as any).core.fallbackExports.exportService = new PassChatTempExportService({
       baseDir: path.join(dir, "fallback-compaction-history"),
       maxFiles: null,
       groupBySession: true,
@@ -757,11 +757,12 @@ void runCase("one session served by Anthropic, Responses and Chat in turn keeps 
     // The gate the agent builds for a profile, built by the same function with the span hook the agent leaves unset:
     // each call's span reports which offered sidecars were sent and why the others were skipped.
     const spans: ModelCallSpan[] = [];
-    const buildBinding = (agent as any).buildModelBindingFromProfileId.bind(agent);
-    (agent as any).buildModelBindingFromProfileId = (profileId: string) => {
+    const { modelBindings } = (agent as any).core;
+    const buildBinding = modelBindings.buildModelBindingFromProfileId.bind(modelBindings);
+    modelBindings.buildModelBindingFromProfileId = (profileId: string) => {
       const built = buildBinding(profileId);
       if (!built.binding) return built;
-      const settings = (agent as any).settings;
+      const settings = (agent as any).core.settings.current;
       const profile = settings.models.profiles.find((item: any) => item.id === profileId);
       const { gate } = createProfileModelGate(profile, settings.models.items, { onSpan: (span) => spans.push(span) });
       return { binding: { ...built.binding, gate } };

@@ -167,7 +167,7 @@ const run = async (): Promise<void> => {
       terminalSnapshots.get(`${terminalId}\u0000${historyCommandMatchId}`),
   );
   const fallbackExportDir = path.join(tempDir, "fallback-compaction-history");
-  (agent as any).fallbackCompactionHistoryExportService =
+  (agent as any).core.fallbackExports.exportService =
     new PassChatTempExportService({
       baseDir: fallbackExportDir,
       maxFiles: null,
@@ -1085,7 +1085,7 @@ const run = async (): Promise<void> => {
       async () => {
         const sourcePath = await (
           agent as any
-        ).fallbackCompactionHistoryExportService.exportMarkdown({
+        ).core.fallbackExports.exportService.exportMarkdown({
           sessionId: "source-fallback-session",
           title: "Source fallback history",
           markdown: "# Source fallback history\nexact old detail",
@@ -1284,7 +1284,7 @@ const run = async (): Promise<void> => {
       async () => {
         const otherSessionPath = await (
           agent as any
-        ).fallbackCompactionHistoryExportService.exportMarkdown({
+        ).core.fallbackExports.exportService.exportMarkdown({
           sessionId: "other-managed-session",
           title: "Other managed history",
           markdown: "# Other managed history\n",
@@ -1372,7 +1372,7 @@ const run = async (): Promise<void> => {
       async () => {
         const sourcePath = await (
           agent as any
-        ).fallbackCompactionHistoryExportService.exportMarkdown({
+        ).core.fallbackExports.exportService.exportMarkdown({
           sessionId: "source-failed-ui-branch",
           title: "Source failed UI branch",
           markdown: "# Failed UI branch source\n",

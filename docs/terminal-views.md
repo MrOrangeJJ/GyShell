@@ -69,7 +69,7 @@ Persistence has distinct ownership and retention rules:
 - Closing a tab deletes its visible output, Activities, and session boundaries. Startup removes durable visible history for tabs absent from the saved tab list.
 - Agent command records may outlive a tab because chat messages still reference their output. They have independent global capture and tombstone limits defined in `agentCommandRecord.ts`.
 
-Visible output and command metadata are buffered and committed together in SQLite transactions. `TerminalService` flushes after a 120 ms quiet period, at a 1,000 ms maximum wait, or when queued output reaches 1 MiB. A failed transaction leaves its batch queued for retry, including metadata-only batches. Shutdown attempts a final flush and closes the store even if saving tab configuration fails.
+Visible output and command metadata are buffered and committed together in SQLite transactions. `TerminalPersistenceCoordinator` flushes after a 120 ms quiet period, at a 1,000 ms maximum wait, or when queued output reaches 1 MiB. A failed transaction leaves its batch queued for retry, including metadata-only batches. Shutdown attempts a final flush and closes the store even if saving tab configuration fails.
 
 Restoration replays retained output before admitting the new runtime's stream. Activities left running by an earlier process become `outcome-unknown`. `sessionResumePlan.ts` records a structured boundary and reserves blank rows for the desktop divider; the text “Session Resumed” is never injected into terminal bytes. Resuming again without intervening visible output reuses the previous boundary.
 

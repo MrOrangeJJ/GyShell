@@ -4,6 +4,7 @@ import http from "node:http";
 import net from "node:net";
 import { WebSocket } from "ws";
 import { WebSocketGatewayAdapter } from "./WebSocketGatewayAdapter";
+import { normalizeRpcError } from "./webSocket/rpcErrors";
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -622,7 +623,7 @@ const run = async (): Promise<void> => {
         try {
           await fn();
         } catch (error) {
-          caught = (adapter as any).normalizeRpcError(error);
+          caught = normalizeRpcError(error);
         }
         assertEqual(caught?.code, code, `${label}: code`);
         assertEqual(caught?.message, message, `${label}: message`);
@@ -758,7 +759,7 @@ const run = async (): Promise<void> => {
         try {
           await call(target, params);
         } catch (error) {
-          caught = (target as any).normalizeRpcError(error);
+          caught = normalizeRpcError(error);
         }
         assertEqual(caught?.code, code, `${label}: code`);
         assertEqual(caught?.message, message, `${label}: message`);
@@ -853,7 +854,7 @@ const run = async (): Promise<void> => {
         try {
           await (adapter as any).executeRequest({ method: "settings:set", params: { settings } }, {});
         } catch (error) {
-          return (adapter as any).normalizeRpcError(error);
+          return normalizeRpcError(error);
         }
         throw new Error(`settings:set ${JSON.stringify(settings)}: expected a failure`);
       };

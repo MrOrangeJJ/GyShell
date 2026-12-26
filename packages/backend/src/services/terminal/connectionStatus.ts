@@ -52,3 +52,13 @@ export const settleConnectionStatus = (
     updatedAt: now,
   }
 }
+
+/** Settle the status of a tab in place; an unchanged status is not written. */
+export const settleTabConnectionStatus = (
+  tab: { connectionStatus?: TerminalConnectionStatus },
+  outcome: 'ready' | 'failed',
+): void => {
+  const next = settleConnectionStatus(tab.connectionStatus, outcome, Date.now())
+  if (next === tab.connectionStatus) return
+  tab.connectionStatus = next
+}

@@ -11,6 +11,14 @@ import {
   type BaseMessage,
 } from "@langchain/core/messages";
 import { AgentService_v2 } from "./AgentService_v2";
+import { invokeMainModelWithContextRecovery } from "./agent/graph/nodes/mainModelTurn";
+import { resolveCompactionPlan } from "./AgentHelper/utils/compaction_plan";
+import { buildZeroRetentionRecoveryCapsule } from "./agent/compaction/zeroRetentionCapsule";
+import { resolveZeroRetentionReadProgress } from "./agent/compaction/zeroRetentionReading";
+import { isZeroRetentionRecoveryOnlyTail } from "./agent/compaction/zeroRetentionReading";
+import { buildCompactionCandidate } from "./agent/compaction/compactionCandidate";
+import { getNextMainRequestMaxTokens } from "./agent/modelBindings";
+import type { AgentRunScope } from "./agent/run/runScope";
 import { ChatHistoryService } from "./ChatHistoryService";
 import { PassChatTempExportService } from "./PassChatTempExportService";
 import { UIHistoryService } from "./UIHistoryService";
@@ -301,11 +309,11 @@ const createAgentHarness = (options?: {
     uiHistory,
     chatHistory,
   );
-  (agent as any).passChatTempExportService = new PassChatTempExportService({
+  (agent as any).core.passChat.exportService = new PassChatTempExportService({
     baseDir: path.join(tempDir, "pass-chat-exports"),
     maxFiles: 20,
   });
-  (agent as any).fallbackCompactionHistoryExportService =
+  (agent as any).core.fallbackExports.exportService =
     new PassChatTempExportService({
       baseDir: path.join(tempDir, "fallback-compaction-history"),
       maxFiles: null,
@@ -334,11 +342,11 @@ const runFallbackCompaction = async (
   messages: BaseMessage[],
   mode: "throw" | "empty" = "throw",
 ): Promise<{ changed: boolean; messages: BaseMessage[] }> => {
-  (agent as any).getCompactionModelDecision = async () => {
+  (agent as any).core.decisions.getCompactionModelDecision = async () => {
     if (mode === "empty") return { summary: "" };
     throw new Error("compaction input exceeded context");
   };
-  return await (agent as any).tryCompactHistory(
+  return await (agent as any).core.compactor.tryCompactHistory(
     "session-1",
     messages,
     undefined,
@@ -346,10 +354,10 @@ const runFallbackCompaction = async (
 };
 
 const forceOrdinaryCompactionFailure = (agent: AgentService_v2): void => {
-  (agent as any).getCompactionModelDecision = async () => {
+  (agent as any).core.decisions.getCompactionModelDecision = async () => {
     throw new Error("ordinary compaction unavailable");
   };
-  (agent as any).buildDeterministicFallbackSummary = async () => {
+  (agent as any).core.fallbackSummary.buildDeterministicFallbackSummary = async () => {
     throw new Error("deterministic emergency unavailable");
   };
 };
@@ -460,37 +468,32 @@ await runCase(
 await runCase(
   "main-request limits ignore the compaction model and switch after first-turn thinking",
   () => {
-    const { agent, cleanup } = createAgentHarness();
-    try {
-      const binding = {
-        globalMaxTokens: 240_000,
-        thinkingMaxTokens: 80_000,
-        compactionMaxTokens: 16_000,
-      };
-      assert.equal(
-        (agent as any).getNextMainRequestMaxTokens(binding, {
-          firstTurnThinkingModelEnabled: false,
-          modelRequestPassCount: 0,
-        }),
-        240_000,
-      );
-      assert.equal(
-        (agent as any).getNextMainRequestMaxTokens(binding, {
-          firstTurnThinkingModelEnabled: true,
-          modelRequestPassCount: 0,
-        }),
-        80_000,
-      );
-      assert.equal(
-        (agent as any).getNextMainRequestMaxTokens(binding, {
-          firstTurnThinkingModelEnabled: true,
-          modelRequestPassCount: 1,
-        }),
-        240_000,
-      );
-    } finally {
-      cleanup();
-    }
+    const binding = {
+      globalMaxTokens: 240_000,
+      thinkingMaxTokens: 80_000,
+      compactionMaxTokens: 16_000,
+    };
+    assert.equal(
+      getNextMainRequestMaxTokens(binding, {
+        firstTurnThinkingModelEnabled: false,
+        modelRequestPassCount: 0,
+      }),
+      240_000,
+    );
+    assert.equal(
+      getNextMainRequestMaxTokens(binding, {
+        firstTurnThinkingModelEnabled: true,
+        modelRequestPassCount: 0,
+      }),
+      80_000,
+    );
+    assert.equal(
+      getNextMainRequestMaxTokens(binding, {
+        firstTurnThinkingModelEnabled: true,
+        modelRequestPassCount: 1,
+      }),
+      240_000,
+    );
   },
 );
 
@@ -511,7 +514,7 @@ await runCase(
           [TokenManager.LAST_COMPACTION_FLAG_KEY]: true,
         },
       });
-      (agent as any).tryCompactHistory = async (
+      (agent as any).core.compactor.tryCompactHistory = async (
         _sessionId: string,
         messages: BaseMessage[],
       ) => {
@@ -520,7 +523,7 @@ await runCase(
       };
 
       let requests = 0;
-      const result = await (agent as any).invokeMainModelWithContextRecovery({
+      const result = await invokeMainModelWithContextRecovery((agent as any).core, {
         sessionId: "session-1",
         historyMessages: makeMessages(),
         modelSupportsImage: true,
@@ -567,7 +570,7 @@ await runCase(
         message: "Your input exceeds the context window of this model.",
       };
       let compactions = 0;
-      (agent as any).tryCompactHistory = async (
+      (agent as any).core.compactor.tryCompactHistory = async (
         _sessionId: string,
         messages: BaseMessage[],
       ) => {
@@ -584,7 +587,7 @@ await runCase(
       let requests = 0;
       await assert.rejects(
         () =>
-          (agent as any).invokeMainModelWithContextRecovery({
+          invokeMainModelWithContextRecovery((agent as any).core, {
             sessionId: "session-1",
             historyMessages: makeMessages(),
             modelSupportsImage: true,
@@ -606,7 +609,7 @@ await runCase(
       };
       await assert.rejects(
         () =>
-          (agent as any).invokeMainModelWithContextRecovery({
+          invokeMainModelWithContextRecovery((agent as any).core, {
             sessionId: "session-1",
             historyMessages: makeMessages(),
             modelSupportsImage: true,
@@ -622,7 +625,7 @@ await runCase(
 
       await assert.rejects(
         () =>
-          (agent as any).invokeMainModelWithContextRecovery({
+          invokeMainModelWithContextRecovery((agent as any).core, {
             sessionId: "session-1",
             historyMessages: makeMessages(),
             modelSupportsImage: true,
@@ -651,7 +654,7 @@ await runCase(
     const { agent, cleanup } = createAgentHarness();
     try {
       const seen: unknown[] = [];
-      (agent as any).tryCompactHistory = async (
+      (agent as any).core.compactor.tryCompactHistory = async (
         _sessionId: string,
         messages: BaseMessage[],
         _signal: unknown,
@@ -666,7 +669,7 @@ await runCase(
       };
       await assert.rejects(
         () =>
-          (agent as any).invokeMainModelWithContextRecovery({
+          invokeMainModelWithContextRecovery((agent as any).core, {
             sessionId: "session-1",
             historyMessages: [makeUser("user-1", "go on")],
             modelSupportsImage: true,
@@ -700,12 +703,12 @@ await runCase(
     const { agent, cleanup } = createAgentHarness();
     try {
       let compactionCalls = 0;
-      (agent as any).tryCompactHistory = async () => {
+      (agent as any).core.compactor.tryCompactHistory = async () => {
         compactionCalls += 1;
         return { changed: false, messages: [] };
       };
 
-      const node = (agent as any).createTokenManagerNode();
+      const node = (agent as any).core.nodes.token_pruner_runtime;
       await node.invoke({
         sessionId: "session-1",
         messages: [
@@ -827,7 +830,7 @@ const bindReplayModels = (
     };
   }
   const gate = createModelCallGate({ roles, registry, efforts });
-  (agent as any).sessionModelBindings.set("session-1", {
+  (agent as any).core.modelBindings.bindings.set("session-1", {
     profileId: "replay-profile",
     gate,
     readFileSupport: { image: false },
@@ -890,7 +893,7 @@ const plannedCut = async (
   const planned = new Error("planned");
   const zeroRetention = new Error("zero retention");
   let cutId = "";
-  (agent as any).tryBuildOrdinaryCompactionCandidate = async (
+  (agent as any).core.ordinaryCompaction.tryBuildOrdinaryCompactionCandidate = async (
     _sessionId: string,
     _messages: BaseMessage[],
     chosen: {
@@ -906,11 +909,11 @@ const plannedCut = async (
     );
     throw planned;
   };
-  (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+  (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
     throw zeroRetention;
   };
   try {
-    const result = await (agent as any).tryCompactHistory(
+    const result = await (agent as any).core.compactor.tryCompactHistory(
       "session-1",
       messages,
       undefined,
@@ -935,18 +938,25 @@ const PROBE_TOOL = {
   },
 };
 
+/** The physical run with this id, opened when it is not running yet. */
+const openRun = (agent: AgentService_v2, runId: string): AgentRunScope => {
+  const { runs } = (agent as any).core;
+  return (
+    runs.find(runId) ??
+    runs.open({ physicalRunId: runId, sessionId: "session-1" })
+  );
+};
+
 /** Records committed by the running run and not saved yet. */
 const pendRecords = (
   agent: AgentService_v2,
   runId: string,
   records: NativeSidecarRecord[],
 ): void => {
-  (agent as any).activePhysicalRunIds.add(runId);
-  (agent as any).pendingNativeRecordsByRun.set(
-    runId,
-    new Map(
-      records.map((record) => [record.messageId, { sidecars: [record] }] as const),
-    ),
+  const run = openRun(agent, runId);
+  run.dropPendingNativeRecords();
+  records.forEach((record) =>
+    run.addPendingNativeRecords(record.messageId, [record]),
   );
 };
 
@@ -978,7 +988,7 @@ await runCase(
       const { agent, cleanup } = createAgentHarness();
       try {
         const targets = bindReplayModels(agent, 80_000, options.efforts);
-        const binding = (agent as any).sessionModelBindings.get("session-1");
+        const binding = (agent as any).core.modelBindings.bindings.get("session-1");
         if (options.tool) binding.toolsForModel = [PROBE_TOOL];
         if (options.previewFails) {
           binding.gate = {
@@ -989,7 +999,7 @@ await runCase(
           };
         }
         const calls: Array<{ role?: string }> = [];
-        (agent as any).tryCompactHistory = async (
+        (agent as any).core.compactor.tryCompactHistory = async (
           _sessionId: string,
           messages: BaseMessage[],
           _signal: unknown,
@@ -998,9 +1008,10 @@ await runCase(
           calls.push({ role: emergency?.role });
           return { changed: false, messages };
         };
-        const estimate = (agent as any).estimateReplayTokens.bind(agent);
+        const { nativeReplay } = (agent as any).core;
+        const estimate = nativeReplay.estimateReplayTokens.bind(nativeReplay);
         lastEstimate = { sent: 0, read: 0 };
-        (agent as any).estimateReplayTokens = async (...args: unknown[]) => {
+        nativeReplay.estimateReplayTokens = async (...args: unknown[]) => {
           const result = await estimate(...args);
           const total = (map: Map<string, number>) => [...map.values()].reduce((sum, tokens) => sum + tokens, 0);
           lastEstimate = { sent: total(result.sent), read: total(result.read) };
@@ -1053,7 +1064,7 @@ await runCase(
         }
         if (options.recordFor !== "none") {
           if (options.stored) {
-            (agent as any).chatHistoryService.loadNativeSidecars = (
+            (agent as any).core.sessions.ports.chatHistoryService.loadNativeSidecars = (
               _sessionId: string,
               messageIds: string[],
             ) => ({
@@ -1066,8 +1077,8 @@ await runCase(
             pendRecords(agent, "run-1", [assistant.record]);
           }
         }
-        (agent as any).activePhysicalRunIds.add("run-1");
-        const node = (agent as any).createTokenManagerNode();
+        openRun(agent, "run-1");
+        const node = (agent as any).core.nodes.token_pruner_runtime;
         await node.invoke({
           sessionId: "session-1",
           physicalRunId: "run-1",
@@ -1199,7 +1210,7 @@ await runCase(
       try {
         const targets = bindReplayModels(agent, 80_000, options.thinkingOff ? { main: "off" } : {});
         let flag: unknown = "not compacted";
-        (agent as any).tryCompactHistory = async (
+        (agent as any).core.compactor.tryCompactHistory = async (
           _sessionId: string,
           messages: BaseMessage[],
           _signal: unknown,
@@ -1215,7 +1226,7 @@ await runCase(
           ...(options.laterAnswer ? [makeAssistant("assistant-2", "more")] : []),
         ];
         pendRecords(agent, "run-1", [assistant.record]);
-        const node = (agent as any).createTokenManagerNode();
+        const node = (agent as any).core.nodes.token_pruner_runtime;
         await node.invoke({
           sessionId: "session-1",
           physicalRunId: "run-1",
@@ -2059,7 +2070,7 @@ await runCase(
               },
             ]
           : [];
-        (agent as any).sessionModelBindings.get("session-1").toolsForModel = tools;
+        (agent as any).core.modelBindings.bindings.get("session-1").toolsForModel = tools;
         const answer =
           options.records === "readable"
             ? replayedAssistant(targets.main, "a-1", options.readableChars ?? 4_000)
@@ -2400,20 +2411,20 @@ await runCase(
     const { agent, events, cleanup } = createAgentHarness();
     try {
       const trace: string[] = [];
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         trace.push("ordinary-model");
         return { summary: "ordinary model summary" };
       };
-      (agent as any).buildDeterministicFallbackSummary = async () => {
+      (agent as any).core.fallbackSummary.buildDeterministicFallbackSummary = async () => {
         trace.push("deterministic-emergency");
         throw new Error("deterministic fallback must not run");
       };
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         trace.push("zero-retention");
         throw new Error("zero-retention must not run");
       };
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         makeMessages(),
         undefined,
@@ -2450,20 +2461,20 @@ await runCase(
     const { agent, events, cleanup } = createAgentHarness();
     try {
       const trace: string[] = [];
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         trace.push("ordinary-model");
         throw new Error("ordinary model unavailable");
       };
-      (agent as any).buildDeterministicFallbackSummary = async () => {
+      (agent as any).core.fallbackSummary.buildDeterministicFallbackSummary = async () => {
         trace.push("deterministic-emergency");
         return "deterministic emergency summary";
       };
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         trace.push("zero-retention");
         throw new Error("zero-retention must not run");
       };
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         makeMessages(),
         undefined,
@@ -2562,10 +2573,8 @@ await runCase(
       assert.ok(!exported.includes("third protected request"));
       assert.ok(!exported.includes("fourth protected request"));
 
-      const insertionIndex = (agent as any).resolveCompactionPlan(
-        messages,
-        undefined,
-      ).plan.cutIndex;
+      const insertionIndex = (resolveCompactionPlan(messages, undefined) as any)
+        .plan.cutIndex;
       const durableIds =
         durable?.messages.map((message: any) => message.id) || [];
       const originalIds = messages.map((message) =>
@@ -2613,7 +2622,7 @@ await runCase(
 await runCase("fallback exported history title stays single-line", async () => {
   const { agent, cleanup } = createAgentHarness();
   try {
-    (agent as any).uiHistoryService.renameSession(
+    (agent as any).core.sessions.ports.uiHistoryService.renameSession(
       "session-1",
       `long fallback title ${"word ".repeat(500)}`,
     );
@@ -2671,7 +2680,7 @@ await runCase(
     try {
       const exportPath = await (
         agent as any
-      ).fallbackCompactionHistoryExportService.exportMarkdown({
+      ).core.fallbackExports.exportService.exportMarkdown({
         sessionId: "rollback-session",
         title: "Rollback fallback history",
         markdown: "# Rollback fallback history\nexact old detail",
@@ -2695,7 +2704,7 @@ await runCase(
         userTwo,
         assistantTwo,
       ]) as any[];
-      (agent as any).chatHistoryService.saveSession({
+      (agent as any).core.sessions.ports.chatHistoryService.saveSession({
         id: "rollback-session",
         title: "Rollback Session",
         lastCheckpointOffset: 0,
@@ -2742,7 +2751,7 @@ await runCase(
     try {
       const otherSessionPath = await (
         agent as any
-      ).fallbackCompactionHistoryExportService.exportMarkdown({
+      ).core.fallbackExports.exportService.exportMarkdown({
         sessionId: "other-rollback-session",
         title: "Other rollback fallback history",
         markdown: "# Other rollback fallback history\n",
@@ -2762,7 +2771,7 @@ await runCase(
         user,
         assistant,
       ]) as any[];
-      (agent as any).chatHistoryService.saveSession({
+      (agent as any).core.sessions.ports.chatHistoryService.saveSession({
         id: "rollback-cross-session",
         title: "Rollback Cross Session",
         lastCheckpointOffset: 0,
@@ -2898,15 +2907,15 @@ await runCase(
   async () => {
     const { agent, cleanup } = createAgentHarness();
     try {
-      (agent as any).uiHistoryService.renameSession(
+      (agent as any).core.sessions.ports.uiHistoryService.renameSession(
         "session-1",
         "huge title ".repeat(30_000),
       );
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         throw new Error("huge provider error ".repeat(30_000));
       };
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         makeMessages(),
         undefined,
@@ -2957,15 +2966,15 @@ await runCase(
     const { agent, events, cleanup } = createAgentHarness();
     try {
       const trace: string[] = [];
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         trace.push("ordinary-model");
         throw new Error("must not run");
       };
-      (agent as any).buildDeterministicFallbackSummary = async () => {
+      (agent as any).core.fallbackSummary.buildDeterministicFallbackSummary = async () => {
         trace.push("deterministic-emergency");
         throw new Error("must not run");
       };
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         trace.push("zero-retention");
         throw new Error("must not run");
       };
@@ -2976,7 +2985,7 @@ await runCase(
         makeAssistant("guard-assistant-1", "answer one"),
         makeUser("guard-user-2", "round two"),
       ];
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3006,15 +3015,15 @@ await runCase(
     const { agent, events, cleanup } = createAgentHarness();
     try {
       const trace: string[] = [];
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         trace.push("ordinary-model");
         throw new Error("must not run");
       };
-      (agent as any).buildDeterministicFallbackSummary = async () => {
+      (agent as any).core.fallbackSummary.buildDeterministicFallbackSummary = async () => {
         trace.push("deterministic-emergency");
         throw new Error("must not run");
       };
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         trace.push("zero-retention");
         throw new Error("must not run");
       };
@@ -3024,7 +3033,7 @@ await runCase(
         ...((messages[5] as any).additional_kwargs || {}),
         [TokenManager.LAST_COMPACTION_FLAG_KEY]: true,
       };
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3055,13 +3064,13 @@ await runCase(
     try {
       const abortError = new Error("AbortError");
       abortError.name = "AbortError";
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         throw abortError;
       };
 
       await assert.rejects(
         () =>
-          (agent as any).tryCompactHistory(
+          (agent as any).core.compactor.tryCompactHistory(
             "session-1",
             makeMessages(),
             undefined,
@@ -3082,11 +3091,11 @@ await runCase(
     const { agent, events, cleanup } = createAgentHarness();
     try {
       const controller = new AbortController();
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         throw new Error("compaction input exceeded context");
       };
       const exportService = (agent as any)
-        .fallbackCompactionHistoryExportService;
+        .core.fallbackExports.exportService;
       const originalExportMarkdown =
         exportService.exportMarkdown.bind(exportService);
       let exportedPath: string | null = null;
@@ -3098,7 +3107,7 @@ await runCase(
 
       await assert.rejects(
         () =>
-          (agent as any).tryCompactHistory(
+          (agent as any).core.compactor.tryCompactHistory(
             "session-1",
             makeMessages(),
             controller.signal,
@@ -3126,14 +3135,14 @@ await runCase(
     const { agent, events, cleanup } = createAgentHarness();
     try {
       const controller = new AbortController();
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         controller.abort();
         return { summary: "model summary" };
       };
 
       await assert.rejects(
         () =>
-          (agent as any).tryCompactHistory(
+          (agent as any).core.compactor.tryCompactHistory(
             "session-1",
             makeMessages(),
             controller.signal,
@@ -3195,7 +3204,7 @@ await runCase(
         ...recentTools,
       ];
       let compactionCalls = 0;
-      (agent as any).tryCompactHistory = async (
+      (agent as any).core.compactor.tryCompactHistory = async (
         _sessionId: string,
         nextMessages: BaseMessage[],
       ) => {
@@ -3208,7 +3217,7 @@ await runCase(
         return { changed: false, messages: nextMessages };
       };
 
-      const node = (agent as any).createTokenManagerNode();
+      const node = (agent as any).core.nodes.token_pruner_runtime;
       const prunedResult = await node.invoke({
         sessionId: "session-1",
         messages,
@@ -3289,7 +3298,7 @@ await runCase(
       });
       forceOrdinaryCompactionFailure(agent);
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3387,7 +3396,7 @@ await runCase(
       );
       forceOrdinaryCompactionFailure(agent);
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3432,7 +3441,7 @@ await runCase(
         [TokenManager.LAST_COMPACTION_FLAG_KEY]: true,
       };
       const checkpointMessages = [...makeMessages(), oldMarker];
-      const candidate = (agent as any).buildCompactionCandidate({
+      const candidate = buildCompactionCandidate({
         messages: checkpointMessages,
         insertionIndex: checkpointMessages.length,
         summaryText: "zero-retention recovery bridge",
@@ -3443,14 +3452,14 @@ await runCase(
           zero_retention_compaction: true,
         },
       });
-      (agent as any).activePhysicalRunIds.add(physicalRunId);
-      (agent as any).commitCompactionCandidate(
+      openRun(agent, physicalRunId);
+      (agent as any).core.compactionCommit.commitCompactionCandidate(
         "session-1",
         candidate,
         "test-progress",
         physicalRunId,
       );
-      (agent as any).graph = {
+      (agent as any).core.graph.compiled = {
         getState: async () => ({
           values: {
             messages: checkpointMessages,
@@ -3459,7 +3468,7 @@ await runCase(
         }),
       };
 
-      await (agent as any).trySaveSessionFromCheckpoint(
+      await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint(
         "session-1",
         physicalRunId,
       );
@@ -3490,7 +3499,7 @@ await runCase(
     const { agent, chatHistory, cleanup } = createAgentHarness();
     try {
       const physicalRunId = "completed-model-node-run";
-      const candidate = (agent as any).buildCompactionCandidate({
+      const candidate = buildCompactionCandidate({
         messages: makeMessages(),
         insertionIndex: makeMessages().length,
         summaryText: "zero-retention recovery bridge",
@@ -3505,14 +3514,14 @@ await runCase(
         "assistant-after-compaction",
         "newer checkpoint content",
       );
-      (agent as any).activePhysicalRunIds.add(physicalRunId);
-      (agent as any).commitCompactionCandidate(
+      openRun(agent, physicalRunId);
+      (agent as any).core.compactionCommit.commitCompactionCandidate(
         "session-1",
         candidate,
         "test-progress",
         physicalRunId,
       );
-      (agent as any).graph = {
+      (agent as any).core.graph.compiled = {
         getState: async () => ({
           values: {
             messages: [...candidate.messages, newerAssistant],
@@ -3521,7 +3530,7 @@ await runCase(
         }),
       };
 
-      await (agent as any).trySaveSessionFromCheckpoint(
+      await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint(
         "session-1",
         physicalRunId,
       );
@@ -3556,7 +3565,7 @@ await runCase(
       );
       forceOrdinaryCompactionFailure(agent);
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3593,7 +3602,7 @@ await runCase(
       );
       forceOrdinaryCompactionFailure(agent);
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3605,7 +3614,7 @@ await runCase(
         localTerminalId,
       );
 
-      const active = (agent as any).findActiveZeroRetentionRecovery(
+      const active = (agent as any).core.zeroRetention.findActiveZeroRetentionRecovery(
         "session-1",
         result.messages,
       );
@@ -3614,7 +3623,7 @@ await runCase(
 
       marker.additional_kwargs.zero_retention_local_terminal_id = "local-main";
       assert.equal(
-        (agent as any).findActiveZeroRetentionRecovery(
+        (agent as any).core.zeroRetention.findActiveZeroRetentionRecovery(
           "session-1",
           result.messages,
         ),
@@ -3624,7 +3633,7 @@ await runCase(
 
       marker.additional_kwargs.zero_retention_local_terminal_id = "   ";
       assert.equal(
-        (agent as any).findActiveZeroRetentionRecovery(
+        (agent as any).core.zeroRetention.findActiveZeroRetentionRecovery(
           "session-1",
           result.messages,
         ),
@@ -3651,12 +3660,12 @@ await runCase(
           : message,
       );
       let modelCalls = 0;
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         modelCalls += 1;
         return { summary: "ordinary summary" };
       };
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3699,7 +3708,7 @@ await runCase(
       });
       forceOrdinaryCompactionFailure(agent);
 
-      const initial = await (agent as any).tryCompactHistory(
+      const initial = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         messages,
         undefined,
@@ -3764,7 +3773,7 @@ await runCase(
         "DURABLE_REASONING_ONLY_RECOVERY reconstructed the header and first page",
       );
       const secondPageResult = makeReadResult("recovery-page-2", 5, 5);
-      const firstRollover = await (agent as any).tryCompactHistory(
+      const firstRollover = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         [
           ...initial.messages,
@@ -3817,7 +3826,7 @@ await runCase(
       );
       const thirdPageCall = makeReadCall("recovery-page-3", 7, 2);
       const thirdPageResult = makeReadResult("recovery-page-3", 7, 2);
-      const secondRollover = await (agent as any).tryCompactHistory(
+      const secondRollover = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         [
           ...firstRollover.messages,
@@ -3872,7 +3881,7 @@ await runCase(
     const { agent, cleanup } = createAgentHarness();
     try {
       forceOrdinaryCompactionFailure(agent);
-      const initial = await (agent as any).tryCompactHistory(
+      const initial = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         makeMessages(),
         undefined,
@@ -3887,16 +3896,16 @@ await runCase(
         makeUser("post-zero-user-3", "new task round three"),
       ];
       const trace: string[] = [];
-      (agent as any).getCompactionModelDecision = async () => {
+      (agent as any).core.decisions.getCompactionModelDecision = async () => {
         trace.push("ordinary-model");
         return { summary: "new rounds ordinary summary" };
       };
-      (agent as any).buildZeroRetentionCompactionCandidate = async () => {
+      (agent as any).core.zeroRetention.buildZeroRetentionCompactionCandidate = async () => {
         trace.push("zero-retention");
         throw new Error("zero-retention must not replace new ordinary rounds");
       };
 
-      const result = await (agent as any).tryCompactHistory(
+      const result = await (agent as any).core.compactor.tryCompactHistory(
         "session-1",
         continuedMessages,
         undefined,
@@ -3919,7 +3928,7 @@ await runCase(
 await runCase(
   "zero-retention recovery history accepts only an exact canonical terminalId",
   () => {
-    const { agent, cleanup } = createAgentHarness();
+    const { cleanup } = createAgentHarness();
     try {
       const filePath = "/tmp/managed-zero-retention.md";
       const readCall = (
@@ -3952,7 +3961,7 @@ await runCase(
       });
 
       assert.equal(
-        (agent as any).isZeroRetentionRecoveryOnlyTail(
+        isZeroRetentionRecoveryOnlyTail(
           [marker, canonicalCall],
           0,
           filePath,
@@ -3961,7 +3970,7 @@ await runCase(
         true,
       );
       assert.equal(
-        (agent as any).isZeroRetentionRecoveryOnlyTail(
+        isZeroRetentionRecoveryOnlyTail(
           [marker, legacyCall],
           0,
           filePath,
@@ -3971,7 +3980,7 @@ await runCase(
         "durable recovery parsing must not create a second legacy selector migration path",
       );
       assert.equal(
-        (agent as any).isZeroRetentionRecoveryOnlyTail(
+        isZeroRetentionRecoveryOnlyTail(
           [marker, whitespaceDistinctCall],
           0,
           filePath,
@@ -3992,7 +4001,7 @@ await runCase(
         name: "read_file",
         tool_call_id: "legacy-read",
       } as any);
-      const progress = (agent as any).resolveZeroRetentionReadProgress(
+      const progress = resolveZeroRetentionReadProgress(
         [marker, legacyCall, legacyResult, new AIMessage("durable state")],
         {
           markerIndex: 0,
@@ -4016,7 +4025,7 @@ await runCase(
 await runCase(
   "zero-retention frontier accepts only a verified opaque wrapped-line jump",
   () => {
-    const { agent, cleanup } = createAgentHarness();
+    const { cleanup } = createAgentHarness();
     try {
       const filePath = "/tmp/managed-zero-retention.md";
       const readCall = (id: string, offset: number): AIMessage =>
@@ -4066,7 +4075,7 @@ await runCase(
         tool_call_id: "opaque-after",
       } as any);
       const durableCompletion = new AIMessage("Recovered unfinished task");
-      const progress = (agent as any).resolveZeroRetentionReadProgress(
+      const progress = resolveZeroRetentionReadProgress(
         [
           new HumanMessage("zero marker"),
           readCall("opaque-first", 0),
@@ -4099,11 +4108,11 @@ await runCase(
 await runCase(
   "zero-retention capsule prioritizes the latest real user request over large system history",
   () => {
-    const { agent, cleanup } = createAgentHarness();
+    const { cleanup } = createAgentHarness();
     try {
       const latestRequest =
         "LATEST_AUTHORITATIVE_REQUEST preserve this exact unfinished constraint";
-      const capsule = (agent as any).buildZeroRetentionRecoveryCapsule(
+      const capsule = buildZeroRetentionRecoveryCapsule(
         [
           new SystemMessage("system-a " + "a".repeat(20_000)),
           new SystemMessage("system-b " + "b".repeat(20_000)),
@@ -4130,7 +4139,7 @@ await runCase(
     const { agent, cleanup } = createAgentHarness();
     try {
       const exportService = (agent as any)
-        .fallbackCompactionHistoryExportService as PassChatTempExportService;
+        .core.fallbackExports.exportService as PassChatTempExportService;
       const filePath = await exportService.exportMarkdown({
         sessionId: "session-1",
         title: "recovery baseline",
@@ -4157,7 +4166,7 @@ await runCase(
         `${USER_INSERTED_INPUT_TAG}change the active task`,
       );
       assert.equal(
-        (agent as any).findActiveZeroRetentionRecovery("session-1", [
+        (agent as any).core.zeroRetention.findActiveZeroRetentionRecovery("session-1", [
           marker,
           insertedUser,
         ]),
@@ -4180,7 +4189,7 @@ await runCase(
         tool_call_id: "mutation-call",
       } as any);
       assert.equal(
-        (agent as any).findActiveZeroRetentionRecovery("session-1", [
+        (agent as any).core.zeroRetention.findActiveZeroRetentionRecovery("session-1", [
           marker,
           mutationCall,
           mutationResult,

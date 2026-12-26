@@ -579,6 +579,10 @@ const createService = (
   return service
 }
 
+const countPendingCompletionCallbacks = (service: TerminalService): number =>
+  Array.from((service as any).commandTasks.activeRuns.values() as Iterable<{ onFinished?: unknown }>)
+    .filter((run) => run.onFinished !== undefined).length
+
 const runCase = async (name: string, fn: () => Promise<void> | void): Promise<void> => {
   await fn()
   console.log(`PASS ${name}`)
@@ -650,7 +654,7 @@ const run = async (): Promise<void> => {
         rows: 24
       })
 
-      const controller = (service as any).outputFlowControllerByTerminal.get(
+      const controller = (service as any).output.flowControllers.get(
         'pre-attached-terminal'
       )
       assertCondition(
@@ -685,7 +689,7 @@ const run = async (): Promise<void> => {
 
       service.attachOutputConsumer(terminalId, consumerId)
       await service.createTerminal(config)
-      const firstController = (service as any).outputFlowControllerByTerminal.get(
+      const firstController = (service as any).output.flowControllers.get(
         terminalId
       )
       assertCondition(
@@ -695,7 +699,7 @@ const run = async (): Promise<void> => {
 
       service.kill(terminalId)
       await service.createTerminal(config)
-      const replacementController = (service as any).outputFlowControllerByTerminal.get(
+      const replacementController = (service as any).output.flowControllers.get(
         terminalId
       )
       assertCondition(
@@ -781,7 +785,7 @@ const run = async (): Promise<void> => {
       )
       service.detachOutputConsumer('atomic-output-snapshot', 'visible-consumer')
       service.detachOutputConsumer('atomic-output-snapshot', 'snapshot-observer')
-      const drained = await (service as any).outputFlowControllerByTerminal
+      const drained = await (service as any).output.flowControllers
         .get('atomic-output-snapshot')
         .waitForDrain(2_000)
       assertEqual(drained, true, 'headless parser should drain before test teardown')
@@ -848,7 +852,7 @@ const run = async (): Promise<void> => {
         service2.getBufferDelta(terminalId, 0).includes('persisted visible output'),
         'visible output should be hydrated into the bounded backend buffer before live output'
       )
-      const restoredHeadless = (service2 as any).headlessPtys.get(terminalId)
+      const restoredHeadless = (service2 as any).screens.getHeadless(terminalId)
       assertCondition(
         restoredHeadless?.buffer.active.length > 0,
         'headless xterm should be replayed from the durable visible stream'
@@ -871,7 +875,7 @@ const run = async (): Promise<void> => {
       }
       await service.createTerminal(config)
 
-      const persistenceStore = (service as any).terminalPersistenceStore as TerminalPersistenceStore
+      const persistenceStore = (service as any).persistence.terminalPersistenceStore as TerminalPersistenceStore
       persistenceStore.appendVisibleStream(terminalId, 0, 'closed tab history\\r\\n')
       persistenceStore.flush()
       const originalDelete = persistenceStore.deleteTerminalVisibleHistory.bind(persistenceStore)
@@ -968,8 +972,8 @@ const run = async (): Promise<void> => {
       await sleep(250)
       backend2.emitDataForTerminalId(terminalId, 'dir\r\n\x1b[3;1HDirectory: C:\\\r\n\x1b[5;1HPS C:\\> ')
       await sleep(250)
-      const headless = (service2 as any).headlessPtys.get(terminalId)
-      const shadow = (service2 as any).pseudoconsoleShadowByTerminal.get(terminalId)
+      const headless = (service2 as any).screens.getHeadless(terminalId)
+      const shadow = (service2 as any).launcher.deps.pseudoconsole.shadows.get(terminalId)?.screen
       assertCondition(shadow, 'ConPTY shadow screen should exist for the runtime')
       const rows = (): string[] => {
         const out: string[] = []
@@ -993,7 +997,7 @@ const run = async (): Promise<void> => {
       )
 
       // Renderer-only rows (agent transcript) followed by ConPTY's own prompt.
-      ;(service2 as any).appendSyntheticDisplayData(
+      ;(service2 as any).output.appendSyntheticDisplayData(
         terminalId,
         'agent transcript 1\r\nagent transcript 2\r\nagent transcript 3\r\n'
       )
@@ -1936,7 +1940,7 @@ const run = async (): Promise<void> => {
       service.kill(config.id)
       await sleep(0)
       assertEqual(
-        (service as any).terminalLifecycleEpochByTerminal.has(config.id),
+        (service as any).launcher.deps.lifecycle.records.has(config.id),
         false,
         'an idle closed terminal should release its lifecycle epoch without ABA risk'
       )
@@ -1981,7 +1985,7 @@ const run = async (): Promise<void> => {
         'cleanup failure must prevent a second backend spawn'
       )
       assertEqual(
-        (service as any).pendingUnboundRuntimeCleanupByTerminal.has(config.id),
+        (service as any).launcher.deps.lifecycle.records.get(config.id)?.unboundRuntime !== undefined,
         true,
         'failed stale cleanup should retain an explicit retry fence'
       )
@@ -1994,7 +1998,7 @@ const run = async (): Promise<void> => {
         'a later lifecycle operation should retry cleanup and then bind safely'
       )
       assertEqual(
-        (service as any).pendingUnboundRuntimeCleanupByTerminal.has(config.id),
+        (service as any).launcher.deps.lifecycle.records.get(config.id)?.unboundRuntime !== undefined,
         false,
         'successful cleanup retry should release the stale-runtime fence'
       )
@@ -2242,15 +2246,15 @@ const run = async (): Promise<void> => {
         cols: 80,
         rows: 24
       })
-      await (service as any).outputFlowControllerByTerminal
+      await (service as any).output.flowControllers
         .get(terminalId)
         .waitForDrain(2_000)
       backend.emitDataForTerminalId(terminalId, 'before-parser-failure\r\n')
-      await (service as any).outputFlowControllerByTerminal
+      await (service as any).output.flowControllers
         .get(terminalId)
         .waitForDrain(2_000)
 
-      const retiringHeadless = (service as any).headlessPtys.get(terminalId)
+      const retiringHeadless = (service as any).screens.getHeadless(terminalId)
       const originalWrite = retiringHeadless.write.bind(retiringHeadless)
       retiringHeadless.write = (data: string, callback?: () => void): void => {
         if (data.includes('trigger-parser-failure')) {
@@ -2261,7 +2265,7 @@ const run = async (): Promise<void> => {
       backend.emitDataForTerminalId(terminalId, 'trigger-parser-failure\r\n')
       await sleep(100)
 
-      const replacementHeadless = (service as any).headlessPtys.get(terminalId)
+      const replacementHeadless = (service as any).screens.getHeadless(terminalId)
       assertCondition(
         replacementHeadless !== retiringHeadless,
         'output failure must replace the poisoned headless parser before restart'
@@ -2288,7 +2292,7 @@ const run = async (): Promise<void> => {
       )
 
       backend.emitDataForTerminalId(terminalId, 'after-parser-restart\r\n')
-      await (service as any).outputFlowControllerByTerminal
+      await (service as any).output.flowControllers
         .get(terminalId)
         .waitForDrain(2_000)
       assertCondition(
@@ -2311,10 +2315,10 @@ const run = async (): Promise<void> => {
         rows: 24
       })
       backend1.emitDataForTerminalId(terminalId, 'before-durable-parser-failure\r\n')
-      await (service1 as any).outputFlowControllerByTerminal
+      await (service1 as any).output.flowControllers
         .get(terminalId)
         .waitForDrain(2_000)
-      const retiringHeadless = (service1 as any).headlessPtys.get(terminalId)
+      const retiringHeadless = (service1 as any).screens.getHeadless(terminalId)
       const originalWrite = retiringHeadless.write.bind(retiringHeadless)
       retiringHeadless.write = (data: string, callback?: () => void): void => {
         if (data.includes('durable-trigger-parser-failure')) {
@@ -2781,11 +2785,11 @@ const run = async (): Promise<void> => {
       })
       backend.setInitializationStateForTerminalId(terminalId, 'ready')
       backend.emitDataForTerminalId(terminalId, 'ssh-before-parser-failure\r\n')
-      await (service as any).outputFlowControllerByTerminal
+      await (service as any).output.flowControllers
         .get(terminalId)
         .waitForDrain(2_000)
 
-      const retiringHeadless = (service as any).headlessPtys.get(terminalId)
+      const retiringHeadless = (service as any).screens.getHeadless(terminalId)
       const originalWrite = retiringHeadless.write.bind(retiringHeadless)
       retiringHeadless.write = (data: string, callback?: () => void): void => {
         if (data.includes('ssh-trigger-parser-failure')) {
@@ -2805,7 +2809,7 @@ const run = async (): Promise<void> => {
       )
 
       await service.reconnectTerminal(terminalId)
-      const replacementHeadless = (service as any).headlessPtys.get(terminalId)
+      const replacementHeadless = (service as any).screens.getHeadless(terminalId)
       assertCondition(
         replacementHeadless !== retiringHeadless,
         'SSH reconnect must not bind a new runtime to the poisoned headless parser'
@@ -2820,7 +2824,7 @@ const run = async (): Promise<void> => {
 
       backend.setInitializationStateForTerminalId(terminalId, 'ready')
       backend.emitDataForTerminalId(terminalId, 'ssh-after-parser-reconnect\r\n')
-      await (service as any).outputFlowControllerByTerminal
+      await (service as any).output.flowControllers
         .get(terminalId)
         .waitForDrain(2_000)
       assertCondition(
@@ -3208,7 +3212,7 @@ const run = async (): Promise<void> => {
       const taskId = await service.runCommandNoWait(terminal.id, 'sleep 60', (result) => {
         completionResult = result
         callbackObservedCleanState =
-          !(service as any).activeTaskByTerminal.has(terminal.id) && !(service as any).tasksByTerminal.has(terminal.id)
+          !(service as any).commandTasks.hasActiveRun(terminal.id) && !(service as any).commandTasks.liveTasks.has(terminal.id)
       })
 
       service.kill(terminal.id)
@@ -3225,7 +3229,7 @@ const run = async (): Promise<void> => {
         'terminal close should report that the active command did not reach a definitive completion boundary'
       )
       assertEqual(
-        (service as any).onTaskFinishedCallbacks.size,
+        countPendingCompletionCallbacks(service),
         0,
         'terminal close should not leak command completion callbacks'
       )
@@ -3245,7 +3249,7 @@ const run = async (): Promise<void> => {
         'the detached snapshot must preserve why capture ended without a trusted boundary'
       )
       assertEqual(
-        (service as any).detachedTasksByTerminal.has(terminal.id),
+        (service as any).commandTasks.detachedTasks.has(terminal.id),
         true,
         'closed command history should use a detached namespace'
       )
@@ -3293,7 +3297,7 @@ const run = async (): Promise<void> => {
       )
       assertEqual(result.stdoutDelta, '', 'terminal lifecycle status must not become captured command output')
       assertEqual(
-        (service as any).tasksByTerminal.has(terminal.id),
+        (service as any).commandTasks.liveTasks.has(terminal.id),
         false,
         'settling a closed command wait should remove the live execution namespace'
       )
@@ -3303,7 +3307,7 @@ const run = async (): Promise<void> => {
         'settling a closed command wait should retain bounded read-only history'
       )
       assertEqual(
-        (service as any).activeTaskByTerminal.has(terminal.id),
+        (service as any).commandTasks.hasActiveRun(terminal.id),
         false,
         'settling a closed command wait should clear the active task index'
       )
@@ -3337,7 +3341,7 @@ const run = async (): Promise<void> => {
         'backend kill error should still be reported to the caller'
       )
       assertEqual(
-        (service as any).onTaskFinishedCallbacks.size,
+        countPendingCompletionCallbacks(service),
         1,
         'failed close should restore the still-active command callback'
       )

@@ -180,9 +180,9 @@ runCase('the scan covers the call-site sources, and the model layer is where cli
   const files = productionSources()
   const relative = new Set(files.map((file) => path.relative(repoRoot, file)))
   for (const required of [
-    'packages/backend/src/services/AgentService_v2.ts',
+    'packages/backend/src/services/agent/graph/nodes/mainModelStream.ts',
+    'packages/backend/src/services/agent/modelDecisions.ts',
     'packages/backend/src/services/TerminalCommandDraftService.ts',
-    'packages/backend/src/services/AgentHelper/helpers.ts',
     'packages/backend/src/services/AgentHelper/utils/model_config.ts',
     'packages/backend/src/services/model/callGate.ts',
     'packages/backend/src/services/model/adapters/openaiChat.ts'
@@ -253,7 +253,7 @@ runCase('no model-layer source imports AgentHelper', () => {
     assert.deepEqual(violationsIn('/x.ts', line, MODEL_LAYER_FORBIDDEN), [], line)
   }
   // positive control: the agent does import AgentHelper, so the rule matches real code
-  const agent = path.join(repoRoot, 'packages/backend/src/services/AgentService_v2.ts')
+  const agent = path.join(repoRoot, 'packages/backend/src/services/agent/graph/nodes/mainModelStream.ts')
   assert.ok(violationsIn(agent, fs.readFileSync(agent, 'utf8'), MODEL_LAYER_FORBIDDEN).length > 0)
 
   const inModel = productionSources().filter((file) => file.startsWith(MODEL_DIR))

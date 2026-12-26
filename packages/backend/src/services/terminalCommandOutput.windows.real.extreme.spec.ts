@@ -144,7 +144,7 @@ const run = async (): Promise<void> => {
 
   const config = loadSavedConnection()
   const service = new TerminalService()
-  const sshBackend = (service as any).getBackend('ssh') as any
+  const sshBackend = (service as any).backends.get('ssh') as any
   const forceFirstInitRetry = process.argv.includes(FORCE_FIRST_INIT_RETRY_FLAG)
   let initializationLaunchCount = 0
   let initializationRetryCount = 0

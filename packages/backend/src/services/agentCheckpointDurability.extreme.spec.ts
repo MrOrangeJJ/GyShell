@@ -267,12 +267,12 @@ async function measureCheckpointSerialization(durability?: "exit"): Promise<{
 await runCase("agent runs use exit-only checkpoint durability", async () => {
   const agent = createAgent();
   let invokeConfig: any;
-  (agent as any).ensureSessionModelBinding = () => ({
+  (agent as any).core.modelBindings.ensureSessionModelBinding = () => ({
     globalMaxTokens: 200_000,
     thinkingMaxTokens: 200_000,
     compactionMaxTokens: 200_000,
   });
-  (agent as any).graph = {
+  (agent as any).core.graph.compiled = {
     invoke: async (_state: any, config: any) => {
       invokeConfig = config;
       return { messages: [] };
@@ -360,7 +360,7 @@ await runCase(
   "production graph wiring and direct saver APIs exclude every transient channel before serialization",
   async () => {
     const agent = createAgent();
-    const productionChannels = (agent as any).graph.channels;
+    const productionChannels = (agent as any).core.graph.compiled.channels;
     assert.equal(
       productionChannels.pendingToolCalls instanceof
         NonPersistedLastValueChannel,
@@ -761,23 +761,29 @@ await runCase(
         },
       ],
     ]);
-    (agent as any).graph = {
+    (agent as any).core.graph.compiled = {
       getState: async (config: any) =>
         snapshots.get(config.configurable.thread_id),
     };
-    (agent as any).abortedMessagesByRunId.set(
+    const runs = (agent as any).core.runs;
+    runs.open({
+      physicalRunId: "PROCESS_LOCAL_PHYSICAL_RUN_MARKER",
+      sessionId: "checkpoint-session-save",
+    });
+    runs.open({ physicalRunId: "123", sessionId: "wrong-type-physical-run" });
+    runs.captureAbortedMessages(
       "PROCESS_LOCAL_PHYSICAL_RUN_MARKER",
       [new AIMessage("exact-run interrupted durable response")],
     );
-    (agent as any).abortedMessagesByRunId.set("123", [
+    runs.captureAbortedMessages("123", [
       new AIMessage("wrong-type run identity must not match this message"),
     ]);
 
-    await (agent as any).trySaveSessionFromCheckpoint(
+    await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint(
       "checkpoint-session-save",
       "PROCESS_LOCAL_PHYSICAL_RUN_MARKER",
     );
-    await (agent as any).trySaveSessionFromCheckpoint(
+    await (agent as any).core.checkpointRecovery.trySaveSessionFromCheckpoint(
       "wrong-type-physical-run",
       123,
     );
@@ -815,7 +821,7 @@ await runCase(
       false,
     );
     assert.equal(
-      (agent as any).abortedMessagesByRunId.has("123"),
+      Boolean(runs.find("123").abortedMessages),
       true,
       "a numeric physicalRunId must not be coerced into an existing string map key",
     );
