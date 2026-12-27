@@ -1,3 +1,5 @@
+import { takeOverFileAttributes } from './terminal/filesystem/fileAttributes'
+import { BASH_PROMPT_MARKS, ZSH_PROMPT_MARKS } from './terminal/shell/promptMarks'
 import * as pty from 'node-pty'
 import { buildLocalShellEnvironment } from './terminal/localShellEnvironment'
 import {
@@ -59,6 +61,7 @@ import {
   buildInitializationReadyMarker,
   buildPowerShellInitializationReadyMarker,
   buildPowerShellInitializationReadySequence,
+  buildBashDebugTrapRecovery,
   buildUnixCommandDispatcherScript,
   consumeInitializationReadyRecord,
 } from './terminal/CommandStreamProtocol'
@@ -946,6 +949,7 @@ export class NodePtyBackend implements TerminalBackend {
       const commandNonceName = `${privateIdentifierPrefix}_command_nonce`
       const inCommandName = `${privateIdentifierPrefix}_in_command`
       const dispatchActiveName = `${privateIdentifierPrefix}_dispatch_active`
+      const dispatchInterruptedName = `${privateIdentifierPrefix}_dispatch_interrupted`
       const dispatchCompletionReadyName = `${privateIdentifierPrefix}_dispatch_completion_ready`
       const dispatcherName = `${privateIdentifierPrefix}_dispatch`
       const savedPromptEolName = `${privateIdentifierPrefix}_saved_prompt_eol_mark`
@@ -995,7 +999,7 @@ export class NodePtyBackend implements TerminalBackend {
           // user login profile replaced the hook arrays during startup.
           `autoload -Uz add-zsh-hook 2>/dev/null || true\n` +
           `add-zsh-hook preexec ${preexecHookName}\n` +
-          `precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})\n` +
+          `typeset -ga precmd_functions; precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})\n` +
           `precmd_functions=(\${precmd_functions:#${precmdHookName}} ${precmdHookName})\n` +
           `export ZDOTDIR="\${${userZdotDirEnv}:-$HOME}"\n` +
           `unset ${userZdotDirEnv}\n`,
@@ -1017,15 +1021,16 @@ export class NodePtyBackend implements TerminalBackend {
         `typeset -gi ${dispatchCompletionReadyName}=0\n` +
         `typeset -g ${savedPromptEolName}=\n` +
         `typeset -gi ${savedExitName}=0\n` +
-        `${preexecHookName}() { if [[ "\${1-}" == ${dispatcherName}\\ * ]]; then return 0; fi; (( ${commandSequenceName} += 1 )); ${inCommandName}=1; ${savedPromptEolName}=\${PROMPT_EOL_MARK-}; builtin printf -v ${commandNonceName} "%04x%04x%04x%04x%04x%04x%04x%04x" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"; PROMPT_EOL_MARK="$(builtin printf "\\\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}")$${savedPromptEolName}"; builtin printf "\\\\033]1337;${commandMarkerPrefix}preexec;seq=%s;nonce=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}"; }\n` +
+        `${preexecHookName}() { ${ZSH_PROMPT_MARKS.unmark}; if [[ "\${1-}" == ${dispatcherName}\\ * ]]; then return 0; fi; (( ${commandSequenceName} += 1 )); ${inCommandName}=1; ${savedPromptEolName}=\${PROMPT_EOL_MARK-}; builtin printf -v ${commandNonceName} "%04x%04x%04x%04x%04x%04x%04x%04x" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"; PROMPT_EOL_MARK="$(builtin printf "\\\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}")$${savedPromptEolName}"; builtin printf "\\\\033]1337;${commandMarkerPrefix}preexec;seq=%s;nonce=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}"; }\n` +
         // PROMPT_EOL_MARK is only rendered when zsh needs to repair a missing
         // trailing newline. Always close the command transcript in our first
         // precmd hook as well, before any user hook can print prompt content.
-        `${precmdBeginHookName}() { local prior=$?; if [ "\${${dispatchCompletionReadyName}-0}" != 1 ]; then ${savedExitName}=$prior; fi; builtin printf "\\\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}"; }\n` +
-        `${precmdHookName}() { local ec=$${savedExitName} cwd_b64 home_b64; cwd_b64=$(printf "%s" "$PWD" | base64 | tr -d "\\n"); home_b64=$(printf "%s" "$HOME" | base64 | tr -d "\\n"); builtin printf "\\\\033]1337;${commandMarkerPrefix}precmd;seq=%s;nonce=%s;ec=%s;cwd_b64=%s;home_b64=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}" "$ec" "$cwd_b64" "$home_b64"; PROMPT_EOL_MARK=$${savedPromptEolName}; ${dispatchCompletionReadyName}=0; ${inCommandName}=0; ${dispatchActiveName}=0; return "$ec"; }\n` +
+        // Zsh leaves 0, 2 or 130 behind after Ctrl+C in a loop, by chance.
+        `${precmdBeginHookName}() { local prior=$?; setopt local_options no_err_exit no_err_return; if [ "\${${dispatchCompletionReadyName}-0}" != 1 ]; then if [ "\${${dispatchInterruptedName}-0}" = 1 ]; then prior=130; fi; ${savedExitName}=$prior; fi; builtin printf "\\\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}"; }\n` +
+        `${precmdHookName}() { local ec=$${savedExitName} cwd_b64 home_b64; setopt local_options no_err_exit no_err_return; cwd_b64=$(printf "%s" "$PWD" | base64 | tr -d "\\n"); home_b64=$(printf "%s" "$HOME" | base64 | tr -d "\\n"); ${ZSH_PROMPT_MARKS.mark}; builtin printf "\\\\033]1337;${commandMarkerPrefix}precmd;seq=%s;nonce=%s;ec=%s;cwd_b64=%s;home_b64=%s\\\\007" "$${commandSequenceName}" "$${commandNonceName}" "$ec" "$cwd_b64" "$home_b64"; PROMPT_EOL_MARK=$${savedPromptEolName}; ${dispatchCompletionReadyName}=0; ${inCommandName}=0; ${dispatchActiveName}=0; return "$ec"; }\n` +
         `${buildUnixCommandDispatcherScript(runtimeToken!)}\n` +
         `add-zsh-hook preexec ${preexecHookName}\n` +
-        `precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})\n` +
+        `typeset -ga precmd_functions; precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})\n` +
         `precmd_functions=(\${precmd_functions:#${precmdHookName}} ${precmdHookName})\n`
       fs.writeFileSync(rcPath, script, 'utf8')
 
@@ -1084,16 +1089,17 @@ export class NodePtyBackend implements TerminalBackend {
         '  # DEBUG trap fires a lot; only emit once per user command.',
         '  # Avoid firing for PROMPT_COMMAND / our own helper.',
         '  case "$BASH_COMMAND" in',
-        `    ${dispatcherName}*|${completionName}*|${precmdBeginHookName}*|${precmdHookName}*|${preexecHookName}* ) return "$${debugPriorName}" ;;`,
+        `    ${dispatcherName}*|${completionName}*|${precmdBeginHookName}*|${precmdHookName}*|${preexecHookName}* ) return 0 ;;`,
         '  esac',
-        `  case "\${FUNCNAME[1]-}" in ${dispatcherName}|${completionName}) return "$${debugPriorName}" ;; esac`,
+        `  case "\${FUNCNAME[1]-}" in ${dispatcherName}|${completionName}) return 0 ;; esac`,
         `  if [ "$${inCommandName}" = "0" ]; then`,
         `    ${inCommandName}=1`,
+        `    ${BASH_PROMPT_MARKS.unmark}`,
         `    ${commandSequenceName}=$(($${commandSequenceName} + 1))`,
         `    printf -v ${commandNonceName} "%04x%04x%04x%04x%04x%04x%04x%04x" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"`,
         `    builtin printf "\\033]1337;${commandMarkerPrefix}preexec;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"`,
         '  fi',
-        `  return "$${debugPriorName}"`,
+        `  return 0`,
         '}',
         buildUnixCommandDispatcherScript(runtimeToken!),
         `if ! shopt -q extdebug; then trap '${preexecHookName}' DEBUG; fi`,
@@ -1101,6 +1107,7 @@ export class NodePtyBackend implements TerminalBackend {
         `${precmdBeginHookName}() {`,
         `  local ${debugPriorName}=$?`,
         `  if [ "\${${dispatchCompletionReadyName}-0}" != 1 ]; then ${savedExitName}="$${debugPriorName}"; fi`,
+        `  ${buildBashDebugTrapRecovery(privateIdentifierPrefix)}`,
         `  ${inCommandName}=1`,
         `  builtin printf "\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"`,
         '}',
@@ -1109,6 +1116,7 @@ export class NodePtyBackend implements TerminalBackend {
         '  local cwd_b64 home_b64',
         '  cwd_b64=$(printf "%s" "$PWD" | base64 | tr -d "\\n")',
         '  home_b64=$(printf "%s" "$HOME" | base64 | tr -d "\\n")',
+        `  ${BASH_PROMPT_MARKS.mark}`,
         `  builtin printf "\\033]1337;${commandMarkerPrefix}precmd;seq=%s;nonce=%s;ec=%s;cwd_b64=%s;home_b64=%s\\007" "$${commandSequenceName}" "$${commandNonceName}" "\${ec}" "\${cwd_b64}" "\${home_b64}"`,
         `  ${dispatchCompletionReadyName}=0`,
         `  ${inCommandName}=0`,
@@ -1671,18 +1679,26 @@ export class NodePtyBackend implements TerminalBackend {
   }
 
   async statFile(_ptyId: string, filePath: string): Promise<FileStatInfo> {
+    let isSymbolicLink = false
     try {
-      const stat = await fs.promises.stat(filePath)
+      const own = await fs.promises.lstat(filePath)
+      isSymbolicLink = own.isSymbolicLink()
+      const stat = isSymbolicLink ? await fs.promises.stat(filePath) : own
       const isDirectory = stat.isDirectory()
       return {
         exists: true,
         isDirectory,
+        ...(isSymbolicLink ? { isSymbolicLink } : {}),
+        ...(isSymbolicLink && isDirectory ? { realPath: await fs.promises.realpath(filePath) } : {}),
+        ...(!isDirectory && !stat.isFile() ? { isSpecial: true } : {}),
         size: isDirectory ? undefined : stat.size,
         modifiedAt: stat.mtimeMs,
+        ...(process.platform === 'win32' ? {} : { mode: stat.mode & 0o777 }),
       }
     } catch (err: any) {
-      if (err?.code === 'ENOENT') {
-        return { exists: false, isDirectory: false }
+      // A link can also lead in a circle.
+      if (err?.code === 'ENOENT' || (isSymbolicLink && err?.code === 'ELOOP')) {
+        return { exists: false, isDirectory: false, ...(isSymbolicLink ? { isSymbolicLink } : {}) }
       }
       throw err
     }
@@ -1722,12 +1738,12 @@ export class NodePtyBackend implements TerminalBackend {
     })
   }
 
-  async createDirectory(_ptyId: string, dirPath: string): Promise<void> {
-    await fs.promises.mkdir(dirPath)
+  async createDirectory(_ptyId: string, dirPath: string, mode?: number): Promise<void> {
+    await fs.promises.mkdir(dirPath, { mode })
   }
 
-  async createFile(_ptyId: string, filePath: string): Promise<void> {
-    const handle = await fs.promises.open(filePath, 'wx')
+  async createFile(_ptyId: string, filePath: string, mode?: number): Promise<void> {
+    const handle = await fs.promises.open(filePath, 'wx', mode)
     await handle.close()
   }
 
@@ -1746,6 +1762,19 @@ export class NodePtyBackend implements TerminalBackend {
 
   async renamePath(_ptyId: string, sourcePath: string, targetPath: string): Promise<void> {
     await fs.promises.rename(sourcePath, targetPath)
+  }
+
+  async restrictMode(_ptyId: string, filePath: string, mode: number): Promise<void> {
+    const current = (await fs.promises.stat(filePath)).mode & 0o7777
+    if ((current & mode) !== current) await fs.promises.chmod(filePath, current & mode)
+  }
+
+  async takeOverFileAttributes(_ptyId: string, fromPath: string, toPath: string): Promise<void> {
+    await takeOverFileAttributes(
+      { read: fs.promises.stat, chown: fs.promises.chown, chmod: fs.promises.chmod },
+      fromPath,
+      toPath
+    )
   }
 
   async writeFileBytes(_ptyId: string, filePath: string, content: Buffer): Promise<void> {

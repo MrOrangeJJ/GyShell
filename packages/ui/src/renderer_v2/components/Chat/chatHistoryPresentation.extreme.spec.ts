@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const stylesheet = readFileSync(join(currentDir, "chatHistory.scss"), "utf8");
 const component = readFileSync(join(currentDir, "ChatHistoryPanel.tsx"), "utf8");
+const store = readFileSync(
+  join(currentDir, "../../stores/ChatHistoryStore.ts"),
+  "utf8",
+);
 
 const selector = ".chat-history-item-title";
 const selectorStart = stylesheet.indexOf(`${selector} {`);
@@ -58,9 +62,14 @@ assert.doesNotMatch(
 );
 
 assert.match(
+  store,
+  /displayTitle = normalizeSessionTitleText\(chat\.title\)/,
+  "history session titles should be the full normalized text",
+);
+assert.match(
   component,
-  /\{normalizeSessionTitleText\(session\.title\)\}/,
-  "history session titles should pass full normalized text to CSS clamping",
+  /highlightWords\(\s*chat\.displayTitle,/,
+  "history session titles should pass that text to CSS clamping",
 );
 assert.doesNotMatch(
   component,

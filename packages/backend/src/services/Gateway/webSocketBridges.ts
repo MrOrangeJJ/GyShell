@@ -26,33 +26,17 @@ import {
   setSkillEnabled,
   summarizeTerminal,
 } from "./sharedOperations";
+import { createRemoteControlBridge } from "./remoteControlBridge";
 import { requireLiveTerminalBridgeTarget } from "./terminalBridgeAdmission";
 import { buildSkillStatusSummary } from "./toolingSummary";
 import type { IGatewayRuntime } from "./types";
 import type { CompleteWebSocketGatewayBridges } from "./webSocket/bridges";
 
 export interface WebSocketGatewayBridgeServices {
-  gatewayService: Pick<
-    IGatewayRuntime,
-    "broadcastRaw" | "waitForRunCompletion"
-  >;
-  terminalService: Pick<
-    TerminalService,
-    | "getDisplayTerminals"
-    | "getTerminalById"
-    | "getMonitorIdentity"
-    | "createTerminal"
-    | "reconnectTerminal"
-    | "write"
-    | "writePaths"
-    | "resize"
-    | "kill"
-    | "setSelection"
-    | "getBufferDelta"
-    | "getCurrentOffset"
-    | "getRenderMetadata"
-    | "getTerminalActivities"
-  >;
+  /** Where this GyShell keeps its data: how a client tells one instance from another. */
+  dataDir: string;
+  gatewayService: IGatewayRuntime;
+  terminalService: TerminalService;
   terminalCommandDraftService: Pick<
     TerminalCommandDraftService,
     "generateCommandDraft"
@@ -66,6 +50,8 @@ export interface WebSocketGatewayBridgeServices {
     | "writeTextFile"
     | "writeFileBase64"
     | "transferEntries"
+    | "readFileChunk"
+    | "writeFileChunk"
     | "createDirectory"
     | "createFile"
     | "deletePath"
@@ -79,7 +65,7 @@ export interface WebSocketGatewayBridgeServices {
     AgentService_v2,
     "exportHistory" | "getAllChatHistory" | "loadChatSession"
   >;
-  uiHistoryService: Pick<UIHistoryService, "getMessages">;
+  uiHistoryService: Pick<UIHistoryService, "getMessages" | "getFullMessagesByIds">;
   settingsService: ISettingsRuntime;
   agentSettingProfileService: Pick<
     AgentSettingProfileService,
@@ -130,6 +116,7 @@ export function createWebSocketGatewayBridges(
     settingsBridge: createSettingsBridge(services),
     commandPolicyBridge: createCommandPolicyBridge(services),
     toolsBridge: createToolsBridge(services),
+    remoteControlBridge: createRemoteControlBridge(services),
   };
 }
 
@@ -153,6 +140,8 @@ function createAgentBridge({
     getAllChatHistory: () => agentService.getAllChatHistory(),
     loadChatSession: (sessionId) => agentService.loadChatSession(sessionId),
     getUiMessages: (sessionId) => uiHistoryService.getMessages(sessionId),
+    getFullUiMessages: (sessionId, messageIds) =>
+      uiHistoryService.getFullMessagesByIds(sessionId, messageIds),
   };
 }
 

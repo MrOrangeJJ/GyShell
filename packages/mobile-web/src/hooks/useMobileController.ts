@@ -54,6 +54,7 @@ import {
   type SessionMeta,
   type SessionState,
   UiUpdateBootstrapBuffer,
+  settleQuestion,
 } from "../session-store";
 import {
   buildSessionMeta,
@@ -279,8 +280,8 @@ export interface MobileControllerActions {
   replyAsk: (message: ChatMessage, decision: "allow" | "deny") => Promise<void>;
   rollbackToMessage: (sessionId: string, messageId: string) => Promise<boolean>;
   /**
-   * The message as stored, when the copy shown is a bounded preview (`deferredPayload`): what a rollback restores.
-   * Null (with the error shown) when it cannot be loaded.
+   * All of a message whose copy here is a bounded preview (`deferredPayload`); it then takes the preview's place. Null
+   * (with the error shown) when it cannot be loaded.
    */
   loadFullMessage: (
     sessionId: string,
@@ -1894,53 +1895,56 @@ export function useMobileController(): {
     }
   }, [client]);
 
+  /** Changes a chat's messages as they are shown now: an update from the gateway may have replaced some meanwhile. */
+  const changeMessages = React.useCallback(
+    (
+      sessionId: string,
+      change: (messages: ChatMessage[]) => ChatMessage[],
+    ) => {
+      setView((previous) => {
+        const sessions = cloneSessionRecord(previous.sessions);
+        const current = sessions[sessionId];
+        if (!current) return previous;
+        const copy = cloneSession(current);
+        copy.messages = change(copy.messages);
+        sessions[sessionId] = copy;
+        return { ...previous, sessions };
+      });
+    },
+    [],
+  );
+
   const replyAsk = React.useCallback(
     async (message: ChatMessage, decision: "allow" | "deny") => {
       const activeSessionId = viewRef.current.activeSessionId;
       if (!activeSessionId) return;
 
       try {
-        if (message.metadata?.approvalId) {
-          await client.request("agent:replyCommandApproval", {
-            approvalId: message.metadata.approvalId,
+        const { ok } = await client.request<{ ok: boolean }>(
+          "agent:replyCommandApproval",
+          {
+            approvalId:
+              message.metadata?.approvalId ||
+              message.backendMessageId ||
+              message.id,
             decision,
-          });
-        } else {
-          await client.request("agent:replyMessage", {
-            messageId: message.backendMessageId || message.id,
-            payload: { decision },
-          });
-        }
-
-        setView((previous) => {
-          const sessions = cloneSessionRecord(previous.sessions);
-          const current = sessions[activeSessionId];
-          if (!current) return previous;
-
-          const copy = cloneSession(current);
-          copy.messages = copy.messages.map((item) => {
-            if (item.id !== message.id) return item;
-            return {
-              ...item,
-              metadata: {
-                ...(item.metadata ?? {}),
-                decision,
-              },
-            };
-          });
-          sessions[activeSessionId] = copy;
-
-          return {
+          },
+        );
+        changeMessages(activeSessionId, (messages) =>
+          // refused: nothing waits for this answer any more
+          settleQuestion(messages, message.id, ok ? decision : "unanswered"),
+        );
+        if (ok) {
+          setView((previous) => ({
             ...previous,
-            sessions,
             statusLine: `Decision sent: ${decision}`,
-          };
-        });
+          }));
+        }
       } catch (error) {
         setConnectionError(`Failed to send decision: ${safeError(error)}`);
       }
     },
-    [client],
+    [client, changeMessages],
   );
 
   const rollbackToMessage = React.useCallback(
@@ -2019,13 +2023,33 @@ export function useMobileController(): {
     async (sessionId: string, message: ChatMessage): Promise<ChatMessage | null> => {
       if (!message.deferredPayload?.fields.length) return message;
       try {
-        const messages = await client.request<ChatMessage[]>("agent:getUiMessages", {
-          id: sessionId,
-        });
-        const full = Array.isArray(messages)
-          ? messages.find((item) => item?.id === message.id)
-          : undefined;
-        if (full && !full.deferredPayload?.fields.length) return full;
+        const { messages } = await client.request<{ messages: ChatMessage[] }>(
+          "agent:getFullUiMessages",
+          { sessionId, messageIds: [message.id] },
+        );
+        const full = messages.find((item) => item.id === message.id);
+        if (full && !full.deferredPayload?.fields.length) {
+          // an earlier try may have failed
+          setConnectionError("");
+          changeMessages(sessionId, (messages) =>
+            messages.map((item) =>
+              item.id !== message.id
+                ? item
+                : {
+                    ...item,
+                    content: full.content,
+                    // it may have been answered while this was on its way
+                    metadata: {
+                      ...full.metadata,
+                      decision:
+                        item.metadata?.decision ?? full.metadata?.decision,
+                    },
+                    deferredPayload: undefined,
+                  },
+            ),
+          );
+          return full;
+        }
         setConnectionError("The message could not be loaded in full");
         return null;
       } catch (error) {
@@ -2033,7 +2057,7 @@ export function useMobileController(): {
         return null;
       }
     },
-    [client],
+    [client, changeMessages],
   );
 
   const setComposerValue = React.useCallback(
@@ -2154,7 +2178,10 @@ export function useMobileController(): {
             return;
           }
           await client.request<{ id: string }>("terminal:createTab", {
-            config: toSshConfig(entry, snapshot.connections),
+            config: {
+              ...toSshConfig(entry, snapshot.connections),
+              savedConnectionId: entry.id,
+            },
           });
         } else {
           await client.request<{ id: string }>("terminal:createTab", {

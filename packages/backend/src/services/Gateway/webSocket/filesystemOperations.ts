@@ -225,6 +225,7 @@ function readStartTransferParams(
       targetDirPath,
       ...withoutUndefined({
         mode: readOptionalTransferMode(params),
+        targetName: readOptionalString(params, "targetName"),
         transferId: readOptionalString(params, "transferId"),
         overwrite: readOptionalBoolean(params, "overwrite"),
         requireDistinctMachine: readOptionalBoolean(

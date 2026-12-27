@@ -86,7 +86,7 @@ When upgrading to v3.0.0, the first start upgrades `settings.json` (keeping `set
 `settings:set` over websocket RPC does **not** allow changing `settings.gateway.ws`.
 Gateway exposure policy changes should be done through desktop settings (or runtime env before startup).
 
-`settings:set` also refuses `models`. Model settings change one named change at a time through `settings:changeModels` (`gyll settings change-models`); see [`cli-usage.md`](./cli-usage.md).
+`settings:set` also refuses `models`. Model settings change one named change at a time through `settings:changeModels` (`gyll config settings models`); see [`cli-usage.md`](./cli-usage.md).
 
 ### 6. Security Checklist
 
@@ -184,7 +184,7 @@ npm --workspace @gyshell/gybackend run start
 通过 websocket RPC 调用 `settings:set` 时，**不允许**修改 `settings.gateway.ws`。
 网关暴露策略应通过桌面设置（或启动前环境变量）控制。
 
-`settings:set` 同样不能修改 `models`。模型设置需通过 `settings:changeModels`（`gyll settings change-models`）每次提交一个变更，详见 [`cli-usage.md`](./cli-usage.md)。
+`settings:set` 同样不能修改 `models`。模型设置需通过 `settings:changeModels`（`gyll config settings models`）每次提交一个变更，详见 [`cli-usage.md`](./cli-usage.md)。
 
 ### 6. 安全建议清单
 

@@ -10,6 +10,26 @@ export interface ChatTextGeometryShape {
   blankLineCount: number
 }
 
+/** What became of a question whether something may run. `unanswered`: its run ended, and nothing waits for an answer. */
+export type ApprovalState = 'allow' | 'deny' | 'unanswered'
+
+/**
+ * Whether the call a question was about has a row of its own by now. That row says what became of it, so the question
+ * has nothing left to say, least of all that nothing ran.
+ */
+export const hasRowOfItsCall = <
+  Message extends { type: string; backendMessageId?: string },
+>(
+  question: Message,
+  messages: Iterable<Message>,
+): boolean => {
+  if (!question.backendMessageId) return false
+  for (const { type, backendMessageId } of messages) {
+    if (type !== 'ask' && backendMessageId === question.backendMessageId) return true
+  }
+  return false
+}
+
 export type ChatGeometryDeferredField =
   | 'content'
   | 'output'
@@ -21,6 +41,9 @@ export type ChatGeometryDeferredField =
 export interface ChatMessageGeometryMetadata {
   tabName?: string
   commandId?: string
+  intent?: string
+  terminalId?: string
+  durationMs?: number
   exitCode?: number
   filePath?: string
   action?: 'created' | 'edited' | 'error'
@@ -32,7 +55,7 @@ export interface ChatMessageGeometryMetadata {
   subToolHint?: string
   subToolLevel?: 'info' | 'warning' | 'error'
   approvalId?: string
-  decision?: 'allow' | 'deny'
+  decision?: ApprovalState
   command?: string
   modelName?: string
   totalTokens?: number

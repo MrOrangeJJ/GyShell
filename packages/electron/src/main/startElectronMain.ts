@@ -52,11 +52,13 @@ import {
 import { MobileWebServerService } from "../services/MobileWebServerService";
 import { ResourceMonitorService } from "../../../backend/src/services/ResourceMonitorService";
 import { MonitorWindowRegistry } from "./MonitorWindowRegistry";
+import { ChatDraftExchange } from "./ChatDraftExchange";
 import {
   DetachedWindowRegistry,
   normalizeDetachedWindowInitialState,
   normalizeDetachedWindowOpenOptions,
   normalizeDetachedWindowTabOwnership,
+  normalizeDetachedWindowTabTarget,
 } from "./DetachedWindowRegistry";
 import {
   normalizeAppWindowCreationOptions,
@@ -98,9 +100,11 @@ import type {
   MonitorIpcRequests,
   WindowControlIpcRequests,
   WindowingIpcRequests,
+  WindowingIpcSyncRequests,
 } from "../gateway/ipcContract/desktopIpc";
 import {
   registerIpcRequests,
+  registerIpcSyncRequests,
   sendIpcEvent,
 } from "../gateway/ipcRegistration";
 import { RendererSessionRegistrationGate } from "../gateway/rendererSessionRegistrationGate";
@@ -135,6 +139,7 @@ let mobileWebServerService: MobileWebServerService | null = null;
 let resourceMonitorService: ResourceMonitorService;
 let monitorWindowRegistry: MonitorWindowRegistry;
 const detachedWindowRegistry = new DetachedWindowRegistry<BrowserWindow>();
+const chatDraftExchange = new ChatDraftExchange();
 let historyStore: HistorySqliteStore | null = null;
 let sleepBlockerService: SleepBlockerService | null = null;
 let agentSettingProfileService: AgentSettingProfileService;
@@ -302,6 +307,20 @@ const installRendererRecoveryHandlers = (
   });
 };
 
+/** Tells the windows that drafts of these chats can be collected; `from` left them itself. */
+const announceChatDrafts = (
+  sessionIds: string[],
+  from?: BrowserWindow,
+): void => {
+  if (sessionIds.length === 0) return;
+  BrowserWindow.getAllWindows().forEach((win) => {
+    if (win === from || win.isDestroyed() || win.webContents.isDestroyed()) {
+      return;
+    }
+    sendIpcEvent(win.webContents, "windowing:chatDraftsLeft", { sessionIds });
+  });
+};
+
 function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
   const normalizedOptions = normalizeAppWindowCreationOptions(options);
   if (!normalizedOptions) {
@@ -358,7 +377,10 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
     themeStore.getCustomThemes(),
   );
 
+  const takesFocus =
+    normalizedOptions.role === "main" || normalizedOptions.focus;
   const windowInstance = new BrowserWindow({
+    show: takesFocus,
     width,
     height,
     x,
@@ -439,6 +461,7 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
   }
 
   applyPlatformWindowTweaks(windowInstance);
+  if (!takesFocus) windowInstance.showInactive();
 
   if (isMainWindow) {
     windowInstance.on("close", () => {
@@ -464,7 +487,10 @@ function createWindow(options?: AppWindowCreationOptions): BrowserWindow {
     });
   }
 
+  const windowId = windowInstance.id;
   windowInstance.on("closed", () => {
+    // before the tabs go back: the window that gets a chat finds its draft
+    announceChatDrafts(chatDraftExchange.releaseClosedWindow(windowId));
     if (isMainWindow) {
       mainWindow = null;
       return;
@@ -806,6 +832,7 @@ export async function startElectronMain(): Promise<void> {
         }
         gatewayService.registerTransport(new ElectronWindowTransport());
         const webSocketBridges = createWebSocketGatewayBridges({
+          dataDir: storeDir,
           gatewayService,
           terminalService,
           terminalCommandDraftService,
@@ -914,6 +941,15 @@ export async function startElectronMain(): Promise<void> {
           },
         });
 
+        registerIpcSyncRequests<WindowingIpcSyncRequests>({
+          "windowing:leaveChatDraftsForClose": (event, parcels) => {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (senderWindow) {
+              chatDraftExchange.leaveForClose(senderWindow.id, parcels);
+            }
+          },
+        });
+
         registerIpcRequests<WindowingIpcRequests>({
           "windowing:openDetached": async (
             event,
@@ -959,8 +995,9 @@ export async function startElectronMain(): Promise<void> {
             }
             if (focusTarget) {
               const existingWindow =
-                detachedWindowRegistry.focusWindowHostingTab(
+                detachedWindowRegistry.raiseWindowHostingTab(
                   focusTarget,
+                  senderWindow,
                 );
               if (existingWindow) {
                 if (!existingWindow.webContents.isDestroyed()) {
@@ -987,6 +1024,9 @@ export async function startElectronMain(): Promise<void> {
               detachedStateToken: token,
               sourceClientId: normalizedSourceClientId,
               tabOwnership: normalizedOptions.tabOwnership,
+              ...(focusTarget?.focus !== undefined
+                ? { focus: focusTarget.focus }
+                : {}),
             });
             // Same turn as the creation: the new renderer cannot ask for its
             // state before it is attached.
@@ -1045,11 +1085,58 @@ export async function startElectronMain(): Promise<void> {
             }
             return {
               ok: true,
-              registered: detachedWindowRegistry.updateOwnership(
-                senderWindow,
-                normalizedOwnership,
-              ),
+              registered:
+                senderWindow === mainWindow
+                  ? detachedWindowRegistry.updateMainWindowTabs(
+                      senderWindow,
+                      normalizedOwnership,
+                    )
+                  : detachedWindowRegistry.updateOwnership(
+                      senderWindow,
+                      normalizedOwnership,
+                    ),
             };
+          },
+          "windowing:showTab": async (event, target) => {
+            const normalizedTarget = normalizeDetachedWindowTabTarget(target);
+            if (!normalizedTarget) {
+              throw new Error("Invalid tab target.");
+            }
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (!senderWindow || senderWindow.isDestroyed()) {
+              throw new Error("Failed to resolve source window.");
+            }
+            const hostWindow =
+              detachedWindowRegistry.raiseOtherWindowHostingTab(
+                normalizedTarget,
+                senderWindow,
+              );
+            if (!hostWindow || hostWindow.webContents.isDestroyed()) {
+              return { ok: false };
+            }
+            sendIpcEvent(
+              hostWindow.webContents,
+              "windowing:activateTab",
+              normalizedTarget,
+            );
+            return { ok: true };
+          },
+          "windowing:leaveChatDrafts": async (event, parcels) => {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (!senderWindow || senderWindow.isDestroyed()) {
+              throw new Error("Failed to resolve source window.");
+            }
+            chatDraftExchange.leave(parcels);
+            announceChatDrafts(
+              parcels.map((parcel) => parcel.sessionId),
+              senderWindow,
+            );
+          },
+          "windowing:collectChatDrafts": async (event, sessionIds) => {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            return senderWindow && !senderWindow.isDestroyed()
+              ? chatDraftExchange.collect(senderWindow.id, sessionIds)
+              : [];
           },
           "windowing:closeDetachedWindows": async (event) => {
             const senderWindow = BrowserWindow.fromWebContents(event.sender);

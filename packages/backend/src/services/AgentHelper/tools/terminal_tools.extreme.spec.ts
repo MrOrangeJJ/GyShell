@@ -1,3 +1,4 @@
+import type { CommandApprovalOutcome } from '../../../command-policy/FileCommandPolicyStore'
 import type { TerminalTab } from '../../../types'
 import type { ICommandPolicyRuntime } from '../../runtimeContracts'
 import type {
@@ -56,6 +57,10 @@ class FakeCommandPolicyRuntime implements ICommandPolicyRuntime {
   evaluateCalls = 0
   approvalCalls = 0
 
+  async matchRules() {
+    return { strictest: 'allow' as const, covered: false }
+  }
+
   setFeedbackWaiter(): void {}
 
   getPolicyFilePath(): string {
@@ -79,9 +84,9 @@ class FakeCommandPolicyRuntime implements ICommandPolicyRuntime {
     return 'allow'
   }
 
-  async requestApproval(): Promise<boolean> {
+  async requestApproval(): Promise<CommandApprovalOutcome> {
     this.approvalCalls += 1
-    return true
+    return 'allow'
   }
 }
 
@@ -243,7 +248,8 @@ class FakeTerminalService {
       status: 'finished' as const,
       startOffset: 0,
       output: 'retained command output\n',
-      startTime: Date.now()
+      startTime: 1_000,
+      endTime: 1_030
     }
   }
 
@@ -301,6 +307,145 @@ function createContext(
 }
 
 async function run(): Promise<void> {
+  // The wait for "skip wait" is heard while the command is waited for, and not a moment longer.
+  for (const ending of ['finished', 'failed'] as const) {
+    const terminalService = new FakeTerminalService('ready')
+    const { context } = createContext(terminalService)
+    let listener: AbortSignal | undefined
+    let heardWhileRunning = false
+    context.waitForFeedback = (async (_id: string, _timeout: unknown, signal: AbortSignal) => {
+      listener = signal
+      return null
+    }) as any
+    ;(terminalService as any).runCommandAndWait = async () => {
+      heardWhileRunning = listener !== undefined && !listener.aborted
+      if (ending === 'failed') throw new Error('terminal went away')
+      return { stdoutDelta: 'ok', exitCode: 0, history_command_match_id: 'id', executionState: 'finished' }
+    }
+    await runCommand({ terminalId: 'ssh-disconnected', command: 'make', waitMode: 'wait' } as any, context)
+    assertEqual(heardWhileRunning, true, `${ending}: skipping is heard while the command is waited for`)
+    assertEqual(listener?.aborted, true, `${ending}: and no longer after it`)
+  }
+
+  // Typed input is judged as the shell gets it, and the user is asked about that, not about the names of the keys.
+  for (const [verdict, answer] of [
+    ['deny', 'allow'],
+    ['ask', 'allow'],
+    ['ask', 'deny'],
+    ['ask', 'expired'],
+    ['allow', 'deny']
+  ] as const) {
+    const terminalService = new FakeTerminalService('ready')
+    const policy = new FakeCommandPolicyRuntime()
+    let asked: any
+    policy.evaluate = (async (text: string) => (text === 'rm -f x' ? verdict : 'allow')) as any
+    policy.requestApproval = (async (request: any) => {
+      asked = request
+      return answer
+    }) as any
+    const { context, events } = createContext(terminalService, policy)
+    const result = await writeStdin(
+      // a harmless line after it does not make up for it
+      { terminalId: 'ssh-disconnected', sequence: ['rm -f x', 'CR', 'ls', 'CR'] },
+      context
+    )
+    const name = `write_stdin, ${verdict}, ${answer}`
+    const runs = verdict === 'allow' || (verdict === 'ask' && answer === 'allow')
+    assertEqual(!!asked, verdict === 'ask', `${name}: asks only when the policy says so`)
+    if (asked) {
+      assertEqual(asked.command, 'rm -f x\rls\r', `${name}: asked about what will be typed`)
+      assertEqual(asked.toolName, 'write_stdin', `${name}: as input`)
+    }
+    assertEqual(terminalService.writeInputSequenceCalls.length, runs ? 1 : 0, `${name}: typed only when allowed`)
+    if (runs) {
+      assertEqual(terminalService.writeInputSequenceCalls[0]?.join('|'), 'rm -f x|\r|ls|\r', `${name}: with a real Enter`)
+    } else {
+      const reason =
+        verdict === 'deny'
+          ? 'Command blocked by policy: rm -f x‹Enter›ls‹Enter› (rules see: "rm -f x")'
+          : answer === 'deny'
+            ? 'User rejected command: rm -f x‹Enter›ls‹Enter› (rules see: "rm -f x")'
+            : 'Approval request expired'
+      assertIncludes(result, reason, `${name}: the agent is told why`)
+      const shown = events.filter((event) => event.type === 'tool_call').at(-1)
+      assertIncludes(String(shown?.output), reason, `${name}: and so is the user`)
+    }
+  }
+
+  // The chat row of a command says what it is for and leads to its terminal: every event names both, in both modes and
+  // however the command ends, and so does the question whether it may run.
+  for (const mode of ['wait', 'nowait'] as const) {
+    for (const verdict of ['allow', 'deny', 'ask'] as const) {
+      const terminalService = new FakeTerminalService('ready')
+      const policy = new FakeCommandPolicyRuntime()
+      let asked: any
+      policy.evaluate = async () => verdict
+      policy.requestApproval = async (request?: unknown) => {
+        asked = request
+        return 'allow'
+      }
+      const { context, events } = createContext(terminalService, policy)
+      ;(terminalService as any).runCommandAndWait = async () => ({
+        stdoutDelta: 'done',
+        exitCode: 0,
+        history_command_match_id: 'command-id',
+        executionState: 'finished'
+      })
+      let finish: (result: any) => void = () => {}
+      ;(terminalService as any).runCommandNoWait = async (
+        _terminalId: string,
+        _command: string,
+        onFinished: (result: any) => void
+      ) => {
+        finish = onFinished
+        return 'command-id'
+      }
+      const args = {
+        terminalId: 'ssh-disconnected',
+        command: 'make all',
+        intent: '  Build it ',
+        waitMode: mode
+      }
+      await (mode === 'wait' ? runCommand : runCommandNowait)(args as any, context)
+      if (mode === 'nowait' && verdict !== 'deny') {
+        finish({
+          stdoutDelta: 'done',
+          exitCode: 0,
+          history_command_match_id: 'command-id',
+          executionState: 'finished'
+        })
+      }
+      const commandEvents = events.filter((event) => /^command_/.test(event.type))
+      const name = `${mode}, ${verdict}`
+      assertEqual(
+        commandEvents.at(-1)?.durationMs,
+        verdict === 'deny' ? undefined : 30,
+        `${name}: the duration is the command's own, not the time until the tool noticed its end`
+      )
+      if (mode === 'nowait' && verdict !== 'deny') {
+        assertEqual(commandEvents.at(-2)?.durationMs, undefined, `${name}: none while it goes on`)
+      }
+      assertEqual(commandEvents[0]?.type, 'command_started', `${name}: the row starts`)
+      assertEqual(
+        commandEvents.at(-1)?.type,
+        'command_finished',
+        `${name}: the row ends`
+      )
+      for (const event of commandEvents) {
+        assertEqual(event.intent, 'Build it', `${name}: ${event.type} names the intent`)
+        assertEqual(event.terminalId, 'ssh-disconnected', `${name}: ${event.type} names the terminal`)
+        assertEqual(event.tabName, 'Disconnected SSH', `${name}: ${event.type} names the tab`)
+        assertEqual(event.command, 'make all', `${name}: ${event.type} has the command itself`)
+      }
+      assertEqual(!!asked, verdict === 'ask', `${name}: asks only when the policy says so`)
+      if (asked) {
+        assertEqual(asked.command, 'make all', `${name}: the user is asked about the command`)
+        assertEqual(asked.target.intent, 'Build it', `${name}: with what it is said to be for`)
+        assertEqual(asked.target.tabName, 'Disconnected SSH', `${name}: and where it would run`)
+      }
+    }
+  }
+
   {
     const terminalService = new FakeTerminalService('ready')
     const { context } = createContext(terminalService)

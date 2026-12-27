@@ -1,3 +1,4 @@
+import type { FeedbackWaiter } from "../command-policy/FileCommandPolicyStore";
 import type { BackendSettings, ChatSession } from "../types";
 import type {
   QueuedAgentInsertionAcknowledger,
@@ -68,9 +69,7 @@ export class AgentService_v2 {
     this.core.helpers.setEventPublisher(publisher);
   }
 
-  setFeedbackWaiter(
-    waiter: (messageId: string, timeoutMs?: number) => Promise<any | null>,
-  ): void {
+  setFeedbackWaiter(waiter: FeedbackWaiter): void {
     this.core.host.waitForFeedback = waiter;
   }
 
@@ -142,6 +141,14 @@ export class AgentService_v2 {
     startMode: StartTaskMode = "normal",
   ): Promise<void> {
     return this.core.runner.run(context, input, signal, startMode);
+  }
+
+  /**
+   * Settles once a stop of the session's run would keep the message the run was started with; null when it would
+   * already.
+   */
+  pendingRunInput(sessionId: string): Promise<void> | null {
+    return this.core.runs.pendingInputOf(sessionId);
   }
 
   /** Forgets the models a session is bound to, and stops its background audits. */

@@ -5,14 +5,15 @@ import {
 } from '@gyshell/shared'
 import { createHmac, randomBytes } from 'node:crypto'
 import { v4 as uuidv4 } from 'uuid'
-import type {
-  BackendSettings,
-  GenericConnectionConfig,
-  LocalConnectionConfig,
-  SSHConnectionConfig,
-  SSHConnectionEntry,
-  TerminalConfig,
-  TunnelEntry,
+import {
+  isSshConnectionConfig,
+  type BackendSettings,
+  type GenericConnectionConfig,
+  type LocalConnectionConfig,
+  type SSHConnectionConfig,
+  type SSHConnectionEntry,
+  type TerminalConfig,
+  type TunnelEntry,
 } from '../../types'
 
 const LOCAL_SAVED_CONNECTION_ID = 'local'
@@ -161,10 +162,49 @@ export const buildTerminalConfigFromSavedConnection = (
   return {
     ...buildSshConnectionConfig(entry, settings),
     id: `ssh-${uuidv4()}`,
+    savedConnectionId: entry.id,
   }
 }
 
-const buildSshConnectionConfig = (
+/** Where a connection leads and on which way, without how it signs in: a changed password is still the same place. */
+const describeSshRoute = (config: SSHConnectionConfig): unknown[] => [
+  String(config.host || '').trim().toLowerCase(),
+  asPositiveInt(config.port, 22),
+  String(config.username || '').trim(),
+  config.proxy
+    ? [config.proxy.type, config.proxy.host, config.proxy.port]
+    : null,
+  config.jumpHost ? describeSshRoute(config.jumpHost) : null,
+]
+
+/**
+ * The saved connection a tab belongs to, or undefined where that cannot be known: the one it was opened from, as long
+ * as it still leads to the same place. A tab from before that was recorded belongs to the only one that leads there.
+ */
+export const findSavedConnectionOfConfig = (
+  config: TerminalConfig | undefined,
+  settings: BackendSettings | null | undefined,
+): { id: string; name: string } | undefined => {
+  if (!config || !isSshConnectionConfig(config)) return undefined
+  const route = JSON.stringify(describeSshRoute(config))
+  const candidates = (settings?.connections?.ssh ?? []).filter(
+    (entry) =>
+      JSON.stringify(
+        describeSshRoute(buildSshConnectionConfig(entry, settings)),
+      ) === route,
+  )
+  const entry =
+    config.savedConnectionId !== undefined
+      ? candidates.find(({ id }) => id === config.savedConnectionId)
+      : candidates.length === 1
+        ? candidates[0]
+        : undefined
+  return (
+    entry && { id: entry.id, name: getSavedSshConnectionDisplayName(entry) }
+  )
+}
+
+export const buildSshConnectionConfig = (
   entry: SSHConnectionEntry,
   settings: BackendSettings | null | undefined,
 ): SSHConnectionConfig => {
@@ -259,6 +299,9 @@ export const normalizePersistedTerminalConfig = (
       port,
       username: raw.username,
       authMethod,
+      ...(typeof raw.savedConnectionId === 'string'
+        ? { savedConnectionId: raw.savedConnectionId }
+        : {}),
       ...(typeof raw.password === 'string' ? { password: raw.password } : {}),
       ...(typeof raw.privateKey === 'string'
         ? { privateKey: raw.privateKey }

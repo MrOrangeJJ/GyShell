@@ -11,6 +11,7 @@ import {
   type TerminalFilesystemRuntime,
   type TerminalRuntimeGuard,
 } from '../runtime/terminalRuntimeTypes'
+import { assertRegularFile } from './regularFile'
 import type { TerminalFilesystemAccess } from './TerminalFilesystemAccess'
 
 interface FileTransferOptions {
@@ -23,6 +24,8 @@ interface PathOperation<T> {
   admission: string
   operation: string
   mutation: boolean
+  /** The content is opened, which only a regular file may be. */
+  opensContent?: boolean
   dispatch: (
     runtime: TerminalFilesystemRuntime,
     ptyId: string,
@@ -38,6 +41,24 @@ const isPathMissingError = (error: unknown): boolean => {
   }
   const message = maybeError?.message || (error instanceof Error ? error.message : String(error))
   return /no such file|not found|cannot find/i.test(message)
+}
+
+/** With a separator behind it, a link names what it leads to: deleting it would delete that. */
+const stripTrailingSeparators = (
+  filePath: string,
+  pathUtil: typeof path.posix
+): string => {
+  const { root } = pathUtil.parse(filePath)
+  let end = filePath.length
+  while (end > root.length && (filePath[end - 1] === '/' || filePath[end - 1] === pathUtil.sep)) end -= 1
+  return filePath.slice(0, end)
+}
+
+/** `x/.` and `x/..` name a folder through another one, a link for example: which one is meant is too easy to miss. */
+const assertNamesItself = (filePath: string): void => {
+  if (/(?:^|[\\/])\.{1,2}[\\/]*$/.test(filePath)) {
+    throw new Error(`Name the folder itself, not by "." or "..": ${filePath}`)
+  }
 }
 
 /**
@@ -72,6 +93,7 @@ export class TerminalFileOperations {
       admission: 'file read admission',
       operation: 'file read',
       mutation: false,
+      opensContent: true,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
         backend.readFile(ptyId, resolvedPath)
     })
@@ -89,6 +111,7 @@ export class TerminalFileOperations {
       admission: 'file chunk read admission',
       operation: 'file chunk read',
       mutation: false,
+      opensContent: offset === 0,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
         backend.readFileChunk(ptyId, resolvedPath, offset, chunkSize, options)
     })
@@ -104,6 +127,7 @@ export class TerminalFileOperations {
       admission: 'file write admission',
       operation: 'file write',
       mutation: true,
+      opensContent: true,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
         backend.writeFile(ptyId, resolvedPath, content)
     })
@@ -121,6 +145,7 @@ export class TerminalFileOperations {
       admission: 'file chunk write admission',
       operation: 'file chunk write',
       mutation: true,
+      opensContent: offset === 0,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
         backend.writeFileChunk(ptyId, resolvedPath, offset, content, options)
     })
@@ -136,6 +161,7 @@ export class TerminalFileOperations {
       admission: 'binary file write admission',
       operation: 'binary file write',
       mutation: true,
+      opensContent: true,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
         backend.writeFileBytes(ptyId, resolvedPath, content)
     })
@@ -158,38 +184,42 @@ export class TerminalFileOperations {
   createDirectory(
     terminalId: string,
     dirPath: string,
-    guard?: TerminalRuntimeGuard
+    guard?: TerminalRuntimeGuard,
+    mode?: number
   ): Promise<void> {
     return this.runOnPath(terminalId, dirPath, guard, {
       admission: 'directory creation admission',
       operation: 'directory creation',
       mutation: true,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
-        backend.createDirectory(ptyId, resolvedPath)
+        backend.createDirectory(ptyId, resolvedPath, mode)
     })
   }
 
   createFile(
     terminalId: string,
     filePath: string,
-    guard?: TerminalRuntimeGuard
+    guard?: TerminalRuntimeGuard,
+    mode?: number
   ): Promise<void> {
     return this.runOnPath(terminalId, filePath, guard, {
       admission: 'file creation admission',
       operation: 'file creation',
       mutation: true,
       dispatch: ({ backend }, ptyId, resolvedPath) =>
-        backend.createFile(ptyId, resolvedPath)
+        backend.createFile(ptyId, resolvedPath, mode)
     })
   }
 
-  deletePath(
+  /** Of a link only the link. */
+  async deletePath(
     terminalId: string,
     targetPath: string,
     options?: { recursive?: boolean },
     guard?: TerminalRuntimeGuard
   ): Promise<void> {
-    return this.runOnPath(terminalId, targetPath, guard, {
+    assertNamesItself(targetPath)
+    await this.runOnPath(terminalId, targetPath, guard, {
       admission: 'path deletion admission',
       operation: 'path deletion',
       mutation: true,
@@ -204,30 +234,64 @@ export class TerminalFileOperations {
     targetPath: string,
     guard?: TerminalRuntimeGuard
   ): Promise<void> {
-    const runtime = this.access.acquire(
-      terminalId,
-      guard,
-      'path rename admission'
+    assertNamesItself(sourcePath)
+    assertNamesItself(targetPath)
+    await this.runOnTwoPaths(terminalId, [sourcePath, targetPath], guard, 'path rename', (backend, ptyId, from, to) =>
+      backend.renamePath(ptyId, from, to)
     )
-    const resolvedSource = await this.resolvePath(
-      terminalId,
-      sourcePath,
-      runtime
+  }
+
+  restrictMode(
+    terminalId: string,
+    filePath: string,
+    mode: number,
+    guard?: TerminalRuntimeGuard
+  ): Promise<void> {
+    return this.runOnPath(terminalId, filePath, guard, {
+      admission: 'file mode change admission',
+      operation: 'file mode change',
+      mutation: true,
+      dispatch: ({ backend }, ptyId, resolvedPath) =>
+        backend.restrictMode(ptyId, resolvedPath, mode)
+    })
+  }
+
+  async takeOverFileAttributes(
+    terminalId: string,
+    fromPath: string,
+    toPath: string,
+    guard?: TerminalRuntimeGuard
+  ): Promise<void> {
+    await this.runOnTwoPaths(terminalId, [fromPath, toPath], guard, 'file attribute change', (backend, ptyId, from, to) =>
+      backend.takeOverFileAttributes(ptyId, from, to)
     )
-    const resolvedTarget = await this.resolvePath(
-      terminalId,
-      targetPath,
-      runtime
-    )
+  }
+
+  private async runOnTwoPaths(
+    terminalId: string,
+    [first, second]: readonly [string, string],
+    guard: TerminalRuntimeGuard | undefined,
+    operation: string,
+    dispatch: (
+      backend: TerminalFilesystemRuntime['backend'],
+      ptyId: string,
+      first: string,
+      second: string
+    ) => Promise<void>
+  ): Promise<void> {
+    const runtime = this.access.acquire(terminalId, guard, `${operation} admission`)
+    const resolvedFirst = await this.resolvePath(terminalId, first, runtime)
+    const resolvedSecond = await this.resolvePath(terminalId, second, runtime)
     await this.access.dispatch({
       guard: runtime.runtimeGuard,
-      operation: 'path rename',
+      operation,
       mutation: true,
       dispatch: () =>
-        runtime.backend.renamePath(
+        dispatch(
+          runtime.backend,
           runtime.runtimeGuard.expectedPtyId,
-          resolvedSource,
-          resolvedTarget
+          resolvedFirst,
+          resolvedSecond
         )
     })
   }
@@ -249,6 +313,7 @@ export class TerminalFileOperations {
     if (typeof runtime.backend.downloadFileToLocalPath !== 'function') {
       return null
     }
+    await this.assertCanBeOpened(runtime, resolvedPath)
     return await this.access.dispatch({
       guard: runtime.runtimeGuard,
       operation: 'file download',
@@ -284,6 +349,7 @@ export class TerminalFileOperations {
     if (typeof runtime.backend.uploadFileFromLocalPath !== 'function') {
       return null
     }
+    await this.assertCanBeOpened(runtime, resolvedTargetPath)
     return await this.access.dispatch({
       guard: runtime.runtimeGuard,
       operation: 'file upload',
@@ -463,10 +529,11 @@ export class TerminalFileOperations {
     terminalId: string,
     requestedPath: string,
     guard: TerminalRuntimeGuard | undefined,
-    { admission, operation, mutation, dispatch }: PathOperation<T>
+    { admission, operation, mutation, opensContent, dispatch }: PathOperation<T>
   ): Promise<T> {
     const runtime = this.access.acquire(terminalId, guard, admission)
     const resolvedPath = await this.resolvePath(terminalId, requestedPath, runtime)
+    if (opensContent) await this.assertCanBeOpened(runtime, resolvedPath)
     return await this.access.dispatch({
       guard: runtime.runtimeGuard,
       operation,
@@ -474,6 +541,23 @@ export class TerminalFileOperations {
       dispatch: () =>
         dispatch(runtime, runtime.runtimeGuard.expectedPtyId, resolvedPath)
     })
+  }
+
+  private async assertCanBeOpened(
+    runtime: TerminalFilesystemRuntime,
+    resolvedPath: string
+  ): Promise<void> {
+    const stat = await this.access.dispatch({
+      guard: runtime.runtimeGuard,
+      operation: 'file metadata read',
+      mutation: false,
+      // Why a path cannot be looked at is told by the operation itself.
+      dispatch: () =>
+        runtime.backend
+          .statFile(runtime.runtimeGuard.expectedPtyId, resolvedPath)
+          .catch(() => ({}))
+    })
+    assertRegularFile(stat, resolvedPath)
   }
 
   /**
@@ -543,7 +627,7 @@ export class TerminalFileOperations {
       runtime.runtimeGuard,
       'filesystem path resolution'
     )
-    return targetPath
+    return stripTrailingSeparators(targetPath, pathUtil)
   }
 
   private async refreshSessionState(

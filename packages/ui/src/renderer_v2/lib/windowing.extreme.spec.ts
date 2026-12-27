@@ -598,6 +598,18 @@ runCase('strict terminal snapshots enforce variant keys and preserve generic JSO
     config: sshConfig
   })
   assertCondition(normalizedSsh, 'valid proxy, empty tunnels, and jump host should parse')
+  const fromSaved = (savedConnectionId: unknown) =>
+    normalizeWindowingTerminalTabSnapshot({
+      id: sshId,
+      title: 'SSH',
+      config: { ...sshConfig, savedConnectionId }
+    })
+  assertEqual(
+    (fromSaved('conn-1')?.config as any)?.savedConnectionId,
+    'conn-1',
+    'a detached window keeps the saved connection of a tab'
+  )
+  assertEqual(fromSaved(7), undefined, 'a saved connection id must be text')
   assertEqual(
     (normalizedSsh?.config as any).jumpHost.id,
     'jump-exact',
@@ -1230,6 +1242,49 @@ await (async () => {
       0,
       'opening a detached window must not hand its state through web storage'
     )
+
+    const command = { activityId: 'activity-1' }
+    const commandTarget = { kind: 'terminal' as const, tabId: 'term-a', focus: false, command }
+    assertEqual(
+      await openDetachedWindowState(detachedState, { focusTarget: commandTarget }),
+      true,
+      'a tab can be opened at one of its commands'
+    )
+    assertDeepEqual(
+      (receivedOptions as any).focusTarget,
+      commandTarget,
+      'a window that has the tab is told the command, and to leave the keyboard alone'
+    )
+    assertDeepEqual(
+      parseDetachedWindowState(String(receivedInitialState)),
+      { ...detachedState, terminalCommand: { terminalId: 'term-a', command } },
+      'a new window finds the command in the state it starts from'
+    )
+    for (const [bad, why] of [
+      [{ ...commandTarget, command: {} }, 'a command must be named by something'],
+      [{ ...commandTarget, command: { activityId: ' ' } }, 'a blank id must reject'],
+      [{ ...commandTarget, command: { activityId: 'a', text: 'rm' } }, 'unknown command keys must reject'],
+      [{ ...commandTarget, command: null }, 'an explicit null command must reject'],
+      [{ kind: 'monitor', tabId: 'term-a', command }, 'only a terminal has commands']
+    ] as const) {
+      assertEqual(
+        await openDetachedWindowState(detachedState, { focusTarget: bad as any }),
+        false,
+        why
+      )
+    }
+    for (const terminalCommand of [
+      { terminalId: 'term-b', command },
+      { terminalId: 'term-a', command: { messageId: '' } },
+      { terminalId: 'term-a', command, extra: 1 },
+      null
+    ]) {
+      assertEqual(
+        parseDetachedWindowState(JSON.stringify({ ...detachedState, terminalCommand })),
+        null,
+        `a state with a command it cannot show must reject: ${JSON.stringify(terminalCommand)}`
+      )
+    }
 
     reuseWindow = false
     assertEqual(

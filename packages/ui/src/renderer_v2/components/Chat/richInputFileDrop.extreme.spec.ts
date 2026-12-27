@@ -32,8 +32,9 @@ fs.writeFileSync(
     `import * as React from "react";`,
     `import { createRoot } from "react-dom/client";`,
     `import { RichInput } from "./RichInput";`,
+    `import { ChatDraft } from "../../stores/ChatDraft";`,
     `import { encodePassChatMentionToken } from "@gyshell/shared";`,
-    `(globalThis as any).RichInputModule = { RichInput, React, createRoot, encodePassChatMentionToken };`,
+    `(globalThis as any).RichInputModule = { RichInput, ChatDraft, React, createRoot, encodePassChatMentionToken };`,
   ].join("\n"),
 );
 
@@ -64,7 +65,7 @@ const harnessHtml = String.raw`<!doctype html>
 <html><body><div id="root"></div>
 <script src="./richInput.js"></script>
 <script>
-const { RichInput, React, createRoot, encodePassChatMentionToken } = RichInputModule;
+const { RichInput, ChatDraft, React, createRoot, encodePassChatMentionToken } = RichInputModule;
 
 const store = {
   terminalTabs: [
@@ -93,13 +94,21 @@ const store = {
 };
 
 let handle = null;
+// what is written, through the draft the composer works on
+const draft = new ChatDraft();
+const withDraft = (h) => h && {
+  ...h,
+  getValue: () => draft.body.text,
+  setValue: (text) => draft.replace({ text }),
+  clear: () => draft.replace({ text: "" }),
+};
 const container = document.getElementById("root");
 createRoot(container).render(
   React.createElement(RichInput, {
-    ref: (h) => { handle = h; },
+    ref: (h) => { handle = withDraft(h); },
     store,
+    draft,
     onSend: () => {},
-    onInput: () => {},
   }),
 );
 

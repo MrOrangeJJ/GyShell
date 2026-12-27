@@ -50,7 +50,10 @@ import {
   type MonitorNavigationFocusRequest,
 } from './monitorDetail'
 import { MonitorDetailView, type MonitorDetailRequest } from './MonitorDetailView'
+import { describeTerminalAddress } from '../../lib/terminalConnectionModel'
 import { CompactPanelTabSelect } from '../Layout/CompactPanelTabSelect'
+import { PanelTabSyncButton } from '../Layout/PanelTabSyncButton'
+import { useShownTabInView } from '../Layout/useShownTabInView'
 import { resolvePanelTabBarMode } from '../Layout/panelHeaderPresentation'
 import './monitor.scss'
 
@@ -1674,6 +1677,7 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
   const activeTerminalId =
     activeTabId && tabs.some((tab) => tab.id === activeTabId) ? activeTabId : tabs[0]?.id ?? null
 
+  const tabBarRef = useShownTabInView(activeTerminalId)
   const monitorEnabled = activeTerminalId ? store.isMonitorSourceEnabled(activeTerminalId) : false
   const handleToggleMonitor = React.useCallback(() => {
     if (activeTerminalId) {
@@ -1711,8 +1715,11 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
   }, [])
 
   const activeTab = activeTerminalId ? tabs.find((tab) => tab.id === activeTerminalId) : null
-  const monitorToggleControl = (
-    <MonitorToggle enabled={monitorEnabled} onToggle={handleToggleMonitor} />
+  const headerActions = (
+    <div className="monitor-tabs-actions">
+      <PanelTabSyncButton store={store} kind="monitor" panelId={panelId} />
+      <MonitorToggle enabled={monitorEnabled} onToggle={handleToggleMonitor} />
+    </div>
   )
 
   if (tabs.length === 0) {
@@ -1761,6 +1768,7 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
               options={tabs.map((tab) => ({
                 value: tab.id,
                 label: tab.title,
+                detail: describeTerminalAddress(tab) ?? undefined,
                 leading: (
                   <span className="monitor-tab-icon">
                     <Activity size={14} strokeWidth={2} />
@@ -1773,6 +1781,7 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
                   />
                 )
               }))}
+              labels={t.layout.tabSearch}
               onChange={onSelectTab}
               leading={
                 <span className="monitor-tab-icon">
@@ -1788,11 +1797,12 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
                 ) : null
               }
             />
-            <div className="monitor-tabs-actions">{monitorToggleControl}</div>
+            {headerActions}
           </>
         ) : (
           <>
             <div
+              ref={tabBarRef}
               className="monitor-tabs-bar"
               data-layout-tab-bar="true"
               data-layout-tab-panel-id={panelId}
@@ -1828,7 +1838,7 @@ export const MonitorPanel: React.FC<MonitorPanelProps> = observer(({
                 )
               })}
             </div>
-            <div className="monitor-tabs-actions">{monitorToggleControl}</div>
+            {headerActions}
           </>
         )}
       </div>

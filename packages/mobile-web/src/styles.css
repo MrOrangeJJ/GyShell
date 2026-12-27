@@ -1063,12 +1063,55 @@ button:disabled {
   padding: 0;
 }
 
+/* all of what will run, without a scroll area of its own: the page scrolls past it to the buttons */
+.approval-command {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--tool-border);
+  border-radius: 4px;
+  background: var(--tool-soft);
+  color: var(--ink);
+  font-family: "JetBrains Mono", "SF Mono", "Menlo", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-note {
+  margin: 8px 0 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.approval-note button {
+  margin-left: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+}
+
+.terminal-key {
+  margin: 0 3px;
+  padding: 0 5px;
+  border: 1px solid var(--ink-soft);
+  border-radius: 4px;
+  font: inherit;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .decision-actions {
   margin-top: 9px;
   display: flex;
   gap: 8px;
 }
 
+.decision-intent,
 .decision-result {
   margin: 8px 0 0;
   color: var(--ink-soft);

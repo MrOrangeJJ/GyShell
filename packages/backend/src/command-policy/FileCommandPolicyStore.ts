@@ -3,6 +3,28 @@ import path from 'node:path'
 
 export type CommandPolicyMode = 'safe' | 'standard' | 'smart'
 
+export type CommandPolicyDecision = 'allow' | 'ask' | 'deny'
+
+const DECISION_WITHOUT_RULE: Record<CommandPolicyMode, CommandPolicyDecision> = {
+  smart: 'allow',
+  standard: 'ask',
+  safe: 'deny',
+}
+
+const STRICTNESS: Record<CommandPolicyDecision, number> = { allow: 0, ask: 1, deny: 2 }
+
+export const stricterDecision = (
+  left: CommandPolicyDecision,
+  right: CommandPolicyDecision,
+): CommandPolicyDecision => (STRICTNESS[left] >= STRICTNESS[right] ? left : right)
+
+export interface CommandRuleMatch {
+  /** The strictest answer of the rules that match a part of the command. */
+  strictest: CommandPolicyDecision
+  /** Every part of the command is matched by a rule. */
+  covered: boolean
+}
+
 export interface CommandPolicyLists {
   allowlist: string[]
   denylist: string[]
@@ -18,6 +40,33 @@ export interface CommandPatternEntry {
 export type CommandPatternResolver = (
   command: string,
 ) => Promise<CommandPatternEntry[]>
+
+/** `expired`: nobody answered in time. */
+export type CommandApprovalOutcome = 'allow' | 'deny' | 'expired'
+
+/** Resolves to the answer, or to null when none came in time or `signal` ended the wait. */
+export type FeedbackWaiter = (
+  messageId: string,
+  timeoutMs?: number,
+  signal?: AbortSignal,
+) => Promise<any | null>
+
+/** A command waiting for the user's decision, with where it would run and what the model says it is for. */
+export interface CommandApprovalRequest {
+  sessionId: string
+  messageId: string
+  command: string
+  toolName: string
+  target: CommandApprovalTarget
+  sendEvent: (sessionId: string, event: any) => void
+  signal?: AbortSignal
+}
+
+export interface CommandApprovalTarget {
+  terminalId?: string
+  tabName?: string
+  intent?: string
+}
 
 export interface FileCommandPolicyStoreOptions {
   filePath: string
@@ -44,15 +93,11 @@ function normalizeLists(raw: unknown): CommandPolicyLists {
 }
 
 export class FileCommandPolicyStore {
-  private feedbackWaiter:
-    | ((messageId: string, timeoutMs?: number) => Promise<any | null>)
-    | null = null
+  private feedbackWaiter: FeedbackWaiter | null = null
 
   constructor(private readonly options: FileCommandPolicyStoreOptions) {}
 
-  setFeedbackWaiter(
-    waiter: (messageId: string, timeoutMs?: number) => Promise<any | null>,
-  ): void {
+  setFeedbackWaiter(waiter: FeedbackWaiter): void {
     this.feedbackWaiter = waiter
   }
 
@@ -141,57 +186,43 @@ export class FileCommandPolicyStore {
     return normalizedLists
   }
 
+  /** What the stored rules alone say about a command; `evaluate` adds what the mode does without a rule. */
+  async matchRules(command: string): Promise<CommandRuleMatch> {
+    const lists = await this.loadLists()
+    const entries = await this.resolveEntries(command)
+    let strictest: CommandPolicyDecision = 'allow'
+    let covered = entries.length > 0
+    for (const { patterns } of entries) {
+      if (this.matchesList(patterns, lists.denylist)) {
+        strictest = 'deny'
+      } else if (this.matchesList(patterns, lists.asklist)) {
+        strictest = stricterDecision(strictest, 'ask')
+      } else if (!this.matchesList(patterns, lists.allowlist)) {
+        covered = false
+      }
+    }
+    return { strictest, covered }
+  }
+
   async evaluate(
     command: string,
     mode: CommandPolicyMode,
-  ): Promise<'allow' | 'deny' | 'ask'> {
-    const lists = await this.loadLists()
-    const entries = await this.resolveEntries(command)
-
-    if (entries.length === 0) {
-      if (mode === 'safe') return 'deny'
-      if (mode === 'standard') return 'ask'
-      return 'allow'
-    }
-
-    let overallDecision: 'allow' | 'ask' | 'deny' = 'allow'
-
-    for (const entry of entries) {
-      let entryDecision: 'allow' | 'ask' | 'deny'
-
-      if (this.matchesList(entry.patterns, lists.denylist)) {
-        entryDecision = 'deny'
-      } else if (this.matchesList(entry.patterns, lists.asklist)) {
-        entryDecision = 'ask'
-      } else if (this.matchesList(entry.patterns, lists.allowlist)) {
-        entryDecision = 'allow'
-      } else {
-        if (mode === 'safe') entryDecision = 'deny'
-        else if (mode === 'standard') entryDecision = 'ask'
-        else entryDecision = 'allow'
-      }
-
-      if (entryDecision === 'deny') return 'deny'
-      if (entryDecision === 'ask') overallDecision = 'ask'
-    }
-
-    return overallDecision
+  ): Promise<CommandPolicyDecision> {
+    const { strictest, covered } = await this.matchRules(command)
+    return covered
+      ? strictest
+      : stricterDecision(strictest, DECISION_WITHOUT_RULE[mode])
   }
 
-  async requestApproval(params: {
-    sessionId: string
-    messageId: string
-    command: string
-    toolName: string
-    sendEvent: (sessionId: string, event: any) => void
-    signal?: AbortSignal
-  }): Promise<boolean> {
+  async requestApproval(
+    params: CommandApprovalRequest,
+  ): Promise<CommandApprovalOutcome> {
     if (!this.feedbackWaiter) {
       throw new Error('Feedback waiter is not initialized')
     }
     const feedbackWaiter = this.feedbackWaiter
 
-    return new Promise<boolean>((resolve, reject) => {
+    return new Promise<CommandApprovalOutcome>((resolve, reject) => {
       const onAbort = () => reject(new Error('AbortError'))
 
       if (params.signal) {
@@ -202,21 +233,28 @@ export class FileCommandPolicyStore {
         params.signal.addEventListener('abort', onAbort, { once: true })
       }
 
+      // waited for before it is asked: an answer nobody waits for is refused
+      const answer = feedbackWaiter(params.messageId, undefined, params.signal)
+
       params.sendEvent(params.sessionId, {
         type: 'command_ask',
         approvalId: params.messageId,
         command: params.command,
         toolName: params.toolName,
+        terminalId: params.target.terminalId,
+        tabName: params.target.tabName,
+        intent: params.target.intent,
         messageId: params.messageId,
         decision: undefined,
       })
 
-      feedbackWaiter(params.messageId)
+      answer
         .then((feedback) => {
           if (params.signal) {
             params.signal.removeEventListener('abort', onAbort)
           }
-          resolve(Boolean(feedback && feedback.decision === 'allow'))
+          if (!feedback) resolve('expired')
+          else resolve(feedback.decision === 'allow' ? 'allow' : 'deny')
         })
         .catch(reject)
     })

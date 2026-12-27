@@ -1,3 +1,4 @@
+import { resolveSshServerIdentity } from '@gyshell/shared'
 import {
   isLocalConnectionConfig,
   isSshConnectionConfig,
@@ -10,18 +11,8 @@ const LOCAL_MACHINE_IDENTITY = 'local://default'
 
 const resolveSshAccountIdentity = (
   config: TerminalConfig | undefined
-): string | null => {
-  if (!config || !isSshConnectionConfig(config)) {
-    return null
-  }
-  const host = String(config.host || '').trim().toLowerCase()
-  if (!host) {
-    return null
-  }
-  const port = Number.isFinite(config.port) && config.port > 0 ? Math.floor(config.port) : 22
-  const username = String(config.username || '').trim().toLowerCase()
-  return `ssh://${username}@${host}:${port}`
-}
+): string | null =>
+  config && isSshConnectionConfig(config) ? resolveSshServerIdentity(config) : null
 
 const isLoopbackHost = (host: string): boolean => {
   const normalized = host.replace(/^\[|\]$/g, '')
@@ -67,11 +58,12 @@ export const resolveTransferMachineIdentity = (
     return LOCAL_MACHINE_IDENTITY
   }
   if (isSshConnectionConfig(config)) {
-    const host = config.host.trim().toLowerCase()
-    if (isLoopbackHost(host)) {
-      return LOCAL_MACHINE_IDENTITY
-    }
-    return `ssh://${host}:${config.port || 22}`
+    // behind a jump host or proxy, the loopback address is another machine's
+    const isThisMachine =
+      isLoopbackHost(config.host.trim().toLowerCase()) && !config.jumpHost && !config.proxy
+    return isThisMachine
+      ? LOCAL_MACHINE_IDENTITY
+      : resolveSshServerIdentity(config, { withAccounts: false })
   }
   return `${config.type}:${terminal.id}`
 }

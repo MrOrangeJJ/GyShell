@@ -27,3 +27,6 @@ export type ChatRemoteImagesPolicy = UiSettings['chat']['remoteImages']
 /** What a plain open of a file uses: see FileOpenAction in packages/electron/src/settings/types.ts. */
 export type FileOpenAction = UiSettings['files']['openAction']
 export type ModelDefinition = BackendSettings['models']['items'][number]
+/** The unsent message of a chat on its way to another window. */
+export type ChatDraftParcel = Parameters<Window['gyshell']['windowing']['leaveChatDrafts']>[0][number]
+export type ChatDraftProblem = NonNullable<ChatDraftParcel['problem']>

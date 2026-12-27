@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { createTwoFilesPatch } from 'diff'
 import type {
   TerminalRuntimeGuard,
   TerminalService
@@ -8,6 +7,7 @@ import type { TerminalTab } from '../../../types'
 import type { ToolExecutionContext } from '../types'
 import { resolveTerminalScopedFileTarget } from '../terminalScopedFilePath'
 import { terminalIdSchema } from '../terminalIdContract'
+import { createBoundedPatch } from './boundedDiff'
 import {
   formatTerminalUnavailableForTool,
   resolveTerminalForTool
@@ -123,10 +123,43 @@ export async function runEditTool(
 
   const { terminalService, terminal, runtimeGuard, signal } = opts
   const filePath = validatedArgs.filePath
+  const { diff } = await rewriteTextFile({
+    terminalService,
+    terminalId: terminal.id,
+    filePath,
+    runtimeGuard,
+    signal,
+    rewrite: (content) =>
+      replace(
+        content,
+        validatedArgs.oldString,
+        validatedArgs.newString,
+        validatedArgs.replaceAll
+      )
+  })
 
+  return {
+    output: 'Edit applied and verified successfully.',
+    diff,
+    action: 'edited',
+    filePath
+  }
+}
+
+/** Reads a file, writes it with its text changed, and checks what was stored. */
+export async function rewriteTextFile(params: {
+  terminalService: Pick<TerminalService, 'statFile' | 'readFile' | 'writeFile'>
+  terminalId: string
+  filePath: string
+  runtimeGuard?: TerminalRuntimeGuard
+  signal?: AbortSignal
+  rewrite: (content: string) => string
+}): Promise<{ diff: string }> {
+  const { terminalService, terminalId, filePath, runtimeGuard, signal, rewrite } =
+    params
   if (signal?.aborted) throw new Error('AbortError')
   const stat = await terminalService.statFile(
-    terminal.id,
+    terminalId,
     filePath,
     runtimeGuard
   )
@@ -139,28 +172,30 @@ export async function runEditTool(
     throw new Error(`Path is a directory, not a file: ${filePath}`)
   }
 
-  if (signal?.aborted) throw new Error('AbortError')
-  const contentOld = (
-    await terminalService.readFile(terminal.id, filePath, runtimeGuard)
-  ).toString('utf8')
-  if (signal?.aborted) throw new Error('AbortError')
-
-  const contentNew = replace(
-    contentOld,
-    validatedArgs.oldString,
-    validatedArgs.newString,
-    validatedArgs.replaceAll
+  const bytesOld = await terminalService.readFile(
+    terminalId,
+    filePath,
+    runtimeGuard
   )
+  const contentOld = bytesOld.toString('utf8')
+  if (signal?.aborted) throw new Error('AbortError')
+  if (!Buffer.from(contentOld, 'utf8').equals(bytesOld)) {
+    throw new Error(
+      `${filePath} is not UTF-8 text, so it was not changed: writing it back would damage it. Use a program on the host that knows its encoding.`
+    )
+  }
+
+  const contentNew = rewrite(contentOld)
   if (signal?.aborted) throw new Error('AbortError')
   await terminalService.writeFile(
-    terminal.id,
+    terminalId,
     filePath,
     contentNew,
     runtimeGuard
   )
   if (signal?.aborted) throw new Error('AbortError')
   const contentAfter = (
-    await terminalService.readFile(terminal.id, filePath, runtimeGuard)
+    await terminalService.readFile(terminalId, filePath, runtimeGuard)
   ).toString('utf8')
   if (signal?.aborted) throw new Error('AbortError')
   if (contentAfter !== contentNew) {
@@ -169,20 +204,14 @@ export async function runEditTool(
     )
   }
 
-  const diff = trimDiff(
-    createTwoFilesPatch(
-      filePath,
-      filePath,
-      normalizeLineEndings(contentOld),
-      normalizeLineEndings(contentAfter)
-    )
-  )
-
   return {
-    output: 'Edit applied and verified successfully.',
-    diff,
-    action: 'edited',
-    filePath
+    diff: trimDiff(
+      createBoundedPatch(
+        filePath,
+        normalizeLineEndings(contentOld),
+        normalizeLineEndings(contentAfter)
+      )
+    )
   }
 }
 
@@ -250,7 +279,7 @@ export async function runWriteTool(
     )
   }
   const diff = trimDiff(
-    createTwoFilesPatch(filePath, filePath, contentOld, contentAfter)
+    createBoundedPatch(filePath, contentOld, contentAfter)
   )
 
   return {

@@ -101,7 +101,13 @@ import {
   readTerminalBlockLogicalLine,
   type TerminalCommandAnnotation,
 } from "./block/terminalBlockModel";
-import { resolveTerminalRevealTop } from "./terminalReveal";
+import {
+  resolveCommandLookup,
+  resolveTerminalRevealTop,
+  type TerminalRevealNote,
+} from "./terminalReveal";
+import { findTargetActivity } from "../../lib/terminalCommandTarget";
+import type { TerminalCommandRequest } from "../../stores/AppStore";
 import { TerminalBlockView } from "./block/TerminalBlockView";
 import {
   commandDraftShortcutApplies,
@@ -120,6 +126,7 @@ import {
 import {
   TERMINAL_FOOTER_HEIGHT_PX,
   TERMINAL_REVEAL_FLASH_MS,
+  TERMINAL_REVEAL_NOTE_MS,
   TERMINAL_VIEW_CHROME_STYLE,
 } from "./terminalViewChrome";
 import { TerminalSelectionCiteBar } from "./TerminalSelectionCiteBar";
@@ -213,6 +220,10 @@ interface XTermViewProps {
     resultCount: number;
     resultIndex: number;
   }) => void;
+  /** A command to show here, asked for in a chat; handed back once this view has taken it. */
+  commandRequest?: TerminalCommandRequest | null;
+  onCommandRequestTaken?: (nonce: number) => void;
+  revealNoteLabels: Record<TerminalRevealNote, string>;
   terminalViewMode: TerminalViewMode;
   blockLabels: TerminalBlockLabels;
   commandNavigatorLabels: TerminalCommandNavigatorLabels;
@@ -253,6 +264,8 @@ interface TerminalRuntime {
   offsetAnchors: Map<number, IMarker>;
   recoveryMetadata?: TerminalRecoveryMetadata;
   markerRegistry: ReturnType<typeof createTerminalMarkerRegistry>;
+  /** Whether the retained output is still being written: Activity rows appear as it is. */
+  isReplaying: () => boolean;
   scheduleActivityMarker: (
     activity: TerminalActivitySnapshot,
     edge: "start" | "end",
@@ -628,6 +641,7 @@ const createRuntime = (
     activityMarkers: new Map(),
     sessionMarkers: markerRegistry.boundaryMarkers,
     offsetAnchors: markerRegistry.offsetAnchors,
+    isReplaying: () => true,
     scheduleActivityMarker: () => {},
     clearActivityMarker: () => {},
     activityMetadataListener: undefined,
@@ -845,6 +859,7 @@ const createRuntime = (
     range.end?.dispose();
   };
 
+  runtime.isReplaying = () => isSyncingInitialBuffer;
   runtime.clearActivityMarker = clearActivityMarker;
   runtime.scheduleActivityMarker = (activity, edge) => {
     const offset = edge === "start" ? activity.startOffset : activity.endOffset;
@@ -1592,7 +1607,12 @@ const releaseRuntime = (
   }, RUNTIME_RELEASE_DELAY);
 };
 
-export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
+export interface XTermViewHandle extends XTermSearchHandle {
+  /** Gives this terminal the keyboard: its prompt, or the command list while the read-only Block view is shown. */
+  focusInput: () => void;
+}
+
+export const XTermView = React.forwardRef<XTermViewHandle, XTermViewProps>(
   function XTermView(props, ref): React.ReactElement {
     const hostRef = useRef<HTMLDivElement>(null);
     const shellRef = useRef<HTMLDivElement>(null);
@@ -1632,6 +1652,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
     const [blockNative, setBlockNative] = useState(false);
     const pendingRevealRef = useRef<{ activityId: string }>();
     const revealFlashRef = useRef<() => void>();
+    const [revealNote, setRevealNote] = useState<TerminalRevealNote>();
     // Set when this panel leaves the Block view to take input; the prompt
     // gets the keyboard as soon as the Classic view is shown.
     const focusInputOnClassicRef = useRef(false);
@@ -1646,13 +1667,21 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
 
     useImperativeHandle(
       ref,
-      () =>
-        getOrCreateTerminalSearchHandle(
+      () => ({
+        ...getOrCreateTerminalSearchHandle(
           searchHandleRef,
           runtimeRef,
           onSearchResultsChangeRef,
           TERMINAL_SEARCH_OPTIONS,
         ),
+        focusInput: () => {
+          if (viewModeRef.current === "block") {
+            setBlockKeyboardRequest((request) => request + 1);
+          } else {
+            runtimeRef.current?.term.focus();
+          }
+        },
+      }),
       [],
     );
 
@@ -2256,6 +2285,7 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       setBlockFocusRequest((current) => ({
         activityId,
         revision: (current?.revision || 0) + 1,
+        takesKeyboard: true,
       }));
       showBlockView();
     };
@@ -2317,8 +2347,12 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       revealFlashRef.current = dispose;
     };
     const revealCommandInTerminal = (activityId: string) => {
-      setSelectedCommandId(activityId);
       showClassicView(true);
+      landOnCommand(activityId);
+    };
+    /** Scrolls the Classic view to the command and marks it briefly. */
+    const landOnCommand = (activityId: string) => {
+      setSelectedCommandId(activityId);
       // Showing the Classic view schedules a refit a frame or two later (the
       // panel may have been resized while Block was shown), and xterm
       // re-syncs its scroll position after a resize (shifting it by the row
@@ -2355,6 +2389,91 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
       };
       requestAnimationFrame(step);
     };
+
+    // A command asked for in a chat ("Show in terminal"). It is shown in the view that is on, and nothing here takes
+    // the keyboard: the user is still in the chat. The terminal may have been opened for it just now, so its rows are
+    // looked for until the replay is over.
+    const lookupRef = useRef<() => void>();
+    lookupRef.current = () => {
+      const runtime = runtimeRef.current;
+      const lookup = pendingLookupRef.current;
+      if (!lookup || !runtime) return;
+      const now = performance.now();
+      const replaying = runtime.isReplaying();
+      if (replaying) lookup.replaySeenAt = now;
+      const activity = findTargetActivity(
+        runtime.recoveryMetadata?.activities ?? [],
+        lookup.command,
+      );
+      const marker = activity && runtime.activityMarkers.get(activity.id)?.start;
+      const inBlockView = viewModeRef.current === "block";
+      const alternateScreen = runtime.term.buffer.active.type !== "normal";
+      const next = resolveCommandLookup({
+        located:
+          !!marker &&
+          !marker.isDisposed &&
+          (!inBlockView ||
+            alternateScreen ||
+            navigableAnnotations.some((entry) => entry.id === activity.id)),
+        running: activity?.status === "running",
+        alternateScreen,
+        replaying,
+        waitedMs: now - lookup.startedAt,
+        waitedAfterReplayMs: now - lookup.replaySeenAt,
+      });
+      if (next === "wait") return;
+      pendingLookupRef.current = undefined;
+      window.clearInterval(lookup.timer);
+      if (next === "missing" || next === "covered") {
+        setRevealNote(next);
+      } else if (next === "show" && activity) {
+        if (inBlockView) {
+          setSelectedCommandId(activity.id);
+          setBlockFocusRequest((current) => ({
+            activityId: activity.id,
+            revision: (current?.revision || 0) + 1,
+            takesKeyboard: false,
+          }));
+        } else {
+          landOnCommand(activity.id);
+        }
+      }
+    };
+    const pendingLookupRef = useRef<{
+      command: TerminalCommandRequest["command"];
+      startedAt: number;
+      replaySeenAt: number;
+      timer: number;
+    }>();
+    useEffect(() => {
+      const request = props.commandRequest;
+      if (!request) return;
+      const now = performance.now();
+      window.clearInterval(pendingLookupRef.current?.timer);
+      setRevealNote(undefined);
+      pendingLookupRef.current = {
+        command: request.command,
+        startedAt: now,
+        replaySeenAt: now,
+        timer: window.setInterval(() => lookupRef.current?.(), 50),
+      };
+      props.onCommandRequestTaken?.(request.nonce);
+      lookupRef.current?.();
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- a request is taken once
+    }, [props.commandRequest]);
+    useEffect(
+      () => () => window.clearInterval(pendingLookupRef.current?.timer),
+      [],
+    );
+    useEffect(() => {
+      if (!revealNote) return;
+      const timer = window.setTimeout(
+        () => setRevealNote(undefined),
+        TERMINAL_REVEAL_NOTE_MS,
+      );
+      return () => window.clearTimeout(timer);
+    }, [revealNote]);
+
     // A user scroll ends a pending landing; unmount clears the flash.
     useEffect(() => {
       const host = hostRef.current;
@@ -2649,6 +2768,9 @@ export const XTermView = React.forwardRef<XTermSearchHandle, XTermViewProps>(
               locale={props.locale}
             />
           ) : null}
+          <div className="terminal-reveal-note" role="status">
+            {revealNote ? <span>{props.revealNoteLabels[revealNote]}</span> : null}
+          </div>
           {commandDraftPending || commandDraftFailed ? (
             <div
               className={

@@ -164,7 +164,8 @@ export function messageTypeTitle(
 ): string {
   switch (message.type) {
     case "command":
-      return t.commandRun;
+      // what the command is for; the command itself follows below the title
+      return message.metadata?.intent?.trim() || t.commandRun;
     case "tool_call":
       return message.metadata?.toolName || t.toolCall;
     case "file_edit":
@@ -216,12 +217,6 @@ export function messageDetail(
     const head = `${path}${summary ? `\n${summary}` : ""}`;
     if (!diff) return head;
     return `${head}\n\n${diff}`;
-  }
-
-  if (message.type === "ask") {
-    return trimOuterBlankLines(
-      normalizeDisplayText(message.metadata?.command || message.content || ""),
-    );
   }
 
   const rawOutput = message.metadata?.output || "";

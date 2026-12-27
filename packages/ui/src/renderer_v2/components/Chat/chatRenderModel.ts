@@ -5,7 +5,7 @@ import {
   type ChatRowHeightEstimate,
 } from './chatRowHeightEstimate'
 import {
-  buildSeamlessStepPresentation,
+  countSeamlessStepRows,
   isSeamlessGroupRunning,
 } from './seamlessToolPresentation'
 
@@ -62,14 +62,14 @@ const SEAMLESS_TOOL_TYPES: ReadonlySet<ChatMessage['type']> = new Set([
 const SEAMLESS_COLLAPSED_ESTIMATED_HEIGHT = 38
 const SEAMLESS_DISCLOSURE_ROW_ESTIMATED_HEIGHT = 22
 const SEAMLESS_EXPANDED_VERTICAL_CHROME = 12
-const EMPTY_EXPANDED_SEAMLESS_GROUP_IDS: ReadonlySet<string> = new Set()
+const EMPTY_EXPANDED_ITEM_IDS: ReadonlySet<string> = new Set()
 
 const estimateExpandedSeamlessGroupHeight = (
   messages: readonly ChatMessage[],
 ): number => {
   const disclosureRowCount =
     messages.length === 1
-      ? buildSeamlessStepPresentation(messages[0]).details.length
+      ? countSeamlessStepRows(messages[0])
       : messages.length
   return (
     SEAMLESS_COLLAPSED_ESTIMATED_HEIGHT +
@@ -84,11 +84,15 @@ const isCompletedWhitespaceAssistantText = (message: ChatMessage): boolean =>
   message.streaming !== true &&
   !/\S/.test(String(message.content || ''))
 
+/** Something waits for the user's answer to it. */
+const isOpenQuestion = (message: ChatMessage): boolean =>
+  message.type === 'ask' && !message.metadata?.decision
+
 const isSeamlessOverlayMessage = (
   message: ChatMessage,
   lastMessageId: string | null,
 ): boolean => {
-  if (message.type === 'ask' || message.type === 'error') return true
+  if (isOpenQuestion(message) || message.type === 'error') return true
   if (message.type === 'alert') {
     if (message.metadata?.subToolLevel === 'info') {
       return message.id === lastMessageId
@@ -122,14 +126,17 @@ export const resolveSeamlessOverlayMessages = (
       ? session.messageIds[session.messageIds.length - 1]
       : null
   const overlayMessages: ChatMessage[] = []
-
+  // Alerts float while they are the last thing said. A question floats until it is answered: another command of the
+  // same step may go on meanwhile and add its rows after it.
+  let isTail = true
   for (let index = session.messageIds.length - 1; index >= 0; index -= 1) {
     const messageId = session.messageIds[index]
     const message = session.messagesById.get(messageId)
     if (!message) continue
+    if (message.role === 'user' && message.metadata?.inputKind !== 'inserted') break
     if (isHiddenTailMessage(message)) continue
-    if (!isSeamlessOverlayMessage(message, lastMessageId)) break
-    overlayMessages.unshift(message)
+    isTail &&= isSeamlessOverlayMessage(message, lastMessageId)
+    if (isTail || isOpenQuestion(message)) overlayMessages.unshift(message)
   }
 
   return overlayMessages
@@ -204,8 +211,8 @@ export const buildChatRenderItems = (
   session: ChatSession | null,
   isThinking: boolean,
   displayMode: 'classic' | 'seamless' = 'classic',
-  expandedSeamlessGroupIds: ReadonlySet<string> =
-    EMPTY_EXPANDED_SEAMLESS_GROUP_IDS,
+  expandedItemIds: ReadonlySet<string> =
+    EMPTY_EXPANDED_ITEM_IDS,
 ): ChatRenderItem[] => {
   if (!session) return []
 
@@ -301,7 +308,7 @@ export const buildChatRenderItems = (
         // switches, so estimate the compact first disclosure level until the
         // ResizeObserver reports its real size.
         heightEstimate: createFixedChatRowHeightEstimate(
-          expandedSeamlessGroupIds.has(groupFirstId)
+          expandedItemIds.has(groupFirstId)
             ? estimateExpandedSeamlessGroupHeight(seamlessGroupMessages)
             : SEAMLESS_COLLAPSED_ESTIMATED_HEIGHT,
         ),
@@ -367,6 +374,7 @@ export const buildChatRenderItems = (
         heightEstimate: createChatRowHeightEstimate(
           assistantRow.msg,
           assistantRow.kind,
+          expandedItemIds.has(assistantRow.id),
         ),
         mergeWithPreviousAssistant: prevIsAssistant,
         showAssistantRoleLabel,

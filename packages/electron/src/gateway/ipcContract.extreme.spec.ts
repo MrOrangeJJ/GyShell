@@ -244,22 +244,23 @@ const run = async (): Promise<void> => {
   await runCase(
     "the main process registers each group it answers itself exactly once",
     () => {
-      const groups = groupOf(
-        "MainProcessIpcRequests",
-      ).symbol.declarations!.flatMap((declaration) =>
-        ts.isInterfaceDeclaration(declaration)
-          ? (declaration.heritageClauses ?? []).flatMap((clause) =>
-              clause.types.map((type) => type.expression.getText()),
-            )
-          : [],
-      );
-      assert.ok(groups.length >= 6, "the groups are found");
-      for (const group of groups) {
-        assert.equal(
-          mainSource.split(`registerIpcRequests<${group}>(`).length - 1,
-          1,
-          group,
+      const partsOf = (name: string): string[] =>
+        groupOf(name).symbol.declarations!.flatMap((declaration) =>
+          ts.isInterfaceDeclaration(declaration)
+            ? (declaration.heritageClauses ?? []).flatMap((clause) =>
+                clause.types.map((type) => type.expression.getText()),
+              )
+            : [],
         );
+      const groups = partsOf("MainProcessIpcRequests");
+      assert.ok(groups.length >= 6, "the groups are found");
+      const syncGroups = partsOf("MainProcessIpcSyncRequests");
+      assert.ok(syncGroups.length >= 1, "the synchronous groups are found");
+      for (const registration of [
+        ...groups.map((group) => `registerIpcRequests<${group}>(`),
+        ...syncGroups.map((group) => `registerIpcSyncRequests<${group}>(`),
+      ]) {
+        assert.equal(mainSource.split(registration).length - 1, 1, registration);
       }
       assert.equal(
         mainSource.includes("ipcMain.handle("),

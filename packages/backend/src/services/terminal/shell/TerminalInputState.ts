@@ -1,4 +1,6 @@
 import type { TerminalStateOwner } from '../runtime/terminalStateOwner'
+import type { PromptBefore } from './promptDecision'
+import { measurePromptDraft, NO_DRAFT, type PromptDraft } from './promptDraft'
 
 interface BracketedPaste {
   active: boolean
@@ -8,6 +10,18 @@ interface BracketedPaste {
 
 interface InputRuntime {
   paste?: BracketedPaste
+  /** What the keys sent to the prompt have put there. */
+  draft: PromptDraft
+  /** What the screen showed there before the first of them. */
+  promptBefore?: PromptBefore
+  /** When input was last sent at the prompt, and the offset of the visible stream then. */
+  lastInput: { at: number; visibleOffset: number }
+  /** Input was sent while the shell was busy: the program or the next prompt gets it. */
+  typedAhead: boolean
+  /** Characters that came together with a line, behind it, and stand at the next prompt unless a program has read them. */
+  restLength: number
+  /** Lines that were submitted and that the shell has not taken yet, as far as is known: a program may have read them. */
+  pendingLines: number
   /** Counts submissions, so a later prompt can be matched to the right one. */
   submissionRevision: number
   /** Sequences that were accepted and are not finished yet. */
@@ -18,6 +32,8 @@ interface InputRuntime {
 
 export interface InspectedInput {
   submitted: boolean
+  /** How many times it submits. */
+  lines: number
   paste: BracketedPaste | undefined
 }
 
@@ -30,7 +46,7 @@ export class TerminalInputState implements TerminalStateOwner {
     const previous = this.runtimes.get(terminalId)?.paste
     const input = previous?.prefix ? previous.prefix + data : data
     let active = previous?.active ?? false
-    let submitted = false
+    let lines = 0
     for (let index = 0; index < input.length; index += 1) {
       const code = input.charCodeAt(index)
       if (code === 27) {
@@ -40,13 +56,13 @@ export class TerminalInputState implements TerminalStateOwner {
           index += delimiter.length - 1
         } else if (input.length - index < delimiter.length && delimiter.startsWith(input.slice(index))) {
           // Carry at most the five bytes of an incomplete delimiter across writes.
-          return { submitted, paste: { active, prefix: input.slice(index) } }
+          return { submitted: lines > 0, lines, paste: { active, prefix: input.slice(index) } }
         }
       } else if (!active && (code === 13 || code === 10 || code === 3)) {
-        submitted = true
+        lines += 1
       }
     }
-    return { submitted, paste: active ? { active, prefix: '' } : undefined }
+    return { submitted: lines > 0, lines, paste: active ? { active, prefix: '' } : undefined }
   }
 
   setPaste(terminalId: string, paste: BracketedPaste | undefined): void {
@@ -55,6 +71,89 @@ export class TerminalInputState implements TerminalStateOwner {
 
   isPasting(terminalId: string): boolean {
     return this.runtimes.get(terminalId)?.paste?.active === true
+  }
+
+  /** Input that reached the shell at its prompt. What a running program was sent is no draft. */
+  noteInputAtPrompt(
+    terminalId: string,
+    data: string,
+    visibleOffset: number,
+    readPrompt: () => PromptBefore | undefined
+  ): void {
+    const runtime = this.getOrCreate(terminalId)
+    if (runtime.draft.keys === 'none') runtime.promptBefore = readPrompt()
+    runtime.draft = measurePromptDraft(runtime.draft, data, runtime.paste?.active)
+    runtime.lastInput = { at: Date.now(), visibleOffset }
+  }
+
+  /** Input for a program that runs, or a line that the shell has answered without starting a command. */
+  noteInputWhileBusy(terminalId: string): void {
+    this.getOrCreate(terminalId).typedAhead = true
+  }
+
+  addPendingLines(terminalId: string, lines: number): void {
+    const runtime = this.getOrCreate(terminalId)
+    runtime.pendingLines += lines
+    runtime.restLength = 0
+  }
+
+  hasPendingLines(terminalId: string): boolean {
+    return (this.runtimes.get(terminalId)?.pendingLines ?? 0) > 0
+  }
+
+  /** The shell has started a line, or answered an empty one with a new prompt. */
+  noteLineTaken(terminalId: string): void {
+    const runtime = this.runtimes.get(terminalId)
+    if (!runtime) return
+    if (runtime.pendingLines > 0) runtime.pendingLines -= 1
+    if (runtime.draft.keys === 'none') return
+    // Sent together with the line, but behind it.
+    runtime.restLength = runtime.draft.length
+    runtime.draft = NO_DRAFT
+    runtime.typedAhead = true
+  }
+
+  getLastInput(terminalId: string): Readonly<InputRuntime['lastInput']> | undefined {
+    return this.runtimes.get(terminalId)?.lastInput
+  }
+
+  getRestLength(terminalId: string): number {
+    return this.runtimes.get(terminalId)?.restLength ?? 0
+  }
+
+  wasTypedAhead(terminalId: string): boolean {
+    return this.runtimes.get(terminalId)?.typedAhead === true
+  }
+
+  /** The prompt has come back and what was typed ahead is not there: the program has read it. */
+  clearTypedAhead(terminalId: string): void {
+    const runtime = this.runtimes.get(terminalId)
+    if (!runtime) return
+    runtime.typedAhead = false
+    runtime.restLength = 0
+  }
+
+  /** The shell waits: it has taken all the lines it got. */
+  clearPendingLines(terminalId: string): void {
+    const runtime = this.runtimes.get(terminalId)
+    if (runtime) runtime.pendingLines = 0
+  }
+
+  clearDraft(terminalId: string): void {
+    const runtime = this.runtimes.get(terminalId)
+    if (!runtime) return
+    runtime.draft = NO_DRAFT
+    runtime.typedAhead = false
+    runtime.restLength = 0
+    runtime.pendingLines = 0
+  }
+
+  getDraft(terminalId: string): PromptDraft {
+    return this.runtimes.get(terminalId)?.draft ?? NO_DRAFT
+  }
+
+  getPromptBefore(terminalId: string): PromptBefore | undefined {
+    return this.runtimes.get(terminalId)?.promptBefore
   }
 
   getSubmissionRevision(terminalId: string): number {
@@ -120,6 +219,9 @@ export class TerminalInputState implements TerminalStateOwner {
     const runtime = this.runtimes.get(terminalId)
     if (!runtime) return
     runtime.paste = undefined
+    runtime.draft = NO_DRAFT
+    runtime.typedAhead = false
+    runtime.pendingLines = 0
     runtime.submissionRevision = 0
     runtime.reservations = new Set()
   }
@@ -135,7 +237,7 @@ export class TerminalInputState implements TerminalStateOwner {
   private getOrCreate(terminalId: string): InputRuntime {
     let runtime = this.runtimes.get(terminalId)
     if (!runtime) {
-      runtime = { submissionRevision: 0, reservations: new Set() }
+      runtime = { draft: NO_DRAFT, lastInput: { at: 0, visibleOffset: 0 }, typedAhead: false, restLength: 0, pendingLines: 0, submissionRevision: 0, reservations: new Set() }
       this.runtimes.set(terminalId, runtime)
     }
     return runtime

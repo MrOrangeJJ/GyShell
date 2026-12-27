@@ -6,6 +6,7 @@ import React, {
   forwardRef,
 } from "react";
 import { createPortal } from "react-dom";
+import { autorun } from "mobx";
 import { observer } from "mobx-react-lite";
 import { X } from "lucide-react";
 import {
@@ -19,14 +20,11 @@ import {
   type ChatCite,
 } from "@gyshell/shared";
 import { AppStore } from "../../stores/AppStore";
+import type { ChatDraft, ChatDraftBody } from "../../stores/ChatDraft";
 import { chatCiteBadgeClassName, chatCiteTooltip } from "../../lib/chatCite";
 import {
-  createImagePreviewDataUrl,
   isRecognizedImageFile,
   resolveRichInputClipboardPaste,
-  type ComposerDraft,
-  type ComposerImageAttachment,
-  type InputImageAttachment,
 } from "../../lib/userInput";
 import {
   admitFileSystemPanelDragPayload,
@@ -56,24 +54,12 @@ import {
   type MentionSuggestionMode,
 } from "../../lib/mentionSuggestionPresentation";
 import { truncateMentionDisplayText } from "../../lib/mentionDisplay";
+import { CARET_MARKER, readEditorText } from "./richInputText";
 import "./richInput.scss";
 
-type DraftInputImageAttachment = InputImageAttachment & {
-  id?: string;
-  localFile?: File;
-  previewUrl?: string;
-};
-
 export interface RichInputHandle {
+  /** Gives the composer the keyboard, with the caret where it last was (at the end when it never was there). */
   focus: () => void;
-  getValue: () => string;
-  setValue: (val: string) => void;
-  getDraft: () => ComposerDraft;
-  setDraft: (draft: {
-    text?: string;
-    images?: DraftInputImageAttachment[];
-  }) => void;
-  clear: () => void;
   /**
    * Inserts a cite badge where the caret last was in the composer (at the end when it never was there), focuses the
    * composer and puts the caret after the badge. False when the composer is disabled or the cite cannot be encoded.
@@ -87,9 +73,11 @@ export interface RichInputHandle {
 
 interface RichInputProps {
   store: AppStore;
+  /** The message written here: every change goes into it, and what else changes it is shown. */
+  draft: ChatDraft;
   placeholder?: string;
-  onSend: (draft: ComposerDraft) => void;
-  onInput?: (draft: ComposerDraft) => void;
+  /** Enter was pressed on a message (`draft` is not empty). */
+  onSend: () => void;
   disabled?: boolean;
 }
 
@@ -247,6 +235,29 @@ const appendRestoredMentionToken = (
   return true;
 };
 
+/** The token a mention of the composer is sent as, or undefined for any other element. */
+const readMentionToken = (element: HTMLElement): string | undefined => {
+  if (!element.classList.contains("mention-tag")) return undefined;
+  const { type, name, id } = element.dataset;
+  switch (type) {
+    case "skill":
+      return `[MENTION_SKILL:#${name}#]`;
+    case "terminal":
+      return `[MENTION_TAB:#${name}##${id}#]`;
+    case "file":
+      return `[MENTION_FILE:#${name}#]`;
+    case "pass-chat":
+      return id
+        ? encodePassChatMentionToken(id, name || "Chat") ||
+            `@Pass Chat: ${name || "Chat"}`
+        : "";
+    case "cite":
+      return readCiteTagToken(element) ?? "";
+    default:
+      return "";
+  }
+};
+
 /** The cite token a cite badge of the composer stands for (the whole cite), or undefined for any other element. */
 const readCiteTagToken = (element: HTMLElement): string | undefined => {
   if (element.dataset.type !== "cite") return undefined;
@@ -258,6 +269,19 @@ const isCiteTag = (element: unknown): element is HTMLElement =>
   element instanceof HTMLElement &&
   element.classList.contains("mention-tag") &&
   element.dataset.type === "cite";
+
+/**
+ * Puts other content into the editor. The browser's undo history is of the content it recorded, and repeats its steps
+ * in whatever is there by then; it ends when the editor leaves the page, so the editor does for that moment.
+ */
+const replaceContent = (editor: HTMLElement, fill: () => void): void => {
+  const { parentNode, nextSibling } = editor;
+  const hasFocus = document.activeElement === editor;
+  editor.remove();
+  fill();
+  parentNode?.insertBefore(editor, nextSibling);
+  if (hasFocus) editor.focus({ preventScroll: true });
+};
 
 const restoreRichInputText = (editor: HTMLElement, value: string): void => {
   const parts = splitMentionTokens(value);
@@ -273,12 +297,41 @@ const restoreRichInputText = (editor: HTMLElement, value: string): void => {
   }
 };
 
+/** Where a caret is in the editor: child indexes down to its node, then the offset in it. */
+const pathOfCaret = (editor: HTMLElement, caret: Range): number[] => {
+  const path = [caret.startOffset];
+  for (
+    let node: Node = caret.startContainer;
+    node !== editor && node.parentNode;
+    node = node.parentNode
+  ) {
+    path.unshift(Array.prototype.indexOf.call(node.parentNode.childNodes, node));
+  }
+  return path;
+};
+
+const rangeAtPath = (
+  editor: HTMLElement,
+  path: readonly number[],
+): Range | null => {
+  let node: Node | undefined = editor;
+  for (const index of path.slice(0, -1)) node = node?.childNodes[index];
+  const offset = path[path.length - 1];
+  if (!node || offset === undefined) return null;
+  const length =
+    node.nodeType === Node.TEXT_NODE
+      ? (node.textContent ?? "").length
+      : node.childNodes.length;
+  const range = document.createRange();
+  range.setStart(node, Math.min(offset, length));
+  range.collapse(true);
+  return range;
+};
+
 export const RichInput = observer(
   forwardRef<RichInputHandle, RichInputProps>(
-    ({ store, placeholder, onSend, onInput, disabled }, ref) => {
+    ({ store, draft, placeholder, onSend, disabled }, ref) => {
       const editorRef = useRef<HTMLDivElement>(null);
-      // the latest image attachment (the handle's attachImages runs it)
-      const attachLocalImagesRef = React.useRef<((files: File[]) => Promise<void>) | null>(null);
       const suggestionMenuRef = useRef<HTMLDivElement>(null);
       const suggestionItemRefs = useRef<Array<HTMLDivElement | null>>([]);
       const [showSuggestions, setShowSuggestions] = useState(false);
@@ -293,116 +346,27 @@ export const RichInput = observer(
       const [suggestionStyle, setSuggestionStyle] = useState<
         React.CSSProperties | undefined
       >(undefined);
-      const [imageAttachments, setImageAttachments] = useState<
-        ComposerImageAttachment[]
-      >([]);
-      const imageAttachmentsRef = useRef<ComposerImageAttachment[]>([]);
+      // the draft in the editor (a drop that takes a while can end when it is another chat's), and its content there:
+      // any other content of the draft is shown
+      const shownDraftRef = useRef<ChatDraft>(draft);
+      const shownBodyRef = useRef<ChatDraftBody | null>(null);
       const pendingMentionDeleteRef = useRef<HTMLElement | null>(null);
       const imeCompositionRef = useRef(createImeCompositionTracker());
       const passChatLoadRequestRef = useRef(0);
       // where the caret last was in the editor: a cite chosen elsewhere (the transcript) is inserted there
       const lastCaretRangeRef = useRef<Range | null>(null);
-      const cursorMarker = "\uFEFF";
+      const cursorMarker = CARET_MARKER;
 
-      const isBlobPreview = (url: string): boolean =>
-        String(url || "").startsWith("blob:");
-
-      const releasePreviewUrl = (url: string) => {
-        if (!isBlobPreview(url)) return;
-        try {
-          URL.revokeObjectURL(url);
-        } catch {
-          // ignore revoke errors
-        }
-      };
-
-      const normalizeAttachment = (
-        input: DraftInputImageAttachment,
-        fallbackId?: string,
-      ): ComposerImageAttachment | null => {
-        const attachmentId = String(input.attachmentId || "").trim();
-        const localFile = (input as any).localFile;
-        const hasLocalFile = localFile instanceof File;
-        if (!attachmentId && !hasLocalFile) return null;
-        const previewUrlInput = String((input as any).previewUrl || "").trim();
-        const previewDataUrl = String(input.previewDataUrl || "").trim();
-        const previewUrl =
-          previewDataUrl ||
-          previewUrlInput ||
-          (hasLocalFile ? createPreviewUrlForLocalFile(localFile) : "");
-        const fallbackName = hasLocalFile
-          ? String(localFile.name || "").trim()
-          : "";
-        return {
-          id:
-            String((input as any).id || "").trim() ||
-            fallbackId ||
-            `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          ...(attachmentId ? { attachmentId } : {}),
-          fileName:
-            input.fileName ||
-            fallbackName ||
-            `image-${attachmentId || "local"}`,
-          mimeType:
-            input.mimeType ||
-            (hasLocalFile ? localFile.type || undefined : undefined),
-          sizeBytes:
-            input.sizeBytes ??
-            (hasLocalFile && Number.isFinite(localFile.size)
-              ? localFile.size
-              : undefined),
-          sha256: input.sha256,
-          ...(previewDataUrl ? { previewDataUrl } : {}),
-          status: input.status,
-          previewUrl,
-          ...(hasLocalFile ? { localFile } : {}),
+      /** Writes the editor's content into its draft. */
+      const writeDraft = () => {
+        const editor = editorRef.current;
+        if (!editor) return;
+        const body: ChatDraftBody = {
+          text: serialize(),
+          html: editor.innerHTML,
         };
-      };
-
-      const createPreviewUrlForLocalFile = (file: File): string =>
-        URL.createObjectURL(file);
-
-      const buildDraft = (): ComposerDraft => ({
-        text: serialize(),
-        images: imageAttachments,
-      });
-
-      const updateImageAttachments = (
-        updater: (
-          current: ComposerImageAttachment[],
-        ) => ComposerImageAttachment[],
-      ) => {
-        setImageAttachments((current) => {
-          const next = updater(current);
-          const nextIds = new Set(next.map((item) => item.id));
-          current.forEach((item) => {
-            if (!nextIds.has(item.id)) {
-              releasePreviewUrl(item.previewUrl);
-            }
-          });
-          return next;
-        });
-      };
-
-      const buildImageFromLocalFile = async (
-        file: File,
-      ): Promise<ComposerImageAttachment | null> => {
-        if (!isRecognizedImageFile(file)) return null;
-        let previewDataUrl = "";
-        try {
-          previewDataUrl = await createImagePreviewDataUrl(file);
-        } catch {
-          previewDataUrl = "";
-        }
-        return {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          fileName: file.name || "image",
-          mimeType: file.type || undefined,
-          sizeBytes: Number.isFinite(file.size) ? file.size : undefined,
-          ...(previewDataUrl ? { previewDataUrl } : {}),
-          previewUrl: previewDataUrl || createPreviewUrlForLocalFile(file),
-          localFile: file,
-        };
+        shownBodyRef.current = body;
+        shownDraftRef.current.write(body);
       };
 
       const getMentionInfo = () => {
@@ -876,7 +840,7 @@ export const RichInput = observer(
         setPassChatLoading(false);
         setPassChatError("");
         setShowSuggestions(false);
-        onInput?.(buildDraft());
+        writeDraft();
       };
 
       const acceptSuggestion = (item: SuggestionItem | undefined) => {
@@ -888,90 +852,22 @@ export const RichInput = observer(
         insertMention(item);
       };
 
-      const serialize = (): string => {
-        if (!editorRef.current) return "";
-        let result = "";
-        const walk = (node: Node) => {
-          if (node.nodeType === Node.TEXT_NODE) {
-            result +=
-              node.textContent
-                ?.replace(/\u00A0/g, " ")
-                .replace(/\uFEFF/g, "") || "";
-          } else if (node.nodeType === Node.ELEMENT_NODE) {
-            const el = node as HTMLElement;
-            if (el.classList.contains("mention-tag")) {
-              const type = el.dataset.type;
-              const name = el.dataset.name;
-              const id = el.dataset.id;
-              if (type === "skill") {
-                result += `[MENTION_SKILL:#${name}#]`;
-              } else if (type === "terminal") {
-                result += `[MENTION_TAB:#${name}##${id}#]`;
-              } else if (type === "file") {
-                result += `[MENTION_FILE:#${name}#]`;
-              } else if (type === "pass-chat" && id) {
-                result +=
-                  encodePassChatMentionToken(id, name || "Chat") ||
-                  `@Pass Chat: ${name || "Chat"}`;
-              } else if (type === "cite") {
-                result += readCiteTagToken(el) ?? "";
-              }
-            } else if (el.tagName === "BR") {
-              result += "\n";
-            } else {
-              for (let i = 0; i < el.childNodes.length; i++) {
-                walk(el.childNodes[i]);
-              }
-              if (window.getComputedStyle(el).display === "block") {
-                result += "\n";
-              }
-            }
-          }
-        };
-        for (let i = 0; i < editorRef.current.childNodes.length; i++) {
-          walk(editorRef.current.childNodes[i]);
-        }
-        return result.trim();
-      };
+      const serialize = (): string =>
+        editorRef.current
+          ? readEditorText(editorRef.current, readMentionToken)
+          : "";
 
       useImperativeHandle(ref, () => ({
-        focus: () => editorRef.current?.focus(),
-        getValue: () => serialize(),
-        setValue: (val: string) => {
-          lastCaretRangeRef.current = null;
-          if (editorRef.current) {
-            restoreRichInputText(editorRef.current, val);
-          }
-          updateImageAttachments(() => []);
-        },
-        getDraft: () => buildDraft(),
-        setDraft: (draft: {
-          text?: string;
-          images?: DraftInputImageAttachment[];
-        }) => {
-          const nextText = typeof draft?.text === "string" ? draft.text : "";
-          const nextImages = Array.isArray(draft?.images) ? draft.images : [];
-          lastCaretRangeRef.current = null;
-          if (editorRef.current) {
-            restoreRichInputText(editorRef.current, nextText);
-          }
-          updateImageAttachments(() => {
-            const mapped = nextImages
-              .map((item, index) =>
-                normalizeAttachment(item, `rollback-${Date.now()}-${index}`),
-              )
-              .filter((item): item is ComposerImageAttachment => item !== null);
-            return mapped;
-          });
-        },
-        clear: () => {
-          lastCaretRangeRef.current = null;
-          if (editorRef.current) editorRef.current.innerHTML = "";
-          updateImageAttachments(() => []);
+        focus: () => {
+          const editor = editorRef.current;
+          if (!editor) return;
+          const caret = readLastCaretRange() ?? createEditorEndRange();
+          editor.focus();
+          if (caret) setSelectionRange(caret);
         },
         getEditorElement: () => editorRef.current,
         attachImages: (files: File[]) => {
-          void attachLocalImagesRef.current?.(files);
+          attachLocalImages(files);
         },
         insertCite: (cite: ChatCite) => {
           if (disabled || !editorRef.current) return false;
@@ -986,8 +882,8 @@ export const RichInput = observer(
       }));
 
       // The caret is remembered while the user works in the focused editor, so a cite chosen in the transcript
-      // later goes where they left off. Content replaced by setValue/setDraft/clear forgets it (the caret a
-      // replacement leaves behind was not placed by the user).
+      // later goes where they left off. Content that replaces the draft forgets it (the caret a replacement leaves
+      // behind was not placed by the user).
       React.useEffect(() => {
         const rememberCaret = () => {
           const editor = editorRef.current;
@@ -1009,6 +905,45 @@ export const RichInput = observer(
         return () =>
           document.removeEventListener("selectionchange", rememberCaret);
       }, []);
+
+      // The editor shows the draft as it is at every moment, without waiting for a render: a key pressed right after
+      // the message was sent, or given back, is written on what the draft has then.
+      React.useLayoutEffect(() => {
+        const editor = editorRef.current;
+        if (!editor) return undefined;
+        shownDraftRef.current = draft;
+        const stop = autorun(() => {
+          const body = draft.body;
+          if (body === shownBodyRef.current) return;
+          shownBodyRef.current = body;
+          pendingMentionDeleteRef.current = null;
+          setShowSuggestions(false);
+          replaceContent(editor, () => {
+            if (body.html === undefined) restoreRichInputText(editor, body.text);
+            else editor.innerHTML = body.html;
+          });
+          lastCaretRangeRef.current = body.caret
+            ? rangeAtPath(editor, body.caret)
+            : null;
+          if (document.activeElement === editor) {
+            const caret = lastCaretRangeRef.current ?? createEditorEndRange();
+            if (caret) setSelectionRange(caret);
+          }
+        });
+        return () => {
+          stop();
+          shownBodyRef.current = null;
+          // For the next composer of this chat. Joined text nodes are what its copy of the content has.
+          editor.normalize();
+          const caret = readLastCaretRange();
+          draft.write({
+            text: serialize(),
+            html: editor.innerHTML,
+            ...(caret ? { caret: pathOfCaret(editor, caret) } : {}),
+          });
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- what it calls reads the editor, which stays
+      }, [draft]);
 
       const removeReselectedMentionTag = (targetTag: HTMLElement) => {
         const range = document.createRange();
@@ -1050,7 +985,7 @@ export const RichInput = observer(
               removeReselectedMentionTag(info.targetTag);
               pendingMentionDeleteRef.current = null;
               setShowSuggestions(false);
-              onInput?.(buildDraft());
+              writeDraft();
             } else {
               pendingMentionDeleteRef.current = info.targetTag;
               updateSuggestions();
@@ -1100,24 +1035,20 @@ export const RichInput = observer(
 
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
-          const draft = buildDraft();
-          if (draft.text.trim() || draft.images.length > 0) {
-            onSend(draft);
-          }
+          writeDraft();
+          if (!draft.isEmpty) onSend();
         }
       };
 
       const handleInput = () => {
         pendingMentionDeleteRef.current = null;
         updateSuggestions();
-        onInput?.(buildDraft());
+        writeDraft();
       };
 
       const handleCompositionEnd = () => {
         markImeCompositionEnd(imeCompositionRef.current);
-        requestAnimationFrame(() => {
-          onInput?.(buildDraft());
-        });
+        writeDraft();
       };
 
       // Close suggestions when disabled or when overlay opens
@@ -1187,27 +1118,14 @@ export const RichInput = observer(
         showSuggestions,
       ]);
 
-      React.useEffect(() => {
-        imageAttachmentsRef.current = imageAttachments;
-        onInput?.(buildDraft());
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [imageAttachments]);
-
-      const attachLocalImages = async (files: File[]): Promise<void> => {
-        if (!Array.isArray(files) || files.length === 0) return;
-        const created: ComposerImageAttachment[] = [];
-        for (const file of files) {
-          try {
-            const attachment = await buildImageFromLocalFile(file);
-            if (attachment) created.push(attachment);
-          } catch (err) {
-            console.error("[RichInput] Failed to attach image:", err);
-          }
-        }
-
-        if (created.length === 0) return;
-        updateImageAttachments((current) => [...current, ...created]);
-      };
+      const attachLocalImages = (files: File[]): void =>
+        draft.attach(
+          files.filter(isRecognizedImageFile).map((file) => ({
+            fileName: file.name || "image",
+            mimeType: file.type || undefined,
+            read: async () => file,
+          })),
+        );
 
       const decodeBase64ToFile = (
         contentBase64: string,
@@ -1228,73 +1146,58 @@ export const RichInput = observer(
         });
       };
 
-      const handleFileSystemPanelDrop = async (
+      /** Everything of a drop goes into the draft it was dropped on, before anything of it is read. */
+      const handleFileSystemPanelDrop = (
         payload: FileSystemPanelDragPayload,
-      ): Promise<void> => {
-        const sourceTerminal =
-          store.terminalTabs.find(
-            (tab) => tab.id === payload.sourceTerminalId,
-          ) || null;
-        const isLocalSourceTerminal = sourceTerminal?.config?.type === "local";
-        const createdImages: ComposerImageAttachment[] = [];
-        for (const entry of payload.entries) {
-          if (!entry) continue;
-          const isImageEntry =
-            !entry.isDirectory &&
-            isRecognizedImageFile({ name: entry.name, type: "" } as Pick<
-              File,
-              "name" | "type"
-            >);
-          // Remote filesystem drops (e.g., SFTP) should never fetch image bytes here.
-          // They are represented as regular file mentions to avoid slow remote download on drop.
-          if (isImageEntry && isLocalSourceTerminal) {
-            try {
+      ): void => {
+        const { sourceTerminalId } = payload;
+        const sourceTerminal = store.terminalTabs.find(
+          (tab) => tab.id === sourceTerminalId,
+        );
+        // Images of a remote machine are mentioned like other files: reading them would be a slow download.
+        const attachesImages = sourceTerminal?.config?.type === "local";
+        const isImage = (entry: (typeof payload.entries)[number]) =>
+          attachesImages &&
+          !entry.isDirectory &&
+          isRecognizedImageFile({ name: entry.name, type: "" });
+        draft.attach(
+          payload.entries.filter(isImage).map((entry) => ({
+            fileName: entry.name,
+            read: async () => {
               const read = await window.gyshell.filesystem.readFileBase64(
-                payload.sourceTerminalId,
+                sourceTerminalId,
                 entry.path,
               );
-              const file = decodeBase64ToFile(
+              return decodeBase64ToFile(
                 read.contentBase64,
                 entry.name || read.path,
                 read.mimeType,
               );
-              const image = await buildImageFromLocalFile(file);
-              if (image) {
-                createdImages.push(image);
-              }
-            } catch (error) {
-              console.error(
-                "[RichInput] Failed to attach dropped filesystem image:",
-                error,
-              );
-            }
-            continue;
-          }
-          const mentionPath = encodeTerminalScopedFilePath(
-            payload.sourceTerminalId,
-            entry.path,
-          );
-          insertMention(
-            {
-              type: "file",
-              name: mentionPath,
-              preview: entry.name || getFileMentionDisplayName(entry.path),
             },
-            { replaceExisting: false },
+          })),
+        );
+        payload.entries
+          .filter((entry) => !isImage(entry))
+          .forEach((entry) =>
+            insertMention(
+              {
+                type: "file",
+                name: encodeTerminalScopedFilePath(
+                  sourceTerminalId,
+                  entry.path,
+                ),
+                preview: entry.name || getFileMentionDisplayName(entry.path),
+              },
+              { replaceExisting: false },
+            ),
           );
-        }
-        if (createdImages.length > 0) {
-          updateImageAttachments((current) => [...current, ...createdImages]);
-        }
       };
-
-      attachLocalImagesRef.current = attachLocalImages;
 
       const handlePaste = (e: React.ClipboardEvent) => {
         const paste = resolveRichInputClipboardPaste(e.clipboardData);
         if (paste.kind === "imageFiles") {
           e.preventDefault();
-          void attachLocalImages(paste.files);
+          attachLocalImages(paste.files);
           return;
         }
 
@@ -1313,7 +1216,7 @@ export const RichInput = observer(
             (tab) => tab.id === filesystemAdmission.payload.sourceTerminalId,
           );
           if (sourceTerminal?.capabilities?.supportsFilesystem !== true) return;
-          void handleFileSystemPanelDrop(filesystemAdmission.payload);
+          handleFileSystemPanelDrop(filesystemAdmission.payload);
           return;
         }
         const files = Array.from(e.dataTransfer.files);
@@ -1322,7 +1225,7 @@ export const RichInput = observer(
             isRecognizedImageFile(file),
           );
           if (imageCandidates.length > 0) {
-            void attachLocalImages(imageCandidates);
+            attachLocalImages(imageCandidates);
           }
           const localTerminalId = store.getPreferredLocalTerminalId();
           const getPathForFile = getNativeFilePathResolver();
@@ -1348,45 +1251,44 @@ export const RichInput = observer(
       React.useEffect(() => {
         return () => {
           disposeImeCompositionTracker(imeCompositionRef.current);
-          imageAttachmentsRef.current.forEach((item) =>
-            releasePreviewUrl(item.previewUrl),
-          );
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, []);
 
       return (
         <div className="rich-input-wrapper">
-          {imageAttachments.length > 0 && (
+          {draft.images.length > 0 && (
             <div className="rich-input-image-strip">
               <button
                 type="button"
                 className="rich-input-image-clear-all"
-                onClick={() => {
-                  updateImageAttachments(() => []);
-                }}
+                onClick={() => draft.removeImages()}
                 aria-label="Remove all images"
                 title="Remove all images"
               >
                 <X size={18} strokeWidth={2.5} />
               </button>
-              {imageAttachments.map((image) => (
-                <div key={image.id} className="rich-input-image-chip">
+              {draft.images.map((image) => (
+                <div
+                  key={image.id}
+                  className={`rich-input-image-chip ${image.reading ? "is-reading" : ""} ${image.unreadable ? "is-unreadable" : ""}`}
+                  title={
+                    image.unreadable
+                      ? `${image.fileName}: ${store.i18n.t.chat.draft.unreadableImage}`
+                      : image.fileName
+                  }
+                >
                   <button
                     type="button"
                     className="rich-input-image-remove"
-                    onClick={() => {
-                      updateImageAttachments((current) =>
-                        current.filter((item) => item.id !== image.id),
-                      );
-                    }}
+                    onClick={() => draft.removeImages(image.id)}
                     aria-label="Remove image"
                     title="Remove image"
                   >
                     <X size={13} strokeWidth={2.7} />
                   </button>
-                  {image.previewUrl ? (
-                    <img src={image.previewUrl} alt="Attached image" />
+                  {image.previewDataUrl ? (
+                    <img src={image.previewDataUrl} alt="Attached image" />
                   ) : (
                     <div className="rich-input-image-missing">IMG</div>
                   )}

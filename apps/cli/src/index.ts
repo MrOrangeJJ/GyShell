@@ -1,3 +1,3 @@
-import { runCli } from "../../../packages/cli/src/index";
+import { main } from "../../../packages/cli/src/index";
 
-void runCli();
+void main();

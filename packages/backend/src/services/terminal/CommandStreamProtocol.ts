@@ -1,3 +1,5 @@
+import { STAGED_SCRIPT_START } from './commands/stagedScript'
+import { BASH_PROMPT_MARKS, ZSH_PROMPT_MARKS } from './shell/promptMarks'
 import { Buffer } from 'node:buffer'
 
 const GYSHELL_OSC_INTRODUCER = '\x1b]1337;'
@@ -163,11 +165,15 @@ export const buildUnixCommandCompletionName = (runtimeToken: string): string =>
 const quotePosixShellLiteral = (value: string): string =>
   `'${value.replace(/'/g, `'"'"'`)}'`
 
+/**
+ * Only printable ASCII is typed as it is. Without a UTF-8 locale, as is common
+ * over SSH, Readline takes the bytes of other characters for Meta keys.
+ */
 const encodePosixPrintfBPayload = (value: string): string =>
   Array.from(value, (scalar) => {
     const codePoint = scalar.codePointAt(0)!
     if (scalar === '\\') return '\\x5c'
-    if (codePoint <= 0x1f || codePoint === 0x7f) {
+    if (codePoint <= 0x1f || codePoint >= 0x7f) {
       return Buffer.from(scalar, 'utf8')
         .toString('hex')
         .replace(/../g, (byte) => `\\x${byte}`)
@@ -199,31 +205,42 @@ export const buildUnixDispatchedCommand = (
   const restoreName = `${dispatcherName}_restore`
   const startName = `${dispatcherName}_start`
   const debugPrepareName = `${dispatcherName}_prepare_debug`
-  const payloadName = `${privatePrefix}_dispatch_payload`
+  const evaluatedName = `${privatePrefix}_dispatch_evaluated`
   const savedExitName = `${privatePrefix}_command_exit`
   const debugTrapFileName = `${privatePrefix}_dispatch_debug_trap_file`
   const debugFilterName = `${privatePrefix}_dispatch_debug_filter`
   const debugRestoringName = `${privatePrefix}_dispatch_debug_restoring`
   const debugRestoreCommandName = `${privatePrefix}_dispatch_debug_restore_command`
+  const debugFilteredName = `${privatePrefix}_dispatch_debug_filtered`
+  const debugRemovedName = `${privatePrefix}_dispatch_debug_removed`
   const initialize = `${dispatcherName} "$?" ${expectedSequence} ${requestNonce} ${quotePosixShellLiteral(encodePosixPrintfBPayload(command))}`
   // A human draft may consume or skip the dispatcher while leaving its tail
   // syntactically valid. Only the initializer installs this request's nonce;
   // without it, neither evaluate a payload nor emit request-owned bookends.
   const body = [
-    `[ -z "$BASH_VERSION" ] || builtin trap -p DEBUG > "$${debugTrapFileName}"`,
-    '[ -z "$BASH_VERSION" ] || builtin trap - DEBUG',
-    `[ -z "$BASH_VERSION" ] || ${debugPrepareName}`,
-    `[ -z "$BASH_VERSION" ] || builtin trap '${debugFilterName} "$?"' DEBUG`,
+    `[ -z "\${BASH_VERSION-}" ] || builtin trap -p DEBUG > "$${debugTrapFileName}"`,
+    '[ -z "${BASH_VERSION-}" ] || builtin trap - DEBUG',
+    `[ -z "\${BASH_VERSION-}" ] || ${debugPrepareName}`,
+    // Bash 3.2 undoes a DEBUG trap that a function sets: it is set from here.
+    `[ -z "\${BASH_VERSION-}" ] || [ "$${debugFilteredName}" != 1 ] || builtin trap '${debugFilterName} "$?" || builtin eval -- "$${debugRestoreCommandName}"' DEBUG`,
     `${startName} ${expectedSequence} ${requestNonce}`,
     restoreName,
-    `builtin eval -- "$${payloadName}"`,
+    `builtin eval -- "$${evaluatedName}"`,
     `${completionName} "$?" ${expectedSequence} ${requestNonce}`,
-    `[ -z "$BASH_VERSION" ] || ${debugRestoringName}=1`,
-    `[ -z "$BASH_VERSION" ] || builtin eval -- "$${debugRestoreCommandName}"`,
+    `[ -z "\${BASH_VERSION-}" ] || ${debugRestoringName}=1`,
+    `[ -z "\${BASH_VERSION-}" ] || builtin eval -- "$${debugRestoreCommandName}"`,
+    `${debugRemovedName}=0`,
     `${restoreName} "$${savedExitName}"`,
   ].join('; ')
   return `${initialize}; if [[ "\${${privatePrefix}_command_nonce-}" == ${requestNonce} ]]; then ${body}; fi`
 }
+
+/**
+ * For the first prompt hook of Bash: Ctrl+C has ended a command before its end
+ * could put the DEBUG trap back that reports what is typed by hand.
+ */
+export const buildBashDebugTrapRecovery = (privatePrefix: string): string =>
+  `if [ "\${${privatePrefix}_dispatch_debug_removed-0}" = 1 ]; then ${privatePrefix}_dispatch_debug_removed=0; builtin eval -- "$${privatePrefix}_dispatch_debug_restore_command"; fi`
 
 /**
  * Installs the runtime-private bookends used by exec_command. The command is
@@ -232,6 +249,10 @@ export const buildUnixDispatchedCommand = (
  * prompt hooks around the user's current hook state; the final hidden prompt
  * hook therefore remains the authoritative ready boundary even when the
  * command replaces PROMPT_COMMAND/precmd_functions.
+ *
+ * There is no INT trap: with one, a shell does not drop the rest of a line on
+ * Ctrl+C but goes on with its next command or the next round of a loop. The
+ * prompt hooks report the end of an interrupted command instead.
  */
 export const buildUnixCommandDispatcherScript = (
   runtimeToken: string
@@ -242,6 +263,7 @@ export const buildUnixCommandDispatcherScript = (
   const completionName = buildUnixCommandCompletionName(runtimeToken)
   const restoreName = `${dispatcherName}_restore`
   const startName = `${dispatcherName}_start`
+  const attachHooksName = `${dispatcherName}_attach_hooks`
   const debugPrepareName = `${dispatcherName}_prepare_debug`
   const precmdBeginHookName = `${privatePrefix}_precmd_begin`
   const precmdHookName = `${privatePrefix}_precmd`
@@ -259,8 +281,11 @@ export const buildUnixCommandDispatcherScript = (
   const parseArgumentName = `${privatePrefix}_dispatch_parse_argument`
   const inputName = `${privatePrefix}_dispatch_input`
   const payloadName = `${privatePrefix}_dispatch_payload`
+  const evaluatedName = `${privatePrefix}_dispatch_evaluated`
+  const roundName = `${privatePrefix}_dispatch_round`
   const dispatchExitName = `${privatePrefix}_dispatch_exit`
   const dispatchActiveName = `${privatePrefix}_dispatch_active`
+  const interruptedName = `${privatePrefix}_dispatch_interrupted`
   const completionReadyName = `${privatePrefix}_dispatch_completion_ready`
   const savedDebugTrapName = `${privatePrefix}_dispatch_saved_debug_trap`
   const savedDebugBodyName = `${privatePrefix}_dispatch_saved_debug_body`
@@ -270,16 +295,16 @@ export const buildUnixCommandDispatcherScript = (
   const debugPriorName = `${privatePrefix}_dispatch_debug_prior`
   const debugRestoringName = `${privatePrefix}_dispatch_debug_restoring`
   const debugRestoreCommandName = `${privatePrefix}_dispatch_debug_restore_command`
-  const savedIntTrapName = `${privatePrefix}_dispatch_saved_int_trap`
-  const currentIntTrapName = `${privatePrefix}_dispatch_current_int_trap`
-  const interruptName = `${dispatcherName}_interrupt`
-  const replayIntTrapName = `${privatePrefix}_dispatch_replay_int_trap`
+  const debugFilteredName = `${privatePrefix}_dispatch_debug_filtered`
+  const debugRemovedName = `${privatePrefix}_dispatch_debug_removed`
   const cleanPromptCommandsName = `${privatePrefix}_dispatch_prompt_commands`
   const promptCommandItemName = `${privatePrefix}_dispatch_prompt_command_item`
   const historyPattern = `*${dispatcherName} *`
+  // Also inside the subshell that a script with `exit` gets.
+  const stagedScripts = `*${quotePosixShellLiteral(STAGED_SCRIPT_START)}*`
   return [
     `${historyHookName}() {`,
-    `  if [ -n "\${ZSH_VERSION-}" ] && [[ "\${1-}" == *"${dispatcherName} "* ]]; then return 1; fi`,
+    `  if [ -n "\${ZSH_VERSION-}" ] && [[ "\${1-}" == *"${dispatcherName} "* ]]; then setopt local_options no_err_exit no_err_return; return 1; fi`,
     '  return 0',
     '}',
     `${debugTrapFileName}="\${TMPDIR:-/tmp}/${privatePrefix}-debug-trap-$$"`,
@@ -301,12 +326,24 @@ export const buildUnixCommandDispatcherScript = (
     `    if shopt -q extdebug; then ${debugRestoreCommandName}='builtin trap - DEBUG'; else ${debugRestoreCommandName}="builtin trap '${privatePrefix}_preexec' DEBUG"; fi`,
     `  fi`,
     `  ${debugRestoringName}=0`,
+    // Bash loses a Ctrl+C that arrives while a DEBUG trap runs, and it runs
+    // before every command: in a loop of builtins, version 3.2 lost every
+    // second one. So there is none, unless the user has set one, or the
+    // command may take our prompt hooks away. Not covered: a sourced file does
+    // that and is interrupted; the tab then stays busy until the next Enter.
+    `  if [ -n "$${savedDebugBodyName}" ] || [[ "$${payloadName}" == *PROMPT_COMMAND* ]]; then ${debugFilteredName}=1; ${debugRemovedName}=0; else ${debugFilteredName}=0; ${debugRemovedName}=1; fi`,
     '}',
     `${debugFilterName}() {`,
     `  local ${debugPriorName}="$1"`,
     `  if [ "\${${debugRestoringName}-0}" = 1 ]; then return 0; fi`,
-    `  case "\${FUNCNAME[1]-}" in ${dispatcherName}|${startName}|${restoreName}|${completionName}|${interruptName}|${precmdBeginHookName}|${precmdHookName}) return 0 ;; esac`,
+    // This trap still at the prompt: Ctrl+C has ended the input unit before the
+    // completion bookend. The caller then puts the user's trap back in place.
+    `  if [ "\${BASH_COMMAND-}" = ${precmdBeginHookName} ]; then ${savedExitName}="$${debugPriorName}"; ${completionReadyName}=1; return 1; fi`,
+    `  case "\${FUNCNAME[1]-}" in ${dispatcherName}|${startName}|${restoreName}|${completionName}|${attachHooksName}|${precmdBeginHookName}|${precmdHookName}) return 0 ;; esac`,
     `  case "\${BASH_COMMAND-}" in *${privatePrefix}_dispatch*) return 0 ;; esac`,
+    // The command has taken our prompt hooks away. Interrupted now, it would
+    // leave a prompt that tells nobody. An exported value is for child shells.
+    `  case "\${PROMPT_COMMAND[*]-}" in *${precmdBeginHookName}*${precmdHookName}*) ;; *) case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in "declare -"*x*" PROMPT_COMMAND"*) ;; *) ${attachHooksName} ;; esac ;; esac`,
     `  [ -n "\${${savedDebugBodyName}-}" ] || return 0`,
     `  ${restoreName} "$${debugPriorName}"`,
     `  builtin eval -- "$${savedDebugBodyName}"`,
@@ -317,20 +354,31 @@ export const buildUnixCommandDispatcherScript = (
     `  ${priorInputName}=$(( $${priorInputName} & 255 ))`,
     `  ${dispatchActiveName}=1`,
     `  ${completionReadyName}=0`,
+    `  ${interruptedName}=0`,
     `  builtin printf -v ${payloadName} '%b' "$${inputName}"`,
+    `  ${evaluatedName}="$${payloadName}"`,
+    // Up to bash 3.2, eval goes on with the next line after Ctrl+C, as no
+    // script does. Out of a loop it does not. Two things differ from lines
+    // typed one by one, and cannot be had together with that: a stray break or
+    // continue ends the script, and so does, in any version, a program that
+    // ends itself by SIGINT, since for bash that is a Ctrl+C.
+    `  if [ -n "\${BASH_VERSION-}" ] && [ "\${BASH_VERSION%%.*}" -lt 4 ] && [[ "$${payloadName}" == *$'\\n'* ]]; then ${evaluatedName}='for ${roundName} in 1; do builtin eval -- "$${payloadName}"; done'; fi`,
+    // For the same reason. Zsh runs this block after Ctrl+C as well. The last
+    // semicolons are for ignore_braces and `emulate sh`.
+    `  if [ -n "\${ZSH_VERSION-}" ]; then ${evaluatedName}='{ builtin eval -- "$${payloadName}"; } always { [ "\${TRY_BLOCK_INTERRUPT:-0}" -lt 1 ] || ${interruptedName}=1; ${attachHooksName}; }'; fi`,
     `  ${priorExitName}="$${priorInputName}"`,
     `  ${parseExitName}=0`,
-    `  ${savedIntTrapName}="$(builtin trap -p INT)"`,
-    `  builtin trap '${interruptName}' INT`,
     `  ${sequenceName}="$${expectedName}"`,
     `  ${nonceName}="$${fallbackName}"`,
     `  ${inCommandName}=1`,
     '  if [ -n "${ZSH_VERSION-}" ]; then',
+    `    ${ZSH_PROMPT_MARKS.unmark}`,
     `    ${savedPromptEolName}=\${PROMPT_EOL_MARK-}`,
     `    PROMPT_EOL_MARK="$(builtin printf "\\033]1337;${markerPrefix}preend;seq=%s;nonce=%s\\007" "$${expectedName}" "$${fallbackName}")$${savedPromptEolName}"`,
-    `    builtin print -s -- "$${payloadName}" 2>/dev/null || true`,
+    `    case "$${payloadName}" in ${stagedScripts}) ;; *) builtin print -s -- "$${payloadName}" 2>/dev/null || true ;; esac`,
     '  elif [ -n "${BASH_VERSION-}" ]; then',
-    `    builtin history -s "$${payloadName}" 2>/dev/null || true`,
+    `    ${BASH_PROMPT_MARKS.unmark}`,
+    `    case "$${payloadName}" in ${stagedScripts}) ;; *) builtin history -s "$${payloadName}" 2>/dev/null || true ;; esac`,
     `    if shopt -q extglob; then BASH_ENV= "$BASH" --noprofile --norc -O extglob -n <<< "$${payloadName}" 2>/dev/null || ${parseExitName}=$?; else BASH_ENV= "$BASH" --noprofile --norc -n <<< "$${payloadName}" 2>/dev/null || ${parseExitName}=$?; fi`,
     '  fi',
     '}',
@@ -339,23 +387,15 @@ export const buildUnixCommandDispatcherScript = (
     `  builtin printf "\\033]1337;${markerPrefix}preexec;seq=%s;nonce=%s\\007" "$${expectedName}" "$${fallbackName}"`,
     '}',
     `${restoreName}() {`,
+    // $? of the command before; under these options it would end this line, or the shell.
+    '  if [ -n "${ZSH_VERSION-}" ] && [[ -o err_exit || -o err_return ]]; then return 0; fi',
     `  return "\${1-\${${priorExitName}-0}}"`,
     '}',
-    `${completionName}() {`,
-    `  local ${dispatchExitName}="$1" ${expectedName}="$2" ${fallbackName}="$3" ${parseArgumentName}="\${${parseExitName}-0}"`,
-    `  if [ "$${dispatchExitName}" = 0 ] && [ "$${parseArgumentName}" != 0 ]; then ${dispatchExitName}="$${parseArgumentName}"; fi`,
-    `  ${savedExitName}="$${dispatchExitName}"`,
-    `  ${completionReadyName}=1`,
-    // The shell may still execute a human-written suffix on this input unit.
-    // Close request output here, not when the next prompt is rendered.
-    `  builtin printf "\\033]1337;${markerPrefix}preend;seq=%s;nonce=%s\\007" "$${expectedName}" "$${fallbackName}"`,
-    `  unset ${payloadName} ${privatePrefix}_dispatch_prior_exit ${parseExitName}`,
-    `  ${sequenceName}="$${expectedName}"`,
-    `  ${nonceName}="$${fallbackName}"`,
-    `  ${inCommandName}=1`,
+    `${attachHooksName}() {`,
     '  if [ -n "${ZSH_VERSION-}" ]; then',
     `    autoload -Uz add-zsh-hook 2>/dev/null || true`,
     `    add-zsh-hook zshaddhistory ${historyHookName} 2>/dev/null || true`,
+    `    typeset -ga precmd_functions`,
     `    precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})`,
     `    precmd_functions=(\${precmd_functions:#${precmdHookName}} ${precmdHookName})`,
     '  elif [ -n "${BASH_VERSION-}" ]; then',
@@ -383,16 +423,21 @@ export const buildUnixCommandDispatcherScript = (
     // Reattaching runtime-local hooks must not export them to child shells.
     '    export -n PROMPT_COMMAND',
     '  fi',
-    `  ${currentIntTrapName}="$(builtin trap -p INT)"`,
-    `  case "$${currentIntTrapName}" in *${interruptName}*) builtin trap - INT; if [ -n "\${${savedIntTrapName}-}" ]; then builtin eval -- "$${savedIntTrapName}"; fi ;; esac`,
-    `  unset ${savedIntTrapName} ${currentIntTrapName}`,
-    `  return "$${dispatchExitName}"`,
     '}',
-    `${interruptName}() {`,
-    `  local ${replayIntTrapName}="\${${savedIntTrapName}-}"`,
-    `  ${completionName} 130 "\${${sequenceName}-0}" "\${${nonceName}-interrupted}"`,
-    `  if [ -n "$${replayIntTrapName}" ]; then command kill -s INT "$$"; fi`,
-    '  return 130',
+    `${completionName}() {`,
+    `  local ${dispatchExitName}="$1" ${expectedName}="$2" ${fallbackName}="$3" ${parseArgumentName}="\${${parseExitName}-0}"`,
+    `  if [ "$${dispatchExitName}" = 0 ] && [ "$${parseArgumentName}" != 0 ]; then ${dispatchExitName}="$${parseArgumentName}"; fi`,
+    `  ${savedExitName}="$${dispatchExitName}"`,
+    `  ${completionReadyName}=1`,
+    // The shell may still execute a human-written suffix on this input unit.
+    // Close request output here, not when the next prompt is rendered.
+    `  builtin printf "\\033]1337;${markerPrefix}preend;seq=%s;nonce=%s\\007" "$${expectedName}" "$${fallbackName}"`,
+    `  unset ${payloadName} ${evaluatedName} ${privatePrefix}_dispatch_prior_exit ${parseExitName}`,
+    `  ${sequenceName}="$${expectedName}"`,
+    `  ${nonceName}="$${fallbackName}"`,
+    `  ${inCommandName}=1`,
+    `  ${attachHooksName}`,
+    `  return "$${dispatchExitName}"`,
     '}',
     'if [ -n "${ZSH_VERSION-}" ]; then',
     '  autoload -Uz add-zsh-hook 2>/dev/null || true',

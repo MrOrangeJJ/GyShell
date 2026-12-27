@@ -12,6 +12,7 @@ import {
   type PeerTransferSide,
   type SshTransferEndpoint,
 } from "./SshScpTransferAttempt";
+import { sftpCreateFile } from "./sftpOperations";
 
 export type { PeerTransferSide } from "./SshScpTransferAttempt";
 
@@ -323,6 +324,14 @@ export class SshDirectFileTransfer {
 
     try {
       targetSftp = await openSftp(request.targetClient, request.options.signal);
+      const sftp = targetSftp;
+      // scp writes into a file that is there and leaves its mode alone.
+      const prepareStaging = async (): Promise<void> => {
+        if (request.options.isPrivate) {
+          await sftpCreateFile(sftp, stagingPath, 0o600);
+        }
+      };
+      await prepareStaging();
 
       const push = await this.scpAttempt.run({
         executor: source,
@@ -349,6 +358,7 @@ export class SshDirectFileTransfer {
         if (!stagingCleaned) {
           return { status: "fallback", reason: fallbackReason };
         }
+        await prepareStaging();
         const pull = await this.scpAttempt.run({
           executor: target,
           remote: source,

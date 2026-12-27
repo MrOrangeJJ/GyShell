@@ -5,6 +5,9 @@ import type {
   UIUpdateAction,
 } from "./types";
 import {
+  clipToOneLine,
+  hasRowOfItsCall,
+  type ApprovalState,
   compactChatCiteMentionTokens,
   extractCommandOutputDisplayText,
   readOpaqueNonBlankWellFormedString,
@@ -314,7 +317,11 @@ export function applyUiUpdate(
       const message = cloneMessage(update.message);
       // Keep reasoning/compaction transient in frontend: once any new message arrives, old transient activity banners are removed.
       session.messages = session.messages.filter(
-        (item) => item.type !== "reasoning" && item.type !== "compaction",
+        (item) =>
+          item.type !== "reasoning" &&
+          item.type !== "compaction" &&
+          // the row of a call takes the place of the question about it
+          !(item.type === "ask" && hasRowOfItsCall(item, [message])),
       );
       session.messages.push(message);
 
@@ -577,6 +584,24 @@ export function isEmptyMessageContent(message: ChatMessage): boolean {
   return content.trim().length === 0 && output.trim().length === 0;
 }
 
+/** The messages after a question was answered here: with the answer, or that nothing waited for one. */
+export function settleQuestion(
+  messages: ChatMessage[],
+  messageId: string,
+  decision: ApprovalState,
+): ChatMessage[] {
+  const question = messages.find((message) => message.id === messageId);
+  if (!question || question.metadata?.decision) return messages;
+  if (hasRowOfItsCall(question, messages)) {
+    return messages.filter((message) => message !== question);
+  }
+  return messages.map((message) =>
+    message === question
+      ? { ...message, metadata: { ...message.metadata, decision } }
+      : message,
+  );
+}
+
 export function previewFromSession(session: SessionState): string {
   const latest = [...session.messages]
     .reverse()
@@ -607,10 +632,10 @@ export function previewFromSession(session: SessionState): string {
 }
 
 export function normalizeSessionPreview(input: string): string {
-  return normalizeDisplayText(extractCommandOutputDisplayText(input))
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 140);
+  return clipToOneLine(
+    normalizeDisplayText(extractCommandOutputDisplayText(input)),
+    140,
+  );
 }
 
 export function reorderSessionIds(

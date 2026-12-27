@@ -219,7 +219,14 @@ class ScriptedBackend {
   exit(ptyId: string, code: number): void {
     const session = this.sessions.get(ptyId)
     this.sessions.delete(ptyId)
-    session?.onExit(code)
+    // A shell that ends right after its start is not started again: this one has lived for a while.
+    const realNow = Date.now
+    Date.now = () => realNow() + 10_000
+    try {
+      session?.onExit(code)
+    } finally {
+      Date.now = realNow
+    }
   }
 }
 

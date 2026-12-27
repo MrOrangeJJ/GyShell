@@ -12,6 +12,15 @@ export type DetachedWindowTabKind =
 export interface DetachedWindowTabTarget {
   kind: DetachedWindowTabKind;
   tabId: string;
+  /** `false`: the tab is shown without giving it the keyboard. */
+  focus?: boolean;
+  /** A command to show in the terminal tab: its Activity, or the tool call that ran it. */
+  command?: DetachedWindowCommandTarget;
+}
+
+export interface DetachedWindowCommandTarget {
+  activityId?: string;
+  messageId?: string;
 }
 
 export type DetachedWindowTabOwnership = Partial<
@@ -29,8 +38,11 @@ export interface DetachedWindowHandle {
   isMinimized: () => boolean;
   restore: () => void;
   show: () => void;
+  showInactive: () => void;
   focus: () => void;
   moveTop?: () => void;
+  once: (event: "focus", listener: () => void) => unknown;
+  removeListener: (event: "focus", listener: () => void) => unknown;
 }
 
 const TAB_KINDS: DetachedWindowTabKind[] = [
@@ -140,21 +152,48 @@ const toOwnershipSets = (
   monitor: new Set(ownership.monitor),
 });
 
+const readCommandTarget = (
+  value: unknown,
+): DetachedWindowCommandTarget | null => {
+  if (!isPlainRecord(value) || !hasOnlyKeys(value, ["activityId", "messageId"])) {
+    return null;
+  }
+  const command: DetachedWindowCommandTarget = {};
+  for (const key of ["activityId", "messageId"] as const) {
+    if (value[key] === undefined) continue;
+    const id = readOpaqueNonBlankWellFormedString(value[key]);
+    if (!id) return null;
+    command[key] = id;
+  }
+  return command.activityId || command.messageId ? command : null;
+};
+
 export const normalizeDetachedWindowTabTarget = (
   value: unknown,
 ): DetachedWindowTabTarget | null => {
   try {
     if (
       !isPlainRecord(value) ||
-      !hasOnlyKeys(value, ["kind", "tabId"]) ||
+      !hasOnlyKeys(value, ["kind", "tabId", "focus", "command"]) ||
       !hasOwn(value, "kind") ||
       !hasOwn(value, "tabId") ||
-      !isDetachedWindowTabKind(value.kind)
+      !isDetachedWindowTabKind(value.kind) ||
+      (hasOwn(value, "focus") && typeof value.focus !== "boolean")
     ) {
       return null;
     }
     const tabId = readTabId(value.kind, value.tabId);
-    return tabId ? { kind: value.kind, tabId } : null;
+    const command =
+      value.command === undefined ? undefined : readCommandTarget(value.command);
+    if (command === null || (command && value.kind !== "terminal")) return null;
+    return tabId
+      ? {
+          kind: value.kind,
+          tabId,
+          ...(typeof value.focus === "boolean" ? { focus: value.focus } : {}),
+          ...(command ? { command } : {}),
+        }
+      : null;
   } catch {
     return null;
   }
@@ -230,6 +269,24 @@ interface DetachedWindowInitialState {
   state: string;
 }
 
+/** macOS focuses a window it restores once its animation is over (about half a second); later focus is the user's click. */
+const RESTORE_FOCUS_MS = 2000;
+
+/** The next focus `window` gets goes back to `asker`: macOS focuses a window it restores from the Dock. */
+const returnNextFocus = (
+  window: DetachedWindowHandle,
+  asker: DetachedWindowHandle,
+): void => {
+  const giveBack = () => {
+    clearTimeout(timer);
+    if (!asker.isDestroyed()) asker.focus();
+  };
+  const timer = setTimeout(() => {
+    if (!window.isDestroyed()) window.removeListener("focus", giveBack);
+  }, RESTORE_FOCUS_MS);
+  window.once("focus", giveBack);
+};
+
 export class DetachedWindowRegistry<
   TWindow extends DetachedWindowHandle = DetachedWindowHandle,
 > {
@@ -245,6 +302,14 @@ export class DetachedWindowRegistry<
       reclaimed: boolean;
     }
   >();
+  /**
+   * The main window and the tabs that are its to show, as it last reported them. Only looked up
+   * (raiseOtherWindowHostingTab): it is never closed or reclaimed with the detached windows.
+   */
+  private mainWindow: {
+    window: TWindow;
+    tabsByKind: Record<DetachedWindowTabKind, Set<string>>;
+  } | null = null;
 
   register(
     window: TWindow,
@@ -288,6 +353,19 @@ export class DetachedWindowRegistry<
       return false;
     }
     record.tabsByKind = toOwnershipSets(normalizedOwnership);
+    return true;
+  }
+
+  updateMainWindowTabs(
+    window: TWindow,
+    ownership?: DetachedWindowTabOwnership | null,
+  ): boolean {
+    const normalizedOwnership = normalizeDetachedWindowTabOwnership(ownership);
+    if (window.isDestroyed() || !normalizedOwnership) return false;
+    this.mainWindow = {
+      window,
+      tabsByKind: toOwnershipSets(normalizedOwnership),
+    };
     return true;
   }
 
@@ -418,16 +496,54 @@ export class DetachedWindowRegistry<
     return null;
   }
 
-  focusWindowHostingTab(target: DetachedWindowTabTarget): TWindow | null {
+  raiseWindowHostingTab(
+    target: DetachedWindowTabTarget,
+    asker: TWindow,
+  ): TWindow | null {
     const window = this.findWindowHostingTab(target);
-    if (!window) {
+    return window ? this.bringToFront(window, target, asker) : null;
+  }
+
+  /**
+   * Brings the window that has the tab to the front, for a window (`asker`) that does not. The detached windows come
+   * first: the main window reports a tab it handed over until its next report.
+   */
+  raiseOtherWindowHostingTab(
+    target: DetachedWindowTabTarget,
+    asker: TWindow,
+  ): TWindow | null {
+    const detached = this.findWindowHostingTab(target);
+    if (detached && detached !== asker) {
+      return this.bringToFront(detached, target, asker);
+    }
+    const main = this.mainWindow;
+    if (!main || main.window === asker || main.window.isDestroyed()) {
       return null;
     }
+    return main.tabsByKind[target.kind].has(target.tabId)
+      ? this.bringToFront(main.window, target, asker)
+      : null;
+  }
+
+  /**
+   * `focus: false`: the window is raised and the asker keeps the keyboard. A focused window gives it to whatever had
+   * it there last, so what the user goes on typing would reach a shell.
+   */
+  private bringToFront(
+    window: TWindow,
+    { focus = true }: DetachedWindowTabTarget,
+    asker: TWindow,
+  ): TWindow {
     if (window.isMinimized()) {
+      if (!focus) returnNextFocus(window, asker);
       window.restore();
     }
-    window.show();
-    window.focus();
+    if (focus) {
+      window.show();
+      window.focus();
+    } else {
+      window.showInactive();
+    }
     window.moveTop?.();
     return window;
   }

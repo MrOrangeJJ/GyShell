@@ -1,12 +1,19 @@
 import { v4 as uuidv4 } from "uuid";
 import { EventEmitter } from "events";
-import { readOpaqueNonBlankWellFormedString } from "@gyshell/shared";
+import {
+  clipToOneLine,
+  describeTerminalInput,
+  readOpaqueNonBlankWellFormedString,
+  revealHiddenCharacters,
+  type PendingApprovalDescription,
+} from "@gyshell/shared";
 import type {
   IGatewayRuntime,
   GatewayEvent,
   GatewayEventType,
   SessionContext,
   IClientTransport,
+  RunOutcome,
   StartTaskOptions,
   StartTaskInput,
   GatewaySessionMetadata,
@@ -31,6 +38,7 @@ import {
   type RunBackgroundFileTransfer,
   type RunBackgroundFileTransferInput,
 } from "../AgentHelper/queuedInsertions";
+import { messagesOfLastRun } from "./runMessages";
 import { TransportHub } from "./TransportHub";
 
 type QueuedInsertionWaiterEntry = {
@@ -45,6 +53,12 @@ export interface GatewayRunStateSnapshot {
 }
 
 type GatewayRunStateListener = (snapshot: GatewayRunStateSnapshot) => void;
+
+/** How long a question to the user stays open; an approval nobody answers is a refusal. */
+const FEEDBACK_TIMEOUT_MS = 120_000;
+/** A call may ask to be allowed, and later be told to skip its wait: both under the call's id, never one for the other. */
+const approvalOf = (messageId: string): string => `approval:${messageId}`;
+const feedbackOf = (messageId: string): string => `feedback:${messageId}`;
 
 const readGatewaySessionId = (value: unknown): string | undefined =>
   readOpaqueNonBlankWellFormedString(value);
@@ -131,8 +145,8 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
         payload: event,
       });
     });
-    this.agentService.setFeedbackWaiter((messageId, timeoutMs) =>
-      this.waitForFeedback(messageId, timeoutMs),
+    this.agentService.setFeedbackWaiter((messageId, timeoutMs, signal) =>
+      this.waitForFeedback(messageId, timeoutMs, signal),
     );
     this.agentService.setQueuedInsertionProvider?.((sessionId, agentRunId) =>
       this.peekQueuedInsertions(sessionId, agentRunId),
@@ -172,8 +186,9 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
       (sessionId, agentRunId) =>
         this.consumeUnfinishedBackgroundFileTransfers(sessionId, agentRunId),
     );
-    this.commandPolicyService.setFeedbackWaiter((messageId, timeoutMs) =>
-      this.waitForFeedback(messageId, timeoutMs),
+    this.commandPolicyService.setFeedbackWaiter(
+      (messageId, timeoutMs, signal) =>
+        this.waitForAnswer(approvalOf(messageId), timeoutMs, signal),
     );
 
     this.setupInternalSubscriptions();
@@ -352,6 +367,13 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
         this.endRefusedAdmission(context, inheritedAgentRunId, stoppedRun);
         throw new Error(`Session has been deleted: ${sessionId}`);
       }
+      // Messages can follow each other within milliseconds: a run that has not recorded its own message yet is
+      // stopped only once it has, or the model would never get that message.
+      const pendingInput = context.abortController
+        ? this.agentService.pendingRunInput?.(sessionId)
+        : null;
+      if (pendingInput) await pendingInput;
+      // looked at after that wait: another caller may have stopped the run meanwhile
       if (context.abortController) {
         // this stop keeps the lock for this dispatch, so it tells nobody: the run that starts next, or the refusal
         // (endRefusedAdmission), ends the stopped run
@@ -365,7 +387,7 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
       } else if (context.metadata.runCompletion) {
         // status already idle but the previous run's finalization is not finished yet
         await this.waitForRunCompletionIfAny(sessionId);
-      } else {
+      } else if (!pendingInput) {
         break;
       }
     }
@@ -388,6 +410,8 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     context.metadata.runCompletion = runCompletion;
     context.metadata.runId = runId;
     context.metadata.agentRunId = agentRunId;
+    delete context.metadata.lastRunOutcome;
+    let failure: string | undefined;
     if (context.metadata.agentRunRestartInProgress === agentRunId) {
       delete context.metadata.agentRunRestartInProgress;
     }
@@ -411,12 +435,19 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
         // User stopped manually, not treated as an error, handled by stopTask
         return;
       }
+      failure = error instanceof Error ? error.message : String(error);
       console.error(
         `[GatewayService] Task execution error (sessionId=${sessionId}):`,
         error,
       );
       // AgentService.run reports every failure, start failures included, to the chat; it is only logged here.
     } finally {
+      const outcome: RunOutcome = abortController.signal.aborted
+        ? { state: "stopped" }
+        : failure !== undefined
+          ? { state: "failed", error: failure }
+          : { state: "completed" };
+      context.metadata.lastRunOutcome = outcome;
       resolveRunCompletion();
       // clear completion tracker for this run id
       if (context.metadata.runId === runId) {
@@ -713,17 +744,71 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     };
   }
 
-  submitFeedback(messageId: string, payload: any): { ok: true } {
-    this.feedbackCache.set(messageId, payload);
-    this.feedbackBus.emit(`feedback:${messageId}`, payload);
+  getLastRunOutcome(sessionId: string): RunOutcome | undefined {
+    return this.sessions.get(sessionId)?.metadata.lastRunOutcome;
+  }
+
+  isSessionBusy(sessionId: string): boolean {
+    const context = this.sessions.get(sessionId);
+    return (
+      context !== undefined &&
+      (context.status !== "idle" ||
+        context.metadata.runCompletion !== undefined ||
+        context.metadata.agentRunRestartInProgress !== undefined)
+    );
+  }
+
+  private isApprovalWaitedFor(approvalId: string): boolean {
+    return this.feedbackBus.listenerCount(approvalOf(approvalId)) > 0;
+  }
+
+  /** The approvals a run waits for now. */
+  listPendingApprovals(): PendingApprovalDescription[] {
+    return [...this.sessions.values()].flatMap(({ sessionId, status }) => {
+      if (status === "idle") return [];
+      const messages = this.uiHistoryService.getMessages(sessionId);
+      return messagesOfLastRun(messages).flatMap((message) => {
+        const approvalId = message.metadata?.approvalId;
+        return message.type === "ask" &&
+          approvalId &&
+          !message.metadata?.decision &&
+          this.isApprovalWaitedFor(approvalId)
+          ? [
+              {
+                approvalId,
+                sessionId,
+                command:
+                  message.metadata?.toolName === "write_stdin"
+                    ? describeTerminalInput(message.content)
+                    : revealHiddenCharacters(message.content),
+                toolName: message.metadata?.toolName ?? "",
+                askedAt: message.timestamp,
+                expiresAt: message.timestamp + FEEDBACK_TIMEOUT_MS,
+              },
+            ]
+          : [];
+      });
+    });
+  }
+
+  /**
+   * Hands an answer to what waits for it. The answer to an approval is refused (`ok: false`) once nothing waits for it:
+   * it would run nothing, and must not be shown as given.
+   */
+  submitFeedback(messageId: string, payload: any): { ok: boolean } {
     const decision = payload?.decision;
     if (decision === "allow" || decision === "deny") {
+      if (!this.isApprovalWaitedFor(messageId)) return { ok: false };
+      this.feedbackBus.emit(approvalOf(messageId), payload);
       const update = this.uiHistoryService.recordFeedbackDecision(
         messageId,
         decision,
       );
       if (update) this.sendUIUpdate(update);
+      return { ok: true };
     }
+    this.feedbackCache.set(messageId, payload);
+    this.feedbackBus.emit(feedbackOf(messageId), payload);
     return { ok: true };
   }
 
@@ -1407,43 +1492,50 @@ export class GatewayService extends EventEmitter implements IGatewayRuntime {
     return () => this.eventBus.off(type, handler);
   }
 
+  /** What a client says about a call that runs (skip its wait); it may come before the run listens. */
   async waitForFeedback<T>(
     messageId: string,
-    timeoutMs: number = 120000,
+    timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<T | null> {
-    // 1. Check cache first (in case frontend replied before backend started waiting)
-    if (this.feedbackCache.has(messageId)) {
-      const cached = this.feedbackCache.get(messageId);
-      this.feedbackCache.delete(messageId);
-      console.log(
-        `[GatewayService] Using cached feedback for messageId=${messageId}`,
+    if (!this.feedbackCache.has(messageId)) {
+      const payload = await this.waitForAnswer<T>(
+        feedbackOf(messageId),
+        timeoutMs,
+        signal,
       );
-      return cached as T;
+      this.feedbackCache.delete(messageId); // it was set for the case that nobody listened yet
+      return payload;
     }
+    const cached = this.feedbackCache.get(messageId);
+    this.feedbackCache.delete(messageId);
+    console.log(
+      `[GatewayService] Using cached feedback for messageId=${messageId}`,
+    );
+    return cached as T;
+  }
 
+  private waitForAnswer<T>(
+    eventName: string,
+    timeoutMs: number = FEEDBACK_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<T | null> {
     return new Promise((resolve) => {
-      const eventName = `feedback:${messageId}`;
-      const timer = setTimeout(() => {
-        this.feedbackBus.off(eventName, handler);
-        resolve(null);
-      }, timeoutMs);
-
-      const handler = (payload: T) => {
+      const stopWaiting = (payload: T | null) => {
         clearTimeout(timer);
-        this.feedbackBus.off(eventName, handler);
-        this.feedbackCache.delete(messageId); // Cleanup cache if it was set during waiting
+        signal?.removeEventListener("abort", giveUp);
+        this.feedbackBus.off(eventName, stopWaiting);
         resolve(payload);
       };
-
-      this.feedbackBus.on(eventName, handler);
+      const giveUp = () => stopWaiting(null);
+      const timer = setTimeout(giveUp, timeoutMs);
+      signal?.addEventListener("abort", giveUp, { once: true });
+      this.feedbackBus.on(eventName, stopWaiting);
     });
   }
 
   private normalizeSessionPreview(input: string): string {
-    return String(input || "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 160);
+    return clipToOneLine(String(input || ""), 160);
   }
 
   private getRunStateSnapshot(): GatewayRunStateSnapshot {

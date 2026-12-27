@@ -4,6 +4,7 @@ import path from 'node:path'
 import { TerminalService } from '../TerminalService'
 import { TerminalPersistenceStore } from './TerminalPersistenceStore'
 import { TerminalStateStore } from './TerminalStateStore'
+import { useScratchShellHome } from './testing/scratchShellHome'
 
 const assertCondition = (condition: unknown, message: string): void => {
   if (!condition) throw new Error(message)
@@ -106,7 +107,8 @@ const run = async (): Promise<void> => {
   }
 }
 
-void run().catch((error) => {
+const home = useScratchShellHome('persistence')
+void run().finally(home.restore).catch((error) => {
   console.error(error)
   process.exitCode = 1
 })

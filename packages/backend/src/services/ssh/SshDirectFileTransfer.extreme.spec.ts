@@ -76,7 +76,18 @@ const createSftpHarness = () => {
     callback();
   let standardRenameHandler = (callback: (error?: Error) => void): void =>
     callback();
+  const created: string[] = [];
   const sftp = {
+    open: (
+      _path: string,
+      flags: string,
+      attributes: { mode: number },
+      callback: (error: Error | null, handle: Buffer) => void,
+    ) => {
+      created.push(`${flags} ${attributes.mode.toString(8)}`);
+      callback(null, Buffer.alloc(1));
+    },
+    close: (_handle: Buffer, callback: (error?: Error) => void) => callback(),
     stat: (
       _path: string,
       callback: (error: Error | null, stats?: { size: number }) => void,
@@ -112,6 +123,7 @@ const createSftpHarness = () => {
   };
   return {
     client,
+    created,
     get stagingSize() {
       return stagingSize;
     },
@@ -266,6 +278,40 @@ const run = async (): Promise<void> => {
         "direct-connection-failed",
         "recognized connection failure should permit reverse pull",
       );
+    },
+  );
+
+  await runCase(
+    "a private transfer creates its staging file for the owner only, before each attempt",
+    async () => {
+      for (const isPrivate of [true, false]) {
+        const harness = createSftpHarness();
+        const steps: string[] = [];
+        const attempt = {
+          run: async ({ direction }: { direction: string }) => {
+            steps.push(direction, ...harness.created.splice(0));
+            if (direction === "pull") harness.stagingSize = 64 * 1024 * 1024;
+            return {
+              succeeded: direction === "pull",
+              maxObservedBytes: 0,
+              reason: "direct-connection-failed",
+            };
+          },
+        };
+        const request = createRequest(harness.client);
+        const result = await new SshDirectFileTransfer(
+          attempt as never,
+        ).tryTransfer({
+          ...request,
+          options: { ...request.options, isPrivate },
+        });
+        assertEqual(result.status, "transferred", "the pull should succeed");
+        assertEqual(
+          steps.join(),
+          isPrivate ? "push,wx 600,pull,wx 600" : "push,pull",
+          "the staging file should be private from the start",
+        );
+      }
     },
   );
 

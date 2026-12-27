@@ -59,6 +59,79 @@
   }
 }
 
+.rich-input-image-chip.is-reading {
+  opacity: 0.55;
+}
+
+.rich-input-image-chip.is-unreadable {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+// Above the composer: a message that waits for its images, or did not go (ChatDraftStatus.tsx).
+.chat-draft-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 12px 0;
+  color: var(--fg-muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.4;
+
+  > svg {
+    flex: 0 0 auto;
+    margin-top: 2px;
+  }
+
+  &[role="status"] > svg {
+    animation: chat-draft-spin 1s linear infinite;
+
+    @media (prefers-reduced-motion: reduce) {
+      animation: none;
+    }
+  }
+
+  &.is-problem {
+    color: var(--danger);
+  }
+
+  > span {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  > button {
+    flex: 0 0 18px;
+    display: grid;
+    place-items: center;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--fg-muted);
+    cursor: pointer;
+
+    &:hover {
+      background: color-mix(in srgb, var(--fg) 8%, transparent);
+      color: var(--fg);
+    }
+
+    &:focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: -1px;
+    }
+  }
+}
+
+@keyframes chat-draft-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .rich-input-image-remove {
   position: absolute;
   top: 4px;

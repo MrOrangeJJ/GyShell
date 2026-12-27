@@ -249,9 +249,10 @@ export async function sftpRealpath(
 export async function sftpMkdir(
   sftp: ssh2.SFTPWrapper,
   normalizedPath: string,
+  mode?: number,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    sftp.mkdir(normalizedPath, (err) => {
+    sftp.mkdir(normalizedPath, mode === undefined ? {} : { mode }, (err) => {
       if (err) {
         reject(err);
         return;
@@ -275,6 +276,35 @@ export async function sftpChmod(
       resolve();
     });
   });
+}
+
+export async function sftpChown(
+  sftp: ssh2.SFTPWrapper,
+  normalizedPath: string,
+  uid: number,
+  gid: number,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    sftp.chown(normalizedPath, uid, gid, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+/** Creates an empty file; fails when the path is taken. The host limits the mode by its umask. */
+export async function sftpCreateFile(
+  sftp: ssh2.SFTPWrapper,
+  normalizedPath: string,
+  mode = 0o666,
+): Promise<void> {
+  const handle = await new Promise<Buffer>((resolve, reject) => {
+    sftp.open(normalizedPath, "wx", { mode }, (err, opened) => {
+      if (err) reject(err);
+      else resolve(opened);
+    });
+  });
+  await sftpClose(sftp, handle);
 }
 
 export async function sftpRmdir(

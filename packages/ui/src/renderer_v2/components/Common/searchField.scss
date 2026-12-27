@@ -1,0 +1,77 @@
+.search-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 26px;
+  min-width: 0;
+  padding: 0 4px 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--app-bg) 60%, transparent);
+  color: var(--fg-muted);
+
+  &:hover {
+    border-color: var(--border-strong);
+  }
+
+  &:focus-within {
+    border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+}
+
+.search-field-icon {
+  flex: 0 0 auto;
+}
+
+.search-field-input {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  text-overflow: ellipsis;
+
+  &::placeholder {
+    color: var(--fg-muted);
+    text-overflow: ellipsis;
+  }
+}
+
+.search-field-clear {
+  flex: 0 0 18px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+
+  &:hover {
+    background: color-mix(in srgb, var(--fg) 8%, transparent);
+    color: var(--fg);
+  }
+
+  &:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: -1px;
+  }
+}
+
+.search-mark {
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--warning) 30%, transparent);
+  color: var(--fg);
+  font: inherit;
+}

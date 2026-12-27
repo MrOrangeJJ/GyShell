@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { observer } from "mobx-react-lite";
 import type { AppStore } from "../../stores/AppStore";
+import { ChatDraft } from "../../stores/ChatDraft";
 import type { ChatMessage } from "../../stores/ChatStore";
 import { PanelFindBar } from "../Common/PanelFindBar";
 import { ChatHistoryPanel } from "./ChatHistoryPanel";
@@ -53,14 +54,17 @@ import { QueueModeSwitch } from "./Queue/QueueModeSwitch";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
 import { resolvePanelTabBarMode } from "../Layout/panelHeaderPresentation";
 import type { QueueItem } from "../../stores/ChatQueueStore";
+import { ChatDraftStatus } from "./ChatDraftStatus";
 import { RichInput, type RichInputHandle } from "./RichInput";
 import { SeamlessOverlayCard } from "./ChatBanner";
+import { ChatTerminalContext, type ChatTerminalActions } from "./ToolCard";
 import { resolveSeamlessOverlayMessages } from "./chatRenderModel";
 import {
   CHAT_PANEL_SESSION_TITLE_CHAR_LIMIT,
   formatChatPanelSessionTitle,
+  normalizeSessionTitleText,
 } from "../../lib/sessionTitleDisplay";
-import type { ComposerDraft, InputImageAttachment } from "../../lib/userInput";
+import type { WindowingTabRequest } from "../../lib/windowing";
 import {
   cycleSearchIndex,
   isFindShortcutEvent,
@@ -168,8 +172,16 @@ interface ChatPanelProps {
   activeSessionId: string | null;
   onSelectSession: (sessionId: string) => void;
   onRequestCloseTabs?: (tabIds: string[]) => void;
+  onRequestOpenTabInDetachedWindow?: (tab: WindowingTabRequest) => void;
   onLayoutHeaderContextMenu?: (event: React.MouseEvent<HTMLElement>) => void;
 }
+
+/**
+ * Where the keyboard was in a chat panel that a layout change takes down and puts up again elsewhere in the tree. Both
+ * happen in one commit: a panel that is not put up again leaves nothing behind.
+ */
+let keyboardOfRebuiltPanel: { panelId: string; inComposer: boolean } | null =
+  null;
 
 export const ChatPanel: React.FC<ChatPanelProps> = observer(
   ({
@@ -179,6 +191,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     activeSessionId,
     onSelectSession,
     onRequestCloseTabs,
+    onRequestOpenTabInDetachedWindow,
     onLayoutHeaderContextMenu,
   }) => {
     const panelRef = useRef<HTMLDivElement>(null);
@@ -188,15 +201,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     // the footer pills toggle their select on any click inside, so a mousedown there is not an outside click
     const profilePillRef = useRef<HTMLDivElement>(null);
     const effortPillRef = useRef<HTMLDivElement>(null);
-    const [inputEmpty, setInputEmpty] = useState(true);
-
-    const checkInputEmpty = useCallback((draft?: ComposerDraft) => {
-      const current = draft ||
-        richInputRef.current?.getDraft() || { text: "", images: [] };
-      setInputEmpty(
-        !(current.text.trim().length > 0 || current.images.length > 0),
-      );
-    }, []);
+    // what the composer works on while the panel shows no chat (it is disabled then)
+    const [noDraft] = useState(() => new ChatDraft());
     const [showHistory, setShowHistory] = useState(false);
     // a failed branch or rollback of a session, shown while that session is active
     const [actionError, setActionError] = useState<{
@@ -247,6 +253,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const activeSession = store.chat.getSessionById(activeSessionId);
     const activeHeaderSession =
       activeSession || store.chat.getSessionById(sessionIds[0] || "");
+    const draft = activeSession?.draft ?? noDraft;
+    const inputEmpty = draft.isEmpty;
     const normalizedSearchQuery = searchQuery.trim();
     // Never navigate with the previous query/session's answer during debounce.
     const currentFind =
@@ -290,82 +298,17 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
 
     // Auto-resize input - removed as RichInput handles its own size via contentEditable
 
-    const normalizeInputImages = (
-      images: Array<InputImageAttachment & { localFile?: File }>,
-    ): InputImageAttachment[] =>
-      images
-        .map((item) => ({
-          ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
-          ...(item.fileName ? { fileName: item.fileName } : {}),
-          ...(item.mimeType ? { mimeType: item.mimeType } : {}),
-          ...(typeof item.sizeBytes === "number"
-            ? { sizeBytes: item.sizeBytes }
-            : {}),
-          ...(item.sha256 ? { sha256: item.sha256 } : {}),
-          ...(item.previewDataUrl
-            ? { previewDataUrl: item.previewDataUrl }
-            : {}),
-          ...(item.status ? { status: item.status } : {}),
-          ...(item.localFile instanceof File
-            ? { localFile: item.localFile }
-            : {}),
-        }))
-        .filter(
-          (item) =>
-            !!String(item.attachmentId || "").trim() ||
-            (item as any).localFile instanceof File,
-        );
-
-    const handleSendNormal = async (draft: ComposerDraft) => {
-      if (!draft.text.trim() && draft.images.length === 0) return;
-      if (!activeSessionId) return;
-      const sent = await store.sendChatMessage(
-        activeSessionId,
-        {
-          text: draft.text,
-          ...(draft.images.length > 0
-            ? { images: normalizeInputImages(draft.images) }
-            : {}),
-        },
-        { mode: "normal" },
-      );
-      if (!sent) return;
-      richInputRef.current?.clear();
-      setInputEmpty(true);
-    };
-
-    const handleQueueAdd = (draft: ComposerDraft) => {
-      if (!draft.text.trim() && draft.images.length === 0) return;
-      if (!activeSessionId) return;
-      store.chat.addQueueItem(
-        activeSessionId,
-        draft.text,
-        normalizeInputImages(draft.images),
-      );
-      richInputRef.current?.clear();
-      setInputEmpty(true);
-    };
-
-    const handleQueueRun = () => {
-      if (!activeSessionId) return;
-      store.chat.startQueue(activeSessionId);
-    };
-
-    const handlePrimaryAction = async () => {
-      const draft = richInputRef.current?.getDraft() || {
-        text: "",
-        images: [],
-      };
-      if (isQueueMode) {
-        if (draft.text.trim() || draft.images.length > 0) {
-          handleQueueAdd(draft);
-        } else if (!isThinking && queueItems.length > 0 && !isQueueRunning) {
-          handleQueueRun();
-        }
-        return;
+    const submitDraft = (): void => {
+      if (activeSessionId) {
+        void store.sendChatDraft(activeSessionId, { toQueue: isQueueMode });
       }
-      if (draft.text.trim() || draft.images.length > 0) {
-        await handleSendNormal(draft);
+    };
+
+    const handlePrimaryAction = (): void => {
+      if (!inputEmpty) {
+        submitDraft();
+      } else if (canQueueRun && !isThinking && activeSessionId) {
+        store.chat.startQueue(activeSessionId);
       }
     };
 
@@ -414,9 +357,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     const renderPrimaryAction = () => (
       <button
         className="icon-btn-sm primary"
-        onClick={() => {
-          void handlePrimaryAction();
-        }}
+        onClick={handlePrimaryAction}
         disabled={shouldShowPrimaryIdle ? primaryDisabled : false}
       >
         {useQueueAddIcon ? (
@@ -476,15 +417,23 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       if (!sessionId) return;
 
       const msg = activeSession.messagesById.get(messageId);
-      if (msg?.backendMessageId) {
-        // 1. Immediately remove from UI for instant feedback
-        store.chat.removeMessage(messageId, sessionId);
-        // 2. Send decision using backendMessageId
-        console.log(
-          `[ChatPanel] Sending decision ${decision} for feedbackId=${msg.backendMessageId}`,
+      if (!msg?.backendMessageId) return;
+      setActionError(null);
+      try {
+        const { ok } = await window.gyshell.agent.replyMessage(
+          msg.backendMessageId,
+          { decision },
         );
-        await window.gyshell.agent.replyMessage(msg.backendMessageId, {
-          decision,
+        store.chat.settleQuestion(
+          messageId,
+          sessionId,
+          ok ? decision : "unanswered",
+        );
+      } catch (error) {
+        console.error("Failed to answer the approval:", error);
+        setActionError({
+          sessionId,
+          message: error instanceof Error ? error.message : String(error),
         });
       }
     };
@@ -523,15 +472,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           return;
         }
         store.chat.rollbackToMessage(sessionId, backendMessageId);
-        richInputRef.current?.setDraft({
+        draft.replace({
           text: draftSource.content || "",
-          images: normalizeInputImages(
-            (draftSource.metadata?.inputImages || []) as Array<
-              InputImageAttachment & { localFile?: File }
-            >,
-          ),
+          images: draftSource.metadata?.inputImages,
         });
-        setInputEmpty(false);
       } catch (error) {
         console.error("Failed to rollback message:", error);
         setActionError({ sessionId, message: t.chat.rollback.failed });
@@ -563,6 +507,25 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
     };
 
     // A cite goes into this panel's composer, where its caret last was.
+    const terminalActions = React.useMemo<ChatTerminalActions>(
+      () => ({
+        store,
+        showCommand: (target) => {
+          void store.showCommandInTerminal(target).then((outcome) => {
+            // no room for a terminal panel here: the tab gets a window of its own, as in the Tab List
+            if (outcome === "no-room") {
+              onRequestOpenTabInDetachedWindow?.({
+                kind: "terminal",
+                tabId: target.terminalId,
+                focus: false,
+                command: target.command,
+              });
+            }
+          });
+        },
+      }),
+      [onRequestOpenTabInDetachedWindow, store],
+    );
     const citeActions = React.useMemo<ChatCiteActions>(
       () => ({
         cite: (cite) => {
@@ -572,6 +535,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       [],
     );
     const closePanelMenu = useCallback(() => setPanelMenu(null), []);
+
+    // Whichever way a chat comes to be shown (a click, a neighbor that was closed, a restored layout), it is loaded.
+    useEffect(() => {
+      if (activeSessionId) store.chat.loadShownSession(activeSessionId);
+    }, [activeSessionId, store]);
+
     // the menu acts on the chat it was opened over: another chat shown in the panel closes it
     useEffect(() => {
       setPanelMenu(null);
@@ -639,32 +608,23 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       [activeSessionId, t],
     );
 
+    const editQueueItem = (item: QueueItem) => {
+      if (!activeSessionId) return;
+      store.chat.removeQueueItem(activeSessionId, item.id);
+      draft.replace({ text: item.content, images: item.images });
+    };
+
     const handleQueueEditRequest = (item: QueueItem) => {
-      const currentDraft = richInputRef.current?.getDraft() || {
-        text: "",
-        images: [],
-      };
-      if (currentDraft.text.trim() || currentDraft.images.length > 0) {
+      if (!draft.isEmpty) {
         setQueueEditTarget(item);
         return;
       }
-      if (!activeSessionId) return;
-      store.chat.removeQueueItem(activeSessionId, item.id);
-      richInputRef.current?.setDraft({
-        text: item.content,
-        images: item.images || [],
-      });
-      setInputEmpty(false);
+      editQueueItem(item);
     };
 
     const handleQueueEditConfirm = () => {
-      if (!queueEditTarget || !activeSessionId) return;
-      store.chat.removeQueueItem(activeSessionId, queueEditTarget.id);
-      richInputRef.current?.setDraft({
-        text: queueEditTarget.content,
-        images: queueEditTarget.images || [],
-      });
-      setInputEmpty(false);
+      if (!queueEditTarget) return;
+      editQueueItem(queueEditTarget);
       setQueueEditTarget(null);
     };
 
@@ -890,6 +850,37 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       }
     }, [panelId, store.layout]);
 
+    useLayoutEffect(() => {
+      const panel = panelRef.current;
+      if (keyboardOfRebuiltPanel?.panelId === panelId) {
+        if (keyboardOfRebuiltPanel.inComposer) richInputRef.current?.focus();
+        else panel?.focus({ preventScroll: true });
+      }
+      return () => {
+        const active = document.activeElement;
+        if (!active || !panel?.contains(active)) return;
+        const editor = panel.querySelector(".rich-input-editor");
+        keyboardOfRebuiltPanel = { panelId, inComposer: active === editor };
+        queueMicrotask(() => {
+          keyboardOfRebuiltPanel = null;
+        });
+      };
+    }, [panelId]);
+
+    // A chat opened by name (the Tab List, the history, another window) takes the keyboard once it is the one shown
+    // here.
+    const focusRequest = store.tabFocusRequest;
+    useEffect(() => {
+      if (
+        focusRequest?.kind !== "chat" ||
+        focusRequest.tabId !== activeSessionId
+      ) {
+        return;
+      }
+      store.consumeTabFocusRequest(focusRequest.nonce);
+      richInputRef.current?.focus();
+    }, [activeSessionId, focusRequest, store]);
+
     return (
       <div
         className={`panel panel-chat${isLayoutDragSource ? " is-dragging-source" : ""}`}
@@ -927,6 +918,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
                 .map((session) => ({
                   value: session.id,
                   label: formatChatPanelSessionTitle(session.title),
+                  fullLabel: normalizeSessionTitleText(session.title),
                   trailing: renderChatSessionStatusDot(session.isSessionBusy),
                   trailingMeasureKey: session.isSessionBusy ? "running" : "",
                   onClose: () => {
@@ -938,7 +930,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
                   },
                   closeTitle: t.common.close,
                 }))}
-              onChange={onSelectSession}
+              onChange={(sessionId) => void store.openTab("chat", sessionId)}
+              labels={t.layout.tabSearch}
               actions={
                 activeHeaderSession ? (
                   <button
@@ -1118,24 +1111,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
           />
         ) : null}
 
-        <ChatCiteContext.Provider value={inputDisabled ? null : citeActions}>
-          <ChatMessageList
-            store={store}
-            sessionId={activeSessionId}
-            isThinking={isThinking}
-            placeholder={t.chat.placeholder}
-            askLabels={askLabels}
-            onAskDecision={handleAskDecision}
-            onRollback={(message) => setRollbackTarget(message)}
-            onBranch={(message) => {
-              void handleBranchFromMessage(message);
-            }}
-            searchTarget={activeSearchMatch}
-            searchNavigation={currentFind?.navigation}
-            searchQuery={currentFind?.query}
-            searchCountByMessage={searchCountByMessage}
-          />
-        </ChatCiteContext.Provider>
+        <ChatTerminalContext.Provider value={terminalActions}>
+          <ChatCiteContext.Provider value={inputDisabled ? null : citeActions}>
+            <ChatMessageList
+              store={store}
+              sessionId={activeSessionId}
+              isThinking={isThinking}
+              placeholder={t.chat.placeholder}
+              askLabels={askLabels}
+              onAskDecision={handleAskDecision}
+              onRollback={(message) => setRollbackTarget(message)}
+              onBranch={(message) => {
+                void handleBranchFromMessage(message);
+              }}
+              searchTarget={activeSearchMatch}
+              searchNavigation={currentFind?.navigation}
+              searchQuery={currentFind?.query}
+              searchCountByMessage={searchCountByMessage}
+            />
+          </ChatCiteContext.Provider>
+        </ChatTerminalContext.Provider>
 
         {panelMenu && panelMenuItems.length > 0 ? (
           <FloatingContextMenu
@@ -1157,7 +1152,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
                   <SeamlessOverlayCard
                     key={msg.id}
                     msg={msg}
+                    labels={t.chat.toolCalls}
                     onAskDecision={handleAskDecision}
+                    onRequestFullMessage={() =>
+                      store.chat.loadFullMessages(activeSession.id, [msg.id])
+                    }
                     onRemove={() =>
                       store.chat.removeMessage(msg.id, activeSession.id)
                     }
@@ -1197,18 +1196,17 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
             </div>
           )}
           <div className="input-container">
+            <ChatDraftStatus
+              draft={draft}
+              dismissLabel={t.common.close}
+              labels={t.chat.draft}
+            />
             <RichInput
               ref={richInputRef}
               store={store}
               placeholder={t.chat.placeholder}
-              onSend={(draft) => {
-                if (isQueueMode) {
-                  handleQueueAdd(draft);
-                  return;
-                }
-                void handleSendNormal(draft);
-              }}
-              onInput={(draft) => checkInputEmpty(draft)}
+              draft={draft}
+              onSend={submitDraft}
               disabled={inputDisabled}
             />
 

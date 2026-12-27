@@ -414,12 +414,16 @@ export class SSHBackend implements TerminalBackend, TerminalFileSystemBackend {
     return this.fileSystem.listDirectory(ptyId, dirPath);
   }
 
-  createDirectory(ptyId: string, dirPath: string): Promise<void> {
-    return this.fileSystem.createDirectory(ptyId, dirPath);
+  createDirectory(
+    ptyId: string,
+    dirPath: string,
+    mode?: number,
+  ): Promise<void> {
+    return this.fileSystem.createDirectory(ptyId, dirPath, mode);
   }
 
-  createFile(ptyId: string, filePath: string): Promise<void> {
-    return this.fileSystem.createFile(ptyId, filePath);
+  createFile(ptyId: string, filePath: string, mode?: number): Promise<void> {
+    return this.fileSystem.createFile(ptyId, filePath, mode);
   }
 
   deletePath(
@@ -436,6 +440,18 @@ export class SSHBackend implements TerminalBackend, TerminalFileSystemBackend {
     targetPath: string,
   ): Promise<void> {
     return this.fileSystem.renamePath(ptyId, sourcePath, targetPath);
+  }
+
+  restrictMode(ptyId: string, filePath: string, mode: number): Promise<void> {
+    return this.fileSystem.restrictMode(ptyId, filePath, mode);
+  }
+
+  takeOverFileAttributes(
+    ptyId: string,
+    fromPath: string,
+    toPath: string,
+  ): Promise<void> {
+    return this.fileSystem.takeOverFileAttributes(ptyId, fromPath, toPath);
   }
 
   readFile(ptyId: string, filePath: string): Promise<Buffer> {

@@ -10,32 +10,42 @@ import {
   Square,
   Edit2,
   Check,
-  X as Close,
   Search,
 } from "lucide-react";
-import type { AppStore } from "../../stores/AppStore";
+import type { AppStore, OpenTabOutcome } from "../../stores/AppStore";
+import {
+  highlightChatPreview,
+  searchStoredChats,
+  type StoredChat,
+} from "../../stores/ChatHistoryStore";
+import { isNativeImeKeyEvent } from "../../lib/imeComposition";
+import { formatRelativeTime } from "../../lib/relativeTime";
+import { highlightWords, parseSearchWords } from "../../lib/wordSearch";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
-import { normalizeSessionTitleText } from "../../lib/sessionTitleDisplay";
+import { MarkedText, SearchField } from "../Common/SearchField";
 import "./chatHistory.scss";
-
-interface StoredChatSession {
-  id: string;
-  title: string;
-  createdAt: number;
-  updatedAt: number;
-  messagesCount: number;
-  lastMessagePreview?: string;
-}
 
 interface ChatHistoryPanelProps {
   store: AppStore;
   onClose: () => void;
+  /** A chat was opened, in this window or another; the dialog closes next. */
+  onOpened?: (sessionId: string, outcome: OpenTabOutcome) => void;
 }
 
+/** Rows rendered at first, and added each time the end comes near: a history can be thousands of chats long. */
+const ROWS_STEP = 30;
+const END_DISTANCE_PX = 400;
+/** Letters a title (two lines) and a last message (one line) have room for. */
+const TITLE_COLUMNS = 110;
+const PREVIEW_COLUMNS = 60;
+
+const NO_CHATS: readonly StoredChat[] = [];
+
 export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
-  ({ store, onClose }) => {
-    const [history, setHistory] = useState<StoredChatSession[]>([]);
-    const [loading, setLoading] = useState(true);
+  ({ store, onClose, onOpened }) => {
+    const panelRef = React.useRef<HTMLDivElement | null>(null);
+    const searchRef = React.useRef<HTMLInputElement>(null);
+    const contentRef = React.useRef<HTMLDivElement | null>(null);
     const [isSelectionMode, setIsSelectionMode] = useState(false);
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(
@@ -43,213 +53,322 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
     );
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
     const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
-    const [isDeletingSingle, setIsDeletingSingle] = useState(false);
-    const [isDeletingBulk, setIsDeletingBulk] = useState(false);
+    const [isDeleting, setIsDeleting] = useState(false);
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editingTitle, setEditingTitle] = useState("");
-    const [searchQuery, setSearchQuery] = useState("");
+    const [query, setQuery] = useState("");
+    const [rowLimit, setRowLimit] = useState(ROWS_STEP);
+    const [notice, setNotice] = useState<string | null>(null);
 
     const t = store.i18n.t;
 
+    useEffect(() => store.chatHistory.retain(), [store.chatHistory]);
+
+    // The dialog takes the keyboard and gives it back, unless a chat it opened has it by then.
+    const [opener] = useState(() => document.activeElement);
+    const isLoaded = store.chatHistory.chats !== null;
+    const focusSearch = () =>
+      (searchRef.current ?? panelRef.current)?.focus({ preventScroll: true });
+    useEffect(focusSearch, [isLoaded]);
+    // what had the focus may be gone: a chat that was deleted, or is not found any more
     useEffect(() => {
-      loadHistory();
-    }, []);
-
-    const normalizedSearchQuery = searchQuery.trim().toLowerCase();
-    const filteredHistory = normalizedSearchQuery
-      ? history.filter((session) =>
-          normalizeSessionTitleText(session.title)
-            .toLowerCase()
-            .includes(normalizedSearchQuery),
-        )
-      : history;
-
-    const loadHistory = async (showLoading = true) => {
-      if (showLoading) setLoading(true);
-      try {
-        const historyData = await store.chat.getAllChatHistory();
-        setHistory(historyData);
-      } catch (error) {
-        console.error("Failed to load chat history:", error);
-      } finally {
-        if (showLoading) setLoading(false);
-      }
-    };
-
-    const handleItemClick = (
-      e: React.MouseEvent,
-      index: number,
-      list: StoredChatSession[],
-    ) => {
-      const session = list[index];
-      if (!session || editingId === session.id) return;
-
-      if (!isSelectionMode) {
-        handleLoadSession(session.id);
-        return;
-      }
-
-      const id = session.id;
-      const newSelected = new Set(selectedIds);
-
-      if (e.shiftKey && lastSelectedIndex !== null) {
-        // Range selection
-        const start = Math.min(lastSelectedIndex, index);
-        const end = Math.max(lastSelectedIndex, index);
-        for (let i = start; i <= end; i++) {
-          newSelected.add(list[i].id);
+      if (document.activeElement === document.body) focusSearch();
+    });
+    useEffect(() => {
+      const panel = panelRef.current;
+      return () => {
+        const active = document.activeElement;
+        if (active && active !== document.body && !panel?.contains(active)) {
+          return;
         }
-      } else if (e.metaKey || e.ctrlKey) {
-        // Toggle selection
-        if (newSelected.has(id)) newSelected.delete(id);
-        else newSelected.add(id);
-      } else {
-        // Single selection
-        newSelected.clear();
-        newSelected.add(id);
-      }
+        if (opener instanceof HTMLElement && opener.isConnected) {
+          opener.focus({ preventScroll: true });
+        }
+      };
+    }, [opener]);
 
-      setSelectedIds(newSelected);
-      setLastSelectedIndex(index);
-    };
-
-    const handleLoadSession = async (sessionId: string) => {
-      if (editingId) return;
-      try {
-        await store.openChatSessionFromHistory(sessionId);
-        onClose();
-      } catch (error) {
-        console.error("Failed to load session:", error);
-      }
-    };
-
-    const handleStartRename = (
-      e: React.MouseEvent,
-      session: StoredChatSession,
-    ) => {
-      e.stopPropagation();
-      setEditingId(session.id);
-      setEditingTitle(normalizeSessionTitleText(session.title));
-    };
-
-    const handleConfirmRename = async (
-      e: React.MouseEvent | React.KeyboardEvent,
-    ) => {
-      e.stopPropagation();
-      if (!editingId) return;
-      const newTitle = editingTitle.trim();
-      if (!newTitle) {
-        setEditingId(null);
-        return;
-      }
-
-      try {
-        // Optimistic update
-        setHistory((prev) =>
-          prev.map((s) => (s.id === editingId ? { ...s, title: newTitle } : s)),
-        );
-        await store.chat.renameChatSession(editingId, newTitle);
-      } catch (error) {
-        console.error("Failed to rename session:", error);
-        await loadHistory(false);
-      } finally {
-        setEditingId(null);
-      }
-    };
-
-    const handleCancelRename = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      setEditingId(null);
-    };
-
-    const handleDeleteSession = async (sessionId: string) => {
-      if (isDeletingSingle) return;
-      setIsDeletingSingle(true);
-      try {
-        // Optimistic update
-        setHistory((prev) => prev.filter((s) => s.id !== sessionId));
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          next.delete(sessionId);
-          return next;
-        });
-
-        // If the session being deleted is the currently active one in the background,
-        // we need to handle that carefully. But the user just wants to stay in the history panel.
-        await store.chat.deleteChatSession(sessionId);
-
-        // Final sync without loading state to avoid flicker
-        await loadHistory(false);
-      } catch (error) {
-        console.error("Failed to delete session:", error);
-        // Rollback on error
-        await loadHistory(true);
-      } finally {
-        setIsDeletingSingle(false);
-        setConfirmDeleteId(null);
-      }
-    };
-
-    const handleBulkDelete = async () => {
-      if (isDeletingBulk) return;
-      const idsToDelete = Array.from(selectedIds);
-      if (idsToDelete.length === 0) return;
-      setIsDeletingBulk(true);
-      try {
-        // Optimistic update
-        setHistory((prev) => prev.filter((s) => !selectedIds.has(s.id)));
-        setSelectedIds(new Set());
-
-        await store.chat.deleteChatSessions(idsToDelete);
-        // Final sync without loading state
-        await loadHistory(false);
-      } catch (error) {
-        console.error("Failed to perform bulk delete:", error);
-        // Rollback on error
-        await loadHistory(true);
-      } finally {
-        setIsDeletingBulk(false);
-        setShowBulkDeleteConfirm(false);
-      }
-    };
-
-    const toggleSelectAll = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      e.preventDefault();
-      const visibleIds = filteredHistory.map((s) => s.id);
-      const allVisibleSelected =
-        visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
-      const nextSelected = new Set(selectedIds);
-      if (allVisibleSelected) {
-        visibleIds.forEach((id) => nextSelected.delete(id));
-      } else {
-        visibleIds.forEach((id) => nextSelected.add(id));
-      }
-      setSelectedIds(nextSelected);
-    };
-
-    const clearSearch = () => {
-      setSearchQuery("");
-    };
+    const chats = store.chatHistory.chats ?? NO_CHATS;
+    const words = React.useMemo(() => parseSearchWords(query), [query]);
+    const foundChats = React.useMemo(
+      () => searchStoredChats(chats, words),
+      [chats, words],
+    );
+    const searchKey = words.join(" ");
 
     useEffect(() => {
       setSelectedIds(new Set());
       setLastSelectedIndex(null);
-    }, [normalizedSearchQuery, isSelectionMode]);
+      setRowLimit(ROWS_STEP);
+      if (contentRef.current) contentRef.current.scrollTop = 0;
+    }, [searchKey]);
 
-    const isSearchActive = normalizedSearchQuery.length > 0;
-    const hasSearchResult = filteredHistory.length > 0;
-    const allVisibleSelected =
-      filteredHistory.length > 0 &&
-      filteredHistory.every((session) => selectedIds.has(session.id));
+    const showMoreNearEnd = () => {
+      const content = contentRef.current;
+      if (
+        content &&
+        rowLimit < foundChats.length &&
+        content.scrollHeight - content.scrollTop - content.clientHeight <
+          END_DISTANCE_PX
+      ) {
+        setRowLimit((limit) => limit + ROWS_STEP);
+      }
+    };
+
+    const openChat = async (chat: StoredChat) => {
+      setNotice(null);
+      try {
+        const outcome = await store.openChatSessionFromHistory(chat.id, {
+          title: chat.title,
+        });
+        if (outcome === "gone") {
+          setNotice(t.layout.tabSearch.chatGone);
+          store.chatHistory.reload();
+          return;
+        }
+        onOpened?.(chat.id, outcome);
+        onClose();
+      } catch (error) {
+        console.error("Failed to open chat:", error);
+        setNotice(t.layout.tabSearch.openFailed);
+      }
+    };
+
+    const handleItemClick = (event: React.MouseEvent, index: number) => {
+      const chat = foundChats[index];
+      if (!chat || editingId === chat.id) return;
+
+      if (!isSelectionMode) {
+        void openChat(chat);
+        return;
+      }
+
+      const nextSelected = new Set(selectedIds);
+      if (event.shiftKey && lastSelectedIndex !== null) {
+        const start = Math.min(lastSelectedIndex, index);
+        const end = Math.max(lastSelectedIndex, index);
+        foundChats
+          .slice(start, end + 1)
+          .forEach((entry) => nextSelected.add(entry.id));
+      } else if (event.metaKey || event.ctrlKey) {
+        if (!nextSelected.delete(chat.id)) nextSelected.add(chat.id);
+      } else {
+        nextSelected.clear();
+        nextSelected.add(chat.id);
+      }
+      setSelectedIds(nextSelected);
+      setLastSelectedIndex(index);
+    };
+
+    const confirmRename = async () => {
+      if (!editingId) return;
+      const title = editingTitle.trim();
+      setEditingId(null);
+      if (!title) return;
+      try {
+        await store.chatHistory.renameChat(editingId, title);
+      } catch {
+        setNotice(t.chat.history.renameSessionFailed);
+      }
+    };
+
+    const deleteChats = async (ids: string[]) => {
+      if (isDeleting || ids.length === 0) return;
+      setIsDeleting(true);
+      setSelectedIds((current) => {
+        const next = new Set(current);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      try {
+        await store.chatHistory.deleteChats(ids);
+      } catch (error) {
+        // the chats are in the list again
+        console.error("Failed to delete chats:", error);
+      } finally {
+        setIsDeleting(false);
+        setConfirmDeleteId(null);
+        setShowBulkDeleteConfirm(false);
+      }
+    };
+
+    const allFoundSelected =
+      foundChats.length > 0 &&
+      foundChats.every((chat) => selectedIds.has(chat.id));
+    const toggleSelectAll = () => {
+      const nextSelected = new Set(selectedIds);
+      foundChats.forEach((chat) => {
+        if (allFoundSelected) nextSelected.delete(chat.id);
+        else nextSelected.add(chat.id);
+      });
+      setSelectedIds(nextSelected);
+    };
+
+    /** Escape closes the dialog, or first what is open in it. Up and Down go through the chats. */
+    const handleKeyDown = (event: React.KeyboardEvent) => {
+      // the dialog is modal: its keys reach no panel behind it
+      event.stopPropagation();
+      // an input method that composes a title or a query has its own Escape and arrows
+      if (isNativeImeKeyEvent(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (editingId) setEditingId(null);
+        else if (query) setQuery("");
+        else onClose();
+        focusSearch();
+        return;
+      }
+      if (
+        (event.key !== "ArrowDown" && event.key !== "ArrowUp") ||
+        editingId ||
+        event.shiftKey ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const stops = [
+        searchRef.current,
+        ...(contentRef.current?.querySelectorAll<HTMLElement>(
+          ".chat-history-item-title",
+        ) ?? []),
+      ];
+      const row = document.activeElement?.closest(".chat-history-item");
+      const at = row
+        ? stops.indexOf(row.querySelector<HTMLElement>(".chat-history-item-title"))
+        : 0;
+      event.preventDefault();
+      stops[
+        Math.max(
+          0,
+          Math.min(stops.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)),
+        )
+      ]?.focus();
+    };
+
+    const renderChat = (chat: StoredChat, index: number) => {
+      const preview =
+        words.length > 0
+          ? highlightChatPreview(chat, words, PREVIEW_COLUMNS)
+          : null;
+      const isEditing = editingId === chat.id;
+      const isSelected = selectedIds.has(chat.id);
+      return (
+        <li
+          key={chat.id}
+          className={`chat-history-item ${isSelected ? "selected" : ""}`}
+          onClick={(event) => handleItemClick(event, index)}
+        >
+          <div className="chat-history-item-main">
+            {isEditing ? (
+              <div
+                className="chat-history-item-edit-wrapper"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <input
+                  autoFocus
+                  className="chat-history-item-edit-input"
+                  aria-label={t.chat.history.renameSession}
+                  value={editingTitle}
+                  onChange={(event) => setEditingTitle(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !isNativeImeKeyEvent(event)) {
+                      event.preventDefault();
+                      void confirmRename();
+                    }
+                  }}
+                />
+                <div className="chat-history-item-edit-actions">
+                  <button
+                    type="button"
+                    className="confirm"
+                    title={t.common.save}
+                    aria-label={t.common.save}
+                    onClick={() => void confirmRename()}
+                  >
+                    <Check size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="cancel"
+                    title={t.common.cancel}
+                    aria-label={t.common.cancel}
+                    onClick={() => setEditingId(null)}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              // the click is the row's; the button gives it to the keyboard and to screen readers
+              <button
+                type="button"
+                className="chat-history-item-title"
+                aria-label={chat.displayTitle}
+                aria-pressed={isSelectionMode ? isSelected : undefined}
+              >
+                <MarkedText
+                  segments={highlightWords(
+                    chat.displayTitle,
+                    words,
+                    TITLE_COLUMNS,
+                  )}
+                />
+              </button>
+            )}
+            {preview ? (
+              <div className="chat-history-item-preview">
+                <MarkedText segments={preview} />
+              </div>
+            ) : null}
+            <div className="chat-history-item-meta">
+              <Clock size={12} />
+              <span>
+                {formatRelativeTime(chat.updatedAt, store.i18n.locale)}
+              </span>
+              <span className="chat-history-item-messages">
+                {t.layout.listPanelChatMessages(chat.messagesCount)}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="chat-history-item-delete"
+            onClick={(event) => {
+              event.stopPropagation();
+              setConfirmDeleteId(chat.id);
+            }}
+            title={t.chat.history.deleteSession}
+            aria-label={t.chat.history.deleteSession}
+          >
+            <Trash2 size={14} />
+          </button>
+          {!isSelectionMode && !isEditing && (
+            <button
+              type="button"
+              className="chat-history-item-rename"
+              onClick={(event) => {
+                event.stopPropagation();
+                setEditingId(chat.id);
+                setEditingTitle(chat.displayTitle);
+              }}
+              title={t.chat.history.renameSession}
+              aria-label={t.chat.history.renameSession}
+            >
+              <Edit2 size={14} />
+            </button>
+          )}
+        </li>
+      );
+    };
 
     const renderContent = () => {
-      if (loading) {
+      if (!isLoaded) {
         return (
           <div className="chat-history-loading">{t.chat.history.loading}</div>
         );
       }
-      if (history.length === 0) {
+      if (chats.length === 0) {
         return (
           <div className="chat-history-empty">
             <History size={48} />
@@ -257,7 +376,7 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
           </div>
         );
       }
-      if (!hasSearchResult) {
+      if (foundChats.length === 0) {
         return (
           <div className="chat-history-empty">
             <Search size={40} />
@@ -265,99 +384,20 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
           </div>
         );
       }
-
       return (
-        <div className="chat-history-list">
-          {filteredHistory.map((session, index) => (
-            <div
-              key={session.id}
-              className={`chat-history-item ${selectedIds.has(session.id) ? "selected" : ""}`}
-              onClick={(e) => handleItemClick(e, index, filteredHistory)}
-            >
-              <div className="chat-history-item-main">
-                {editingId === session.id ? (
-                  <div
-                    className="chat-history-item-edit-wrapper"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <input
-                      autoFocus
-                      className="chat-history-item-edit-input"
-                      value={editingTitle}
-                      onChange={(e) => setEditingTitle(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") handleConfirmRename(e);
-                        if (e.key === "Escape") handleCancelRename(e as any);
-                      }}
-                    />
-                    <div className="chat-history-item-edit-actions">
-                      <button className="confirm" onClick={handleConfirmRename}>
-                        <Check size={14} />
-                      </button>
-                      <button className="cancel" onClick={handleCancelRename}>
-                        <Close size={14} />
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="chat-history-item-title">
-                    {normalizeSessionTitleText(session.title)}
-                  </div>
-                )}
-                <div className="chat-history-item-meta">
-                  <Clock size={12} />
-                  <span>{formatDate(session.updatedAt)}</span>
-                  <span className="chat-history-item-messages">
-                    {session.messagesCount} {t.chat.history.messages}
-                  </span>
-                </div>
-              </div>
-              <button
-                className="chat-history-item-delete"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setConfirmDeleteId(session.id);
-                }}
-                title={t.chat.history.deleteSession}
-              >
-                <Trash2 size={14} />
-              </button>
-              {!isSelectionMode && editingId !== session.id && (
-                <button
-                  className="chat-history-item-rename"
-                  onClick={(e) => handleStartRename(e, session)}
-                  title={t.chat.history.renameSession}
-                >
-                  <Edit2 size={14} />
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
+        <ul className="chat-history-list">
+          {foundChats.slice(0, rowLimit).map(renderChat)}
+        </ul>
       );
-    };
-
-    const formatDate = (timestamp: number) => {
-      const date = new Date(timestamp);
-      const now = new Date();
-      const diffMs = now.getTime() - date.getTime();
-      const diffMins = Math.floor(diffMs / 60000);
-      const diffHours = Math.floor(diffMs / 3600000);
-      const diffDays = Math.floor(diffMs / 86400000);
-
-      if (diffMins < 1) return "Just now";
-      if (diffMins < 60) return `${diffMins}m ago`;
-      if (diffHours < 24) return `${diffHours}h ago`;
-      if (diffDays < 7) return `${diffDays}d ago`;
-      return date.toLocaleDateString();
     };
 
     return createPortal(
       <div
         className="chat-history-overlay"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) onClose();
         }}
+        onKeyDown={handleKeyDown}
       >
         <ConfirmDialog
           open={!!confirmDeleteId}
@@ -366,14 +406,9 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
           confirmText={t.common.delete}
           cancelText={t.common.cancel}
           danger
-          loading={isDeletingSingle}
-          onConfirm={() =>
-            confirmDeleteId && handleDeleteSession(confirmDeleteId)
-          }
-          onCancel={() => {
-            if (isDeletingSingle) return;
-            setConfirmDeleteId(null);
-          }}
+          loading={isDeleting}
+          onConfirm={() => confirmDeleteId && void deleteChats([confirmDeleteId])}
+          onCancel={() => setConfirmDeleteId(null)}
         />
 
         <ConfirmDialog
@@ -383,17 +418,18 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
           confirmText={t.common.delete}
           cancelText={t.common.cancel}
           danger
-          loading={isDeletingBulk}
-          onConfirm={handleBulkDelete}
-          onCancel={() => {
-            if (isDeletingBulk) return;
-            setShowBulkDeleteConfirm(false);
-          }}
+          loading={isDeleting}
+          onConfirm={() => void deleteChats([...selectedIds])}
+          onCancel={() => setShowBulkDeleteConfirm(false)}
         />
 
         <div
+          ref={panelRef}
           className="chat-history-panel"
-          onClick={(e) => e.stopPropagation()}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.chat.history.title}
+          tabIndex={-1}
         >
           <div className="chat-history-header">
             <div className="chat-history-title">
@@ -401,32 +437,38 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
               <span>{t.chat.history.title}</span>
             </div>
 
-            {!loading && history.length > 0 && (
+            {chats.length > 0 && (
               <div className="chat-history-actions">
-                <div
+                <button
+                  type="button"
                   className={`chat-history-mode-toggle ${isSelectionMode ? "active" : ""}`}
+                  aria-pressed={isSelectionMode}
                   onClick={() => {
                     setIsSelectionMode(!isSelectionMode);
-                    if (isSelectionMode) setSelectedIds(new Set());
+                    setSelectedIds(new Set());
+                    setLastSelectedIndex(null);
                   }}
                 >
-                  <span>Select Mode</span>
-                </div>
+                  {t.chat.history.selectMode}
+                </button>
 
                 {isSelectionMode && (
                   <>
-                    <div
+                    <button
+                      type="button"
                       className="chat-history-select-all"
+                      aria-pressed={allFoundSelected}
                       onClick={toggleSelectAll}
                     >
-                      {allVisibleSelected ? (
+                      {allFoundSelected ? (
                         <CheckSquare size={14} />
                       ) : (
                         <Square size={14} />
                       )}
                       <span>{t.chat.history.selectAll}</span>
-                    </div>
+                    </button>
                     <button
+                      type="button"
                       className="chat-history-bulk-delete"
                       disabled={selectedIds.size === 0}
                       onClick={() => setShowBulkDeleteConfirm(true)}
@@ -441,35 +483,43 @@ export const ChatHistoryPanel: React.FC<ChatHistoryPanelProps> = observer(
               </div>
             )}
 
-            <button className="chat-history-close" onClick={onClose}>
+            <button
+              type="button"
+              className="chat-history-close"
+              title={t.common.close}
+              aria-label={t.common.close}
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
 
-          <div className="chat-history-content">
-            {history.length > 0 && (
-              <div className="chat-history-search">
-                <Search size={14} />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t.chat.history.searchPlaceholder}
-                  aria-label={t.chat.history.searchPlaceholder}
-                />
-                {isSearchActive && (
-                  <button
-                    type="button"
-                    className="chat-history-search-clear"
-                    onClick={clearSearch}
-                    aria-label={t.chat.history.clearSearch}
-                    title={t.chat.history.clearSearch}
-                  >
-                    <Close size={12} />
-                  </button>
-                )}
-              </div>
-            )}
+          {chats.length > 0 && (
+            <div className="chat-history-search">
+              <SearchField
+                inputRef={searchRef}
+                value={query}
+                onChange={setQuery}
+                label={t.chat.history.search}
+                clearLabel={t.chat.history.clearSearch}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || !query || !foundChats[0]) return;
+                  event.preventDefault();
+                  if (!isSelectionMode) void openChat(foundChats[0]);
+                }}
+              />
+            </div>
+          )}
+          {notice ? (
+            <div className="chat-history-notice" role="alert">
+              {notice}
+            </div>
+          ) : null}
+          <div
+            ref={contentRef}
+            className="chat-history-content"
+            onScroll={showMoreNearEnd}
+          >
             {renderContent()}
           </div>
         </div>

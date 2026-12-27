@@ -1,7 +1,7 @@
 # GyShell Command CLI
 
-This workspace is the thin executable wrapper for the command-only `gyll`
-client. Runtime implementation belongs to `packages/cli`.
+This workspace is the thin executable wrapper for `gyll`. Implementation and the
+skill for agents belong to `packages/cli`; `build.mjs` puts both into one file.
 
 ```bash
 npm run build:cli

@@ -10,6 +10,7 @@ import {
   readApprovalDecision,
   readSessionId,
   readString,
+  readStringArray,
   type RpcParams,
 } from "./rpcParams";
 import {
@@ -61,6 +62,21 @@ export const sessionOperations = {
   "agent:getUiMessages": bridgeOperation("agentBridge", "getUiMessages", {
     params: (params) => [readSessionId(params, "id")],
   }),
+  /** Updates carry long texts cut; this is the way to all of one. */
+  "agent:getFullUiMessages": bridgeOperation(
+    "agentBridge",
+    "getFullUiMessages",
+    {
+      params: (params) => [
+        readSessionId(params, "sessionId"),
+        readStringArray(
+          params,
+          "messageIds",
+          "messageIds must be an array of strings.",
+        ),
+      ],
+    },
+  ),
 
   "system:saveImageAttachment": bridgeOperation(
     "systemBridge",

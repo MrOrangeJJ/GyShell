@@ -3,6 +3,7 @@ import { applyModelSettingsChange } from "@gyshell/shared";
 import { AppStore } from "./AppStore";
 import { ChatMediaStore } from "./ChatMediaStore";
 import { ChatStore } from "./ChatStore";
+import { describeTerminalAddress } from "../lib/terminalConnectionModel";
 import {
   asComposableProfile,
   asGlobalProfile,
@@ -14,6 +15,7 @@ import {
   WINDOWING_BROADCAST_CHANNEL,
   parseDetachedWindowState,
   type DetachedWindowState,
+  buildDetachedLayoutTree,
 } from "../lib/windowing";
 import type { FileTransferTaskSnapshot } from "../lib/ipcTypes";
 
@@ -261,6 +263,7 @@ const installBootstrapWindowMock = (
   };
   (globalThis as unknown as { window: unknown }).window = {
     gyshell: {
+      windowing: noChatDrafts,
       historyMigration: {
         getState: async () => ({
           status: "done",
@@ -453,6 +456,13 @@ const installBootstrapWindowMock = (
  * is sent as is) and the tabs the window owns for the window opened under `token`, and records whether the renderer
  * closed itself.
  */
+/** The windowing calls of a window whose chats come without drafts. */
+const noChatDrafts = {
+  onChatDraftsLeft: () => () => {},
+  collectChatDrafts: async () => [],
+  leaveChatDrafts: async () => {},
+};
+
 const installDetachedWindowHandoff = (
   token: string,
   state: DetachedWindowState | string | null,
@@ -460,6 +470,7 @@ const installDetachedWindowHandoff = (
   let closeCalls = 0;
   const mockedWindow = (globalThis as any).window;
   mockedWindow.gyshell.windowing = {
+    ...noChatDrafts,
     getInitialState: async (requestedToken: string) =>
       state !== null && requestedToken === token
         ? typeof state === "string"
@@ -2614,6 +2625,11 @@ const run = async (): Promise<void> => {
           "background SSH creation should preserve SSH connection config",
         );
         assertEqual(
+          createdConfig?.savedConnectionId,
+          "ssh-entry",
+          "the backend should learn which saved connection the tab belongs to",
+        );
+        assertEqual(
           JSON.stringify(store.getOwnedTabIds("terminal")),
           JSON.stringify([tabId]),
           "background SSH creation should keep the tab visible in global terminal inventory",
@@ -3999,6 +4015,67 @@ const run = async (): Promise<void> => {
   );
 
   await runCase(
+    "a window opened for a command shows it in its terminal, and does not ask for the keyboard",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const originalContext = {
+        role: WINDOW_CONTEXT.role,
+        detachedStateToken: WINDOW_CONTEXT.detachedStateToken,
+        sourceClientId: WINDOW_CONTEXT.sourceClientId,
+      };
+      const token = "detached-with-command";
+      try {
+        const terminal = {
+          id: "term-moved",
+          title: "Moved",
+          type: "local",
+          cols: 80,
+          rows: 24,
+          runtimeState: "ready",
+        };
+        installBootstrapWindowMock(buildPersistedTree(), {
+          terminalListPayload: { terminals: [terminal] },
+        });
+        (globalThis as any).window.sessionStorage = createStorage(new Map());
+        const command = { messageId: "call-1" };
+        installDetachedWindowHandoff(
+          token,
+          JSON.stringify({
+            sourceClientId: "win-main",
+            layoutTree: buildDetachedLayoutTree("terminal", {
+              tabIds: ["term-moved"],
+              activeTabId: "term-moved",
+            }),
+            createdAt: 1,
+            terminalCommand: { terminalId: "term-moved", command },
+          }),
+        );
+        (WINDOW_CONTEXT as any).role = "detached";
+        (WINDOW_CONTEXT as any).detachedStateToken = token;
+        (WINDOW_CONTEXT as any).sourceClientId = "win-main";
+
+        const store = new AppStore();
+        await store.bootstrap();
+        assertEqual(
+          JSON.stringify([
+            store.terminalCommandRequest?.terminalId,
+            store.terminalCommandRequest?.command,
+          ]),
+          JSON.stringify(["term-moved", command]),
+          "its terminal is asked for the command",
+        );
+        assertEqual(store.tabFocusRequest, null, "the keyboard stays with the chat");
+      } finally {
+        (WINDOW_CONTEXT as any).role = originalContext.role;
+        (WINDOW_CONTEXT as any).detachedStateToken =
+          originalContext.detachedStateToken;
+        (WINDOW_CONTEXT as any).sourceClientId = originalContext.sourceClientId;
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
     "a detached window without its state closes instead of booting the main workspace",
     async () => {
       const originalWindow = (globalThis as any).window;
@@ -5042,6 +5119,312 @@ const run = async (): Promise<void> => {
     },
   );
 
+  /** A booted window with the persisted layout, two terminals, and a main process that records what it is asked. */
+  const bootOpenTabStore = async (options?: {
+    showTab?: (target: any) => Promise<{ ok: boolean }>;
+    allChatHistory?: Array<{ id: string; title?: string }>;
+  }) => {
+    const asked: any[] = [];
+    const reported: any[] = [];
+    installBootstrapWindowMock(buildPersistedTree(), {
+      allChatHistory: options?.allChatHistory ?? [
+        { id: "chat-a", title: "Chat A" },
+        { id: "chat-b", title: "Chat B" },
+        { id: "chat-c", title: "Chat C" },
+      ],
+      terminalListPayload: {
+        terminals: ["term-a", "term-b"].map((id) => ({
+          id,
+          title: id,
+          type: "local",
+          cols: 80,
+          rows: 24,
+          runtimeState: "ready",
+        })),
+      },
+    });
+    (globalThis as any).window.gyshell.windowing = {
+      ...noChatDrafts,
+      showTab: async (target: any) => {
+        asked.push(target);
+        return (await options?.showTab?.(target)) ?? { ok: false };
+      },
+      updateTabOwnership: async (ownership: any) => {
+        reported.push(JSON.parse(JSON.stringify(ownership)));
+        return { ok: true, registered: true };
+      },
+    };
+    const store = new AppStore();
+    await store.bootstrap();
+    store.layout.setViewport(1800, 1000);
+    const activeTabOf = (kind: "terminal" | "chat") => {
+      const panelId = store.layout.tree.focusedPanelId;
+      return panelId && store.layout.getPanelKindById(panelId) === kind
+        ? store.layout.getPanelActiveTabId(panelId)
+        : null;
+    };
+    return { store, asked, reported, activeTabOf };
+  };
+
+  await runCase(
+    "openTab selects a tab in the panel that has it at once, and asks for the keyboard unless told not to",
+    async () => {
+      const { store, asked, activeTabOf } = await bootOpenTabStore();
+      const orderBefore = JSON.stringify(store.layout.getPanelTabIds("panel-chat-b"));
+
+      store.view = "settings";
+      const opening = store.openTab("chat", "chat-b");
+      assertEqual(activeTabOf("chat"), "chat-b", "the tab is active before the call returns");
+      assertEqual(await opening, "here", "outcome");
+      assertEqual(store.view, "main", "Settings no longer covers the tab");
+      assertEqual(
+        JSON.stringify(store.layout.getPanelTabIds("panel-chat-b")),
+        orderBefore,
+        "opening a tab does not move it in its panel",
+      );
+      const request = store.tabFocusRequest;
+      assertEqual(`${request?.kind}:${request?.tabId}`, "chat:chat-b", "its composer is to take the keyboard");
+      store.consumeTabFocusRequest((request?.nonce ?? 0) - 1);
+      assertEqual(store.tabFocusRequest, request, "an older request does not consume a newer one");
+      store.consumeTabFocusRequest(request!.nonce);
+      assertEqual(store.tabFocusRequest, null, "consumed once");
+
+      assertEqual(await store.openTab("terminal", "term-b", { focus: false }), "here", "outcome without focus");
+      assertEqual(activeTabOf("terminal"), "term-b", "the terminal is shown");
+      assertEqual(store.tabFocusRequest, null, "the keyboard stays where it is");
+
+      assertEqual(await store.openTab("terminal", "term-closed"), "gone", "a closed terminal");
+      assertEqual(await store.openTab("chat", "chat-closed"), "gone", "a chat no window tab has");
+      assertEqual(asked.length, 0, "tabs of this window need no other window");
+    },
+  );
+
+  await runCase(
+    "openTab opens a panel for a tab without one, and says when the layout has no room",
+    async () => {
+      const { store, activeTabOf } = await bootOpenTabStore();
+      store.layout.removePanel("panel-terminal");
+      assertEqual(store.layout.getPrimaryPanelId("terminal"), null, "no terminal panel is left");
+      assertEqual(await store.openTab("terminal", "term-b"), "here", "outcome");
+      assertEqual(activeTabOf("terminal"), "term-b", "a panel was opened with the tab active");
+
+      store.layout.removePanel(store.layout.getPrimaryPanelId("terminal")!);
+      store.layout.setViewport(620, 400);
+      const treeBefore = store.layout.tree;
+      store.consumeTabFocusRequest(store.tabFocusRequest!.nonce);
+      assertEqual(await store.openTab("terminal", "term-b"), "no-room", "outcome in a full layout");
+      assertEqual(store.layout.tree, treeBefore, "the layout is left alone");
+      assertEqual(store.tabFocusRequest, null, "nothing asks for the keyboard");
+    },
+  );
+
+  await runCase(
+    "openTab brings up the window a tab was moved to, and shows the tab here when no window has it",
+    async () => {
+      let hosted = true;
+      const { store, asked, activeTabOf } = await bootOpenTabStore({
+        showTab: async () => ({ ok: hosted }),
+      });
+      store.suppressTabs("terminal", ["term-b"]);
+      store.suppressTabs("chat", ["chat-c"]);
+      const treeBefore = store.layout.tree;
+      assertEqual(await store.openTab("terminal", "term-b", { focus: false }), "other-window", "a moved terminal");
+      assertEqual(
+        JSON.stringify(asked),
+        JSON.stringify([{ kind: "terminal", tabId: "term-b", focus: false }]),
+        "the other window is told not to take the keyboard",
+      );
+      assertEqual(await store.openChatSessionFromHistory("chat-c"), "other-window", "a moved chat, from the history");
+      assertEqual(store.layout.tree, treeBefore, "this window's layout is left alone");
+      assertEqual(store.getOwnedTabIds("terminal").includes("term-b"), false, "the tab stays the other window's");
+
+      hosted = false;
+      assertEqual(await store.openTab("terminal", "term-b"), "here", "no window has it any more");
+      assertEqual(activeTabOf("terminal"), "term-b", "shown here");
+
+      // a main process that cannot answer must not leave the user with nothing
+      (globalThis as any).window.gyshell.windowing.showTab = async () => {
+        throw new Error("no answer");
+      };
+      assertEqual(await store.openTab("chat", "chat-c"), "here", "shown here after a failed question");
+      assertEqual(activeTabOf("chat"), "chat-c", "shown here");
+    },
+  );
+
+  await runCase(
+    "a command of a chat is shown in its terminal, in whichever window that is, and the keyboard stays",
+    async () => {
+      let hosted = true;
+      const { store, asked, activeTabOf } = await bootOpenTabStore({
+        showTab: async () => ({ ok: hosted }),
+      });
+      const command = { activityId: "activity-1" };
+      assertEqual(
+        await store.showCommandInTerminal({ terminalId: "term-b", command }),
+        "here",
+        "outcome",
+      );
+      assertEqual(activeTabOf("terminal"), "term-b", "its tab is up");
+      assertEqual(store.tabFocusRequest, null, "what the user types next stays in the chat");
+      const first = store.terminalCommandRequest!;
+      assertEqual(
+        `${first.terminalId}:${first.command.activityId}`,
+        "term-b:activity-1",
+        "the terminal is asked for the command",
+      );
+      await store.showCommandInTerminal({ terminalId: "term-b", command });
+      const second = store.terminalCommandRequest!;
+      assertEqual(second.nonce > first.nonce, true, "the same command again is a new request");
+      store.consumeTerminalCommandRequest(first.nonce);
+      assertEqual(store.terminalCommandRequest, second, "an older request does not consume a newer one");
+      store.consumeTerminalCommandRequest(second.nonce);
+      assertEqual(store.terminalCommandRequest, null, "taken once");
+
+      assertEqual(
+        await store.showCommandInTerminal({ terminalId: "term-closed", command }),
+        "gone",
+        "a closed tab",
+      );
+      assertEqual(store.terminalCommandRequest, null, "nothing waits for a closed tab");
+
+      store.suppressTabs("terminal", ["term-b"]);
+      assertEqual(
+        await store.showCommandInTerminal({ terminalId: "term-b", command }),
+        "other-window",
+        "a tab in a window of its own",
+      );
+      assertEqual(
+        JSON.stringify(asked.at(-1)),
+        JSON.stringify({ kind: "terminal", tabId: "term-b", focus: false, command }),
+        "the other window is asked for the command, without the keyboard",
+      );
+      assertEqual(store.terminalCommandRequest, null, "this window has nothing to show");
+
+      hosted = false;
+      store.activateRequestedTab({ kind: "terminal", tabId: "term-a", focus: false, command });
+      assertEqual(
+        store.terminalCommandRequest?.terminalId,
+        "term-a",
+        "asked by another window, this one shows the command",
+      );
+      assertEqual(store.tabFocusRequest, null, "and leaves the keyboard alone");
+    },
+  );
+
+  await runCase(
+    "a chat of the history opens under its title at once, and leaves no empty tab when it is gone",
+    async () => {
+      const { store, activeTabOf } = await bootOpenTabStore({
+        allChatHistory: [
+          { id: "chat-a", title: "Chat A" },
+          { id: "chat-b", title: "Chat B" },
+          { id: "chat-c", title: "Chat C" },
+          { id: "chat-old", title: "Old chat" },
+        ],
+      });
+      const agent = (globalThis as any).window.gyshell.agent;
+      agent.getSessionMetadata = async (id: string) => {
+        if (id === "chat-deleted") {
+          throw new Error(
+            `Error invoking remote method 'session:metadata': Error: Session not found: ${id}`,
+          );
+        }
+        return { id, title: "Old chat", messagesCount: 0 };
+      };
+      let answer: () => void = () => undefined;
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      agent.getUiMessages = async () => {
+        await answered;
+        return [];
+      };
+      const opening = store.openChatSessionFromHistory("chat-old", { title: "Old chat" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assertEqual(activeTabOf("chat"), "chat-old", "the tab is there while the messages load");
+      assertEqual(store.chat.getSessionById("chat-old")?.title, "Old chat", "under its title");
+      answer();
+      assertEqual(await opening, "here", "outcome");
+
+      assertEqual(
+        await store.openChatSessionFromHistory("chat-deleted", { title: "Deleted" }),
+        "gone",
+        "a chat deleted since it was listed",
+      );
+      assertEqual(store.chat.getSessionById("chat-deleted"), null, "does not come back as an empty chat");
+      assertEqual(activeTabOf("chat"), "chat-old", "what was shown stays");
+    },
+  );
+
+  await runCase(
+    "the main window reports the tabs that are its to show, once per change; a detached window asks for them",
+    async () => {
+      const { store, reported } = await bootOpenTabStore();
+      store.publishMainWindowTabs();
+      assertEqual(
+        JSON.stringify(reported),
+        JSON.stringify([{ chat: ["chat-a", "chat-b", "chat-c"], terminal: ["term-a", "term-b"] }]),
+        "every tab, in a panel or not",
+      );
+      store.layout.setPanelActiveTab("panel-chat-b", "chat-b");
+      store.publishMainWindowTabs();
+      assertEqual(reported.length, 1, "an unchanged inventory is not sent again");
+      store.suppressTabs("terminal", ["term-b"]);
+      store.publishMainWindowTabs();
+      assertEqual(
+        JSON.stringify(reported[1].terminal),
+        JSON.stringify(["term-a"]),
+        "a tab handed to another window is no longer its to show",
+      );
+    },
+  );
+
+  await runCase(
+    "a window asked for a tab shows it as the request says",
+    async () => {
+      const { store, activeTabOf } = await bootOpenTabStore();
+      assertEqual(store.activateRequestedTab({ kind: "terminal", tabId: "term-b", focus: false }), "here", "shown");
+      assertEqual(activeTabOf("terminal"), "term-b", "the terminal is active");
+      assertEqual(store.tabFocusRequest, null, "without the keyboard, as asked");
+      store.activateRequestedTab({ kind: "chat", tabId: "chat-a" });
+      assertEqual(store.tabFocusRequest?.tabId, "chat-a", "the keyboard goes to the tab by default");
+      store.layout.removePanel("panel-terminal");
+      assertEqual(store.activateRequestedTab({ kind: "terminal", tabId: "term-a" }), "here", "a tab without a panel");
+      assertEqual(activeTabOf("terminal"), "term-a", "gets one");
+      assertEqual(store.activateRequestedTab({ kind: "monitor", tabId: "term-a" }), "gone", "no monitor panel");
+    },
+  );
+
+  await runCase(
+    "a chat that was never sent to survives a start when a draft waits for it, with the draft",
+    async () => {
+      installBootstrapWindowMock(buildPersistedTree(), {
+        allChatHistory: [{ id: "chat-a", title: "Chat A" }],
+      });
+      const { gyshell } = (globalThis as any).window;
+      gyshell.agent.getSessionMetadata = async (id: string) => {
+        if (id !== "chat-a") throw new Error(`Session not found: ${id}`);
+        return { id, title: "Chat A", messagesCount: 1 };
+      };
+      const asked: string[][] = [];
+      gyshell.windowing = {
+        ...noChatDrafts,
+        collectChatDrafts: async (ids: string[]) => {
+          asked.push(ids);
+          return asked.length > 1
+            ? []
+            : [{ sessionId: "chat-b", body: { text: "unsent" }, images: [] }];
+        },
+      };
+      const store = new AppStore();
+      await store.bootstrap();
+      assertEqual(asked[0].join(), "chat-a,chat-b,chat-c", "every chat of the window is asked for");
+      assertEqual(store.chat.sessions.map((session) => session.id).join(), "chat-a,chat-b", "the one with a draft stays");
+      assertEqual(store.chat.getSessionById("chat-b")?.draft.body.text, "unsent", "with its draft");
+      assertEqual(store.chat.getSessionById("chat-b")?.hasLoadedMessagePage, true, "and has nothing to load");
+    },
+  );
+
   await runCase(
     "bootstrap prunes stale chat session ids from persisted layout inventory",
     async () => {
@@ -5160,6 +5543,7 @@ const run = async (): Promise<void> => {
         (globalThis as any).window = {
           gyshell: {
             windowing: {
+              ...noChatDrafts,
               closeDetachedWindows: async () => {
                 closeCalls += 1;
                 return {
@@ -5224,6 +5608,51 @@ const run = async (): Promise<void> => {
           JSON.stringify(["term-detached"]),
           "monitor ownership should return before the saved layout is bound",
         );
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    },
+  );
+
+  await runCase(
+    "layout switching brings the drafts of every chat that comes back, made here or in the other window",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        const left = new Map([["chat-here", "draft here"], ["chat-made-there", "draft there"]]);
+        (globalThis as any).window = {
+          gyshell: {
+            agent: {},
+            windowing: {
+              ...noChatDrafts,
+              collectChatDrafts: async (ids: string[]) =>
+                ids.flatMap((sessionId) => {
+                  const text = left.get(sessionId);
+                  left.delete(sessionId);
+                  return text ? [{ sessionId, body: { text }, images: [] }] : [];
+                }),
+              closeDetachedWindows: async () => ({
+                ok: true,
+                closed: 1,
+                tabsByKind: { chat: ["chat-here", "chat-made-there"] },
+              }),
+            },
+          },
+        };
+        const store = new AppStore();
+        (store.layout as any).syncPanelBindings = () => {};
+        store.chat.ensureSession("chat-here", "Here");
+        store.suppressTabs("chat", ["chat-here"]);
+        assertEqual(await store.prepareForLayoutSwitch(), true, "the switch goes on");
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assertEqual(
+          ["chat-here", "chat-made-there"]
+            .map((id) => store.chat.getSessionById(id)?.draft.body.text)
+            .join(),
+          "draft here,draft there",
+          "both chats have their drafts",
+        );
+        assertEqual(left.size, 0, "nothing is left behind");
       } finally {
         (globalThis as any).window = originalWindow;
       }
@@ -5779,6 +6208,7 @@ const run = async (): Promise<void> => {
           sessionStorage: createStorage(sessionStorageState),
           gyshell: {
             windowing: {
+              ...noChatDrafts,
               openDetached: async (
                 token: string,
                 sourceClientId: string,
@@ -6081,6 +6511,303 @@ const run = async (): Promise<void> => {
         keyA !== keyC,
         "different monitorIdentities should produce different source keys",
       );
+    },
+  );
+
+  await runCase(
+    "a server is told apart by account and by the way there",
+    async () => {
+      const store = new AppStore();
+      const jump = (host: string) => ({ type: "ssh", host, port: 22, username: "ops" });
+      const tab = (id: string, username: string, jumpHost?: unknown) => ({
+        id,
+        title: id,
+        config: { type: "ssh", host: "10.0.0.5", port: 22, username, jumpHost },
+        capabilities: { supportsMonitor: true },
+      });
+      store.terminalTabs = [
+        tab("one", "app", jump("east")),
+        tab("same", "app", jump("east")),
+        tab("other-network", "app", jump("west")),
+        tab("other-account", "root", jump("east")),
+        tab("direct", "app"),
+      ] as any;
+      const keys = store.terminalTabs.map((entry) => store.getTerminalServerKey(entry.id));
+      assertEqual(keys[0], keys[1], "two tabs of one server");
+      assertEqual(new Set(keys).size, 4, "all others differ");
+      assertEqual(store.getTerminalServerKey("gone"), null, "a closed tab");
+      // a tab of an earlier run has only what the backend reports, in the same words
+      store.terminalTabs = [
+        { ...tab("one", "app", jump("east")) },
+        {
+          ...tab("restored", "app"),
+          config: { type: "ssh" },
+          monitorIdentity: "ssh://app@10.0.0.5:22 via ssh://ops@east:22",
+        },
+      ] as any;
+      assertEqual(
+        store.getTerminalServerKey("one"),
+        store.getTerminalServerKey("restored"),
+        "opened now and restored",
+      );
+      assertEqual(
+        describeTerminalAddress(store.terminalTabs[1]),
+        "app@10.0.0.5",
+        "the address shown is the server's",
+      );
+    },
+  );
+
+  await runCase(
+    "after a restart and after a detached window closes, the tab worked in is the one in front",
+    async () => {
+      const list = (...ids: string[]) =>
+        ({
+          terminals: ids.map((id) => ({ id, title: id, type: "ssh", cols: 80, rows: 24, runtimeState: "ready", monitorIdentity: `ssh://a@${id}:22` })),
+        }) as any;
+      const store = new AppStore();
+      const { layout } = store;
+      layout.isReady = true;
+      layout.setViewport(1600, 900);
+      const panelId = layout.ensurePrimaryPanelForKind("terminal")!;
+      // as a restored layout has it, before the terminals are known
+      layout.tree = { ...layout.tree, panelTabs: { ...layout.tree.panelTabs, [panelId]: { tabIds: ["a", "b", "c", "d"], activeTabId: "c" } } };
+      store.reconcileTerminalTabs(list("a", "b", "c", "d"));
+      assertEqual(layout.getPanelActiveTabId(panelId), "c", "the restored tab");
+      assertEqual(store.activeTerminalId, "c", "and it is the active one");
+      const files = layout.ensurePrimaryPanelForKind("filesystem")!;
+      layout.syncPanelBindings();
+      assertEqual(layout.getPanelActiveTabId(files), "c", "a file panel opens on it");
+
+      store.suppressTabs("terminal", ["c"], { syncLayout: false });
+      layout.detachTabFromLayout("terminal", "c");
+      assertEqual(layout.getPanelActiveTabId(panelId), "d", "handed to another window, as LayoutWorkspace does");
+      store.reclaimDetachedTabs(store.windowClientId, { terminal: ["c"] });
+      assertEqual(layout.getPanelActiveTabId(panelId), "c", "and back in front");
+
+      const chatPanelId = layout.ensurePrimaryPanelForKind("chat")!;
+      for (const id of ["one", "two"]) store.chat.ensureSession(id, id);
+      store.chat.sessionInventoryHydrated = true;
+      layout.syncPanelBindings();
+      layout.setPanelActiveTab(chatPanelId, "two");
+      store.suppressTabs("chat", ["two"]);
+      store.reclaimDetachedTabs(store.windowClientId, { chat: ["two"] });
+      assertEqual(layout.getPanelActiveTabId(chatPanelId), "two", "a chat as well");
+    },
+  );
+
+  // -- which tab is the active one -----------------------------------------------------------------------------
+
+  const listOf = (...ids: string[]) =>
+    ({
+      terminals: ids.map((id) => ({
+        id,
+        title: id,
+        type: "ssh",
+        cols: 80,
+        rows: 24,
+        runtimeState: "ready",
+        monitorIdentity: `ssh://a@${id}:22`,
+      })),
+    }) as any;
+  /** Panels side by side, each with its tabs; "*" marks the shown one. */
+  const treeOf = (
+    focusedPanelId: string,
+    panels: Record<string, [kind: "terminal" | "chat" | "filesystem", ...tabs: string[]]>,
+  ): LayoutTree => ({
+    schemaVersion: 2,
+    root: {
+      type: "split",
+      id: "root",
+      direction: "horizontal",
+      children: Object.entries(panels).map(([id, [kind]]) => ({
+        type: "panel" as const,
+        id: `node-${id}`,
+        panel: { id, kind },
+      })),
+      sizes: Object.keys(panels).map(() => 100 / Object.keys(panels).length),
+    },
+    focusedPanelId,
+    panelTabs: Object.fromEntries(
+      Object.entries(panels).map(([id, [, ...tabs]]) => [
+        id,
+        {
+          tabIds: tabs.map((tab) => tab.replace("*", "")),
+          activeTabId: tabs.find((tab) => tab.endsWith("*"))!.replace("*", ""),
+        },
+      ]),
+    ),
+  });
+  const openStore = (tree: LayoutTree, ...terminalIds: string[]): AppStore => {
+    const store = new AppStore();
+    store.layout.isReady = true;
+    store.layout.setViewport(1600, 900);
+    store.reconcileTerminalTabs(listOf(...terminalIds));
+    store.layout.tree = tree;
+    store.layout.syncPanelBindings();
+    return store;
+  };
+
+  await runCase(
+    "a closed terminal hands over to the tab its panel shows then, whoever closed it",
+    async () => {
+      for (const [who, close] of [
+        ["here", (store: AppStore, id: string) => store.closeTab(id)],
+        [
+          "another client",
+          async (store: AppStore, id: string) =>
+            store.reconcileTerminalTabs(
+              listOf(...store.terminalTabs.map((tab) => tab.id).filter((tabId) => tabId !== id)),
+            ),
+        ],
+      ] as const) {
+        const shown = (store: AppStore, panelId: string) => store.layout.getPanelActiveTabId(panelId);
+        // opened in another order than they stand in the panel
+        const ordered = openStore(treeOf("p1", { p1: ["terminal", "a", "b*", "c", "d"] }), "d", "b", "a", "c");
+        ordered.layout.setPanelActiveTab("p1", "b");
+        await close(ordered, "b");
+        assertEqual(`${shown(ordered, "p1")} ${ordered.activeTerminalId}`, "c c", `${who}: the next tab of the bar`);
+
+        const split = openStore(treeOf("p1", { p1: ["terminal", "a*", "b"], p2: ["terminal", "c*"] }), "a", "c", "b");
+        split.layout.setPanelActiveTab("p1", "a");
+        await close(split, "a");
+        assertEqual(`${shown(split, "p1")} ${split.activeTerminalId}`, "b b", `${who}: not what another panel shows`);
+
+        const lastOfPanel = openStore(treeOf("p1", { p1: ["terminal", "a", "b*"], p2: ["terminal", "c*"] }), "c", "a", "b");
+        lastOfPanel.layout.setPanelActiveTab("p2", "c");
+        await close(lastOfPanel, "c");
+        assertEqual(lastOfPanel.activeTerminalId, "b", `${who}: its panel is gone, the other one is looked at`);
+
+        const files = openStore(
+          treeOf("p1", { p1: ["terminal", "a*", "b", "c"], f: ["filesystem", "a*", "b", "c"] }),
+          "a",
+          "b",
+          "c",
+        );
+        files.layout.setPanelActiveTab("f", "c");
+        await close(files, "a");
+        assertEqual(files.activeTerminalId, "c", `${who}: the tab chosen in a file panel stays the active one`);
+      }
+    },
+  );
+
+  await runCase(
+    "a closed or deleted chat hands over to the one its panel shows then",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      installBootstrapWindowMock(buildPersistedTree());
+      const open = (): AppStore => {
+        const store = new AppStore();
+        const ids = ["one", "two", "three", "four", "five"];
+        for (const id of ids) store.chat.ensureSession(id, id);
+        store.chat.sessions
+          .filter((session) => !ids.includes(session.id))
+          .forEach((session) => store.chat.closeSession(session.id));
+        store.chat.sessionInventoryHydrated = true;
+        store.layout.isReady = true;
+        store.layout.setViewport(1600, 900);
+        store.layout.tree = treeOf("p1", { p1: ["chat", "one", "two*", "three"], p2: ["chat", "four*", "five"] });
+        store.layout.syncPanelBindings();
+        store.layout.setPanelActiveTab("p1", "two");
+        return store;
+      };
+      const state = (store: AppStore) => `${store.layout.getPanelActiveTabId("p1")} ${store.chat.activeSessionId}`;
+      const closed = open();
+      closed.chat.closeSession("two");
+      assertEqual(state(closed), "three three", "closed");
+      closed.chat.closeSession("three");
+      assertEqual(state(closed), "one one", "the last of the bar: the one before it");
+
+      const inSecondPanel = open();
+      inSecondPanel.layout.setPanelActiveTab("p2", "four");
+      inSecondPanel.chat.closeSession("four");
+      assertEqual(inSecondPanel.chat.activeSessionId, "five", "of the panel that had it, not of the first one");
+
+      const deleted = open();
+      (globalThis as any).window.gyshell.agent.deleteChatSessions = async () => {};
+      await deleted.chat.deleteChatSessions(["two", "four"]);
+      assertEqual(state(deleted), "three three", "several deleted at once");
+      (globalThis as any).window = originalWindow;
+    },
+  );
+
+  await runCase(
+    "a saved layout whose front tabs were closed since makes the ones active that it shows instead",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      installBootstrapWindowMock(buildPersistedTree());
+      const store = openStore(treeOf("p1", { p1: ["terminal", "x*", "y", "a"] }), "x", "y", "a");
+      store.isBootstrapped = true;
+      const first = await store.layout.saveCurrentLayoutSlot();
+      const second = await store.layout.saveCurrentLayoutSlot();
+      assertCondition(!!first && !!second && first.id !== second.id, "two layouts are saved");
+      store.layout.setPanelActiveTab("p1", "a");
+      await store.closeTab("x");
+      assertEqual(await store.layout.applySavedLayoutSlot(first!.id), true, "the first one is back");
+      const [panelId] = store.layout.getPanelIdsByKind("terminal");
+      assertEqual(store.layout.getPanelActiveTabId(panelId), "y", "the neighbor of the closed tab");
+      assertEqual(store.activeTerminalId, "y", "is the active one");
+      (globalThis as any).window = originalWindow;
+    },
+  );
+
+  await runCase(
+    "after a restart with a chat in front that was never sent to, the chat shown instead is the active one",
+    async () => {
+      const originalWindow = (globalThis as any).window;
+      const loaded: string[] = [];
+      installBootstrapWindowMock(treeOf("p1", { p1: ["chat", "one", "two", "unsent*"] }), {
+        allChatHistory: [{ id: "one", title: "one" }, { id: "two", title: "two" }],
+        getUiMessages: async (id) => {
+          loaded.push(id);
+          return [];
+        },
+      });
+      const store = new AppStore();
+      store.layout.setViewport(1600, 900);
+      for (const name of ["loadTools", "loadSkills", "loadMemory", "loadCommandPolicyLists", "loadAccessTokens", "loadVersionState", "loadMobileWebStatus", "checkVersion"]) {
+        (store as any)[name] = async () => {};
+      }
+      await store.bootstrap();
+      assertEqual(store.layout.getPanelActiveTabId("p1"), "two", "shown");
+      assertEqual(store.chat.activeSessionId, "two", "active");
+      assertEqual(loaded.join(), "two", "and no other one is loaded");
+      (globalThis as any).window = originalWindow;
+    },
+  );
+
+  await runCase(
+    "after a restart the terminal panel that had the focus decides, in the main window and in a detached one",
+    async () => {
+      const tree = treeOf("p2", { p1: ["terminal", "a*", "b"], p2: ["terminal", "c", "d*"] });
+      const originalWindow = (globalThis as any).window;
+      const { role, detachedStateToken, sourceClientId } = WINDOW_CONTEXT as any;
+      try {
+        for (const where of ["main", "detached"]) {
+          installBootstrapWindowMock(tree, { terminalListPayload: listOf("a", "b", "c", "d") });
+          (globalThis as any).window.localStorage = createStorage(new Map());
+          (globalThis as any).window.sessionStorage = createStorage(new Map());
+          if (where === "detached") {
+            installDetachedWindowHandoff("restart", { sourceClientId: "win-main", layoutTree: tree, createdAt: 1 });
+            Object.assign(WINDOW_CONTEXT, { role: "detached", detachedStateToken: "restart", sourceClientId: "win-main" });
+          }
+          const store = new AppStore();
+          store.layout.setViewport(1600, 900);
+          for (const name of ["loadTools", "loadSkills", "loadMemory", "loadCommandPolicyLists", "loadAccessTokens", "loadVersionState", "loadMobileWebStatus", "checkVersion"]) {
+            (store as any)[name] = async () => {};
+          }
+          await store.bootstrap();
+          assertEqual(
+            ["p1", "p2"].map((id) => store.layout.getPanelActiveTabId(id)).join(),
+            "a,d",
+            `${where}: both panels show what they showed`,
+          );
+          assertEqual(store.activeTerminalId, "d", `${where}: the one in focus is the active one`);
+        }
+      } finally {
+        Object.assign(WINDOW_CONTEXT, { role, detachedStateToken, sourceClientId });
+        (globalThis as any).window = originalWindow;
+      }
     },
   );
 

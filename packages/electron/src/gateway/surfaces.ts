@@ -29,7 +29,6 @@ type WindowOnlyOperation =
   | "agent:loadChatRuntimeSession"
   | "agent:getUiMessagePage"
   | "agent:getUiMessageGeometry"
-  | "agent:getFullUiMessages"
   | "agent:searchUiMessages"
   | "agent:formatMessagesMarkdown"
   | "session:metadata"
@@ -62,6 +61,8 @@ type WindowOnlyOperation =
   | "mobileWeb:setPort"
   // the last save of a window that is closing, which cannot wait for an answer
   | "settings:setSync"
+  // the last drafts of a window that closes
+  | "windowing:leaveChatDraftsForClose"
   // the desktop app's own looks, updates and image loading
   | "ui-settings:get"
   | "ui-settings:set"
@@ -86,7 +87,27 @@ type RemoteOnlyMethod =
   // a window reads and changes the profiles as part of the settings (settings:changeModels)
   | "models:getProfiles"
   | "models:setActiveProfile"
-  | "models:setProfileEffort";
+  | "models:setProfileEffort"
+  // for clients that act on their own (the gyll CLI): one bounded answer instead of a stream to watch, and waits that
+  // end with the connection. A window shows the terminal and the chat themselves
+  | "gateway:describe"
+  | "terminal:describe"
+  | "terminal:open"
+  | "terminal:waitReady"
+  | "terminal:runCommand"
+  | "terminal:waitCommand"
+  | "terminal:readCommandOutput"
+  | "terminal:interruptCommand"
+  | "terminal:listCommands"
+  | "terminal:sendInput"
+  | "terminal:readScreen"
+  | "filesystem:editTextFile"
+  | "filesystem:readFileChunk"
+  | "filesystem:writeFileChunk"
+  | "agent:runTask"
+  | "agent:waitForRun"
+  | "agent:listApprovals"
+  | "agent:answerApproval";
 
 type SharedOperation = WindowOperation & WebSocketRpcMethod;
 

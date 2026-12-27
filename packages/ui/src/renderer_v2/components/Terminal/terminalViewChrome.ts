@@ -13,6 +13,8 @@ import type React from "react";
 export const TERMINAL_FOOTER_HEIGHT_PX = 32;
 /** One-off accent flash on a jump target (terminal rows or a block). */
 export const TERMINAL_REVEAL_FLASH_MS = 1800;
+/** How long the terminal says why a command asked for in a chat cannot be shown. */
+export const TERMINAL_REVEAL_NOTE_MS = 5000;
 /** Layout transitions: the Block details pane. */
 export const TERMINAL_VIEW_TRANSITION_MS = 150;
 

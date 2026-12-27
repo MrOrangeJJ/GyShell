@@ -1,11 +1,9 @@
 import {
   buildListPanelChatSources,
   buildListPanelRows,
-  resolveCreatedTerminalTabActivation,
   resolveListPanelChatStatusLabel,
   resolveListPanelHost,
   resolveListPanelRowContextAction,
-  resolveListPanelRowActivation,
   type ListPanelTabSource,
 } from "./listPanelModel";
 
@@ -89,11 +87,11 @@ runCase(
 );
 
 runCase(
-  "rows keep newest entries first and expose drag payloads for shadow rows",
+  "rows keep newest entries first and say which tabs another window has",
   () => {
     const rows = buildListPanelRows({
       sources,
-      visibleTabIds: ["term-a", "term-b", "term-unhosted"],
+      ownedTabIds: ["term-a", "term-b"],
       panelIds: ["panel-term-1"],
       getPanelTabIds: () => ["term-a", "term-b"],
       getPanelActiveTabId: () => "term-b",
@@ -103,14 +101,18 @@ runCase(
     assertEqual(
       rows.length,
       3,
-      "all visible terminal sources should be listed",
+      "every terminal should be listed, wherever it is",
     );
     assertDeepEqual(
       rows.map((row) => row.id),
       ["term-b", "term-unhosted", "term-a"],
       "newer terminal rows should render above older rows",
     );
-    assertEqual(rows[0].canDrag, true, "hosted tab should be draggable");
+    assertEqual(
+      rows[0].inOtherWindow,
+      false,
+      "a tab of this window is not marked",
+    );
     assertEqual(
       rows[0].active,
       true,
@@ -122,9 +124,9 @@ runCase(
       "unhosted inventory tab should not have a host",
     );
     assertEqual(
-      rows[1].canDrag,
+      rows[1].inOtherWindow,
       true,
-      "unhosted tab should still expose drag payload",
+      "a tab moved to another window should say so",
     );
     assertEqual(
       rows[1].active,
@@ -133,43 +135,6 @@ runCase(
     );
   },
 );
-
-runCase("row activation selects hosted rows but opens unhosted rows", () => {
-  const rows = buildListPanelRows({
-    sources,
-    visibleTabIds: ["term-a", "term-b", "term-unhosted"],
-    panelIds: ["panel-term-1"],
-    getPanelTabIds: () => ["term-a", "term-b"],
-    getPanelActiveTabId: () => "term-a",
-    globalActiveTabId: "term-unhosted",
-  });
-
-  const hostedRow = rows.find((row) => row.id === "term-b");
-  const unhostedRow = rows.find((row) => row.id === "term-unhosted");
-  if (!hostedRow || !unhostedRow) {
-    throw new Error("Expected hosted and unhosted rows to be present");
-  }
-
-  assertDeepEqual(
-    resolveListPanelRowActivation(hostedRow),
-    {
-      type: "select",
-      panelId: "panel-term-1",
-      tabId: "term-b",
-    },
-    "single-clicking a hosted row should only select its existing host panel",
-  );
-  assertDeepEqual(
-    resolveListPanelRowActivation(unhostedRow),
-    {
-      type: "open",
-      kind: "terminal",
-      tabId: "term-unhosted",
-      hostPanelId: null,
-    },
-    "single-clicking an unhosted row should restore it through the open path",
-  );
-});
 
 runCase(
   "chat hydration preserves metadata order and total-count subtitles",
@@ -215,7 +180,7 @@ runCase(
     const buildRows = (chatSources: ListPanelTabSource[]) =>
       buildListPanelRows({
         sources: chatSources,
-        visibleTabIds: chatSources.map((source) => source.id),
+        ownedTabIds: chatSources.map((source) => source.id),
         panelIds: ["panel-chat"],
         getPanelTabIds: () => chatSources.map((source) => source.id),
         getPanelActiveTabId: () => "chat-target",
@@ -268,7 +233,7 @@ runCase(
     );
     const rows = buildListPanelRows({
       sources: chatSources,
-      visibleTabIds: chatSources.map((source) => source.id),
+      ownedTabIds: chatSources.map((source) => source.id),
       panelIds: ["panel-chat"],
       getPanelTabIds: () => chatSources.map((source) => source.id),
       getPanelActiveTabId: () => "chat-active",
@@ -295,32 +260,6 @@ runCase("chat status dots are green only for busy sessions", () => {
     "idle chat sessions should use the inactive status dot",
   );
 });
-
-runCase(
-  "created terminal tabs activate only an existing host panel",
-  () => {
-    assertDeepEqual(
-      resolveCreatedTerminalTabActivation({
-        tabId: "term-new",
-        hostPanelId: "panel-terminal",
-      }),
-      {
-        type: "activate-host",
-        panelId: "panel-terminal",
-        tabId: "term-new",
-      },
-      "created terminal tabs should activate the existing terminal panel",
-    );
-    assertDeepEqual(
-      resolveCreatedTerminalTabActivation({
-        tabId: "term-new",
-        hostPanelId: null,
-      }),
-      { type: "none" },
-      "created terminal tabs should not create a terminal panel from the list panel",
-    );
-  },
-);
 
 runCase(
   "row context actions match terminal reconnect and chat rename rules",
@@ -356,27 +295,6 @@ runCase(
       resolveListPanelRowContextAction({ kind: "chat" }),
       "rename",
       "chat rows should always expose rename",
-    );
-  },
-);
-
-runCase(
-  "visible tab inventory filters suppressed or detached-away tabs before host resolution",
-  () => {
-    const rows = buildListPanelRows({
-      sources,
-      visibleTabIds: ["term-a"],
-      panelIds: ["panel-term-1"],
-      getPanelTabIds: () => ["term-a", "term-b"],
-      getPanelActiveTabId: () => "term-a",
-      globalActiveTabId: null,
-    });
-
-    assertEqual(rows.length, 1, "suppressed inventory rows should not render");
-    assertEqual(
-      rows[0].id,
-      "term-a",
-      "remaining row should be the visible tab",
     );
   },
 );

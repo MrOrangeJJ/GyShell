@@ -18,6 +18,7 @@ import type {
   WindowControlIpcRequests,
   WindowingIpcEvents,
   WindowingIpcRequests,
+  WindowingIpcSyncRequests,
 } from "./desktopIpc";
 import type {
   FilesystemIpcEvents,
@@ -79,7 +80,14 @@ export interface IpcRequests
 
 export interface IpcMessages extends SystemIpcMessages, TerminalIpcMessages {}
 
-export interface IpcSyncRequests extends SettingsIpcSyncRequests {}
+/** Answered by ElectronGatewayIpcAdapter. */
+export interface GatewayIpcSyncRequests extends SettingsIpcSyncRequests {}
+
+/** Answered by the main process itself. */
+export interface MainProcessIpcSyncRequests extends WindowingIpcSyncRequests {}
+
+export interface IpcSyncRequests
+  extends GatewayIpcSyncRequests, MainProcessIpcSyncRequests {}
 
 export interface IpcEvents
   extends

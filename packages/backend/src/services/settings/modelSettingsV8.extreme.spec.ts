@@ -679,7 +679,7 @@ runCase('every write path stores v8 shapes: settings:set, model and profile chan
   withDataDir('writes', (dir) => {
     fs.writeFileSync(path.join(dir, 'settings.json'), json(migrateBackendSettings(store200())), 'utf8')
     const service = quietly(() => new NodeSettingsService(dir)).result
-    // a raw settings:set from an older client (gyll settings set, or 2.0.0's desktop window)
+    // a raw settings:set from an older client (an old gyll settings set, or 2.0.0's desktop window)
     service.setSettings({
       models: {
         ...service.getSettings().models,

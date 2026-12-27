@@ -34,7 +34,10 @@ export function createTokenPrunerNode(ports: TokenPrunerNodePorts) {
       state: AgentGraphState,
       config?: AgentNodeConfig,
     ): Promise<AgentGraphUpdate> => {
-      const physicalRunId = ports.runs.find(state.physicalRunId)?.physicalRunId;
+      const run = ports.runs.find(state.physicalRunId);
+      const physicalRunId = run?.physicalRunId;
+      // The first node after the one that adds the run's input: from here on a stop saves the input.
+      run?.markInputRecorded();
       if (
         pendingToolCallsOf(state).length > 0 ||
         pendingSupplementsOf(state).length > 0

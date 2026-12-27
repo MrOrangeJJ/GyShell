@@ -61,6 +61,7 @@ import {
 } from "./terminalBlockModel";
 import { useBlockStreamFollow } from "./useBlockStreamFollow";
 import { useTerminalBlockRevision } from "./useTerminalBlockRevision";
+import type { BlockFocusRequest } from "../useTerminalActivities";
 import "./terminalBlock.scss";
 
 /**
@@ -91,7 +92,7 @@ interface Props {
   viewModeLabels: TerminalViewModeLabels;
   isActive: boolean;
   visible: boolean;
-  focusRequest?: { activityId: string; revision: number };
+  focusRequest?: BlockFocusRequest;
   /**
    * Bumped when this panel's own control showed the view: it then takes the
    * keyboard. Other panels sharing the (global) view mode leave focus alone.
@@ -514,9 +515,11 @@ export const TerminalBlockView: React.FC<Props> = ({
       toLatest: activityId === latestIdRef.current,
     });
     onSelectActivityRef.current?.(activityId);
-    // Jumps start in this panel's terminal: the block's header takes the
+    // A jump that starts in this panel's terminal gives the block's header the
     // keyboard (arrows move between blocks, Enter or Escape closes it).
-    focusByCode(headerElements.current.get(activityId));
+    if (focusRequest.takesKeyboard) {
+      focusByCode(headerElements.current.get(activityId));
+    }
     setTargetedId(undefined);
     let inner = 0;
     const outer = requestAnimationFrame(() => {

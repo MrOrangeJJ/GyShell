@@ -568,6 +568,11 @@ export const en = {
       latestOutput: "Latest terminal output",
       answerInClassic: "Switch to Classic to answer",
     },
+    // Shown over the terminal after "Show in terminal" in the chat, when the command cannot be shown.
+    revealNotes: {
+      missing: "This command is no longer in the terminal's history",
+      covered: "A full-screen program covers this command",
+    },
     divider: {
       title: "Session Resumed",
       resumedAt: "Session resumed at",
@@ -776,12 +781,12 @@ export const en = {
       exportSimple: "Export history",
       exportDetailed: "Export detailed JSON history",
       copySessionId: "Copy Session ID",
-      searchPlaceholder: "Search session names...",
+      search: "Search titles and last messages",
       clearSearch: "Clear search",
+      selectMode: "Select",
       searchNoResults: "No matching sessions found",
       loading: "Loading...",
       empty: "No chat history yet",
-      messages: "messages",
       deleteSession: "Delete session",
       renameSession: "Rename session",
       renameSessionFailed: "Failed to rename session. Please try again.",
@@ -802,6 +807,18 @@ export const en = {
       failed:
         "The rollback was not applied, so nothing was removed. The conversation may have changed; try again.",
     },
+    draft: {
+      preparingImages: "Sending as soon as the images are ready...",
+      unreadableImage: "This image could not be read",
+      problem: {
+        unreadable: (fileName: string, reason: string) =>
+          `Not sent: “${fileName}” could not be read (${reason}). Remove it or attach it again.`,
+        notStored: (fileName: string, reason: string) =>
+          `Not sent: “${fileName}” could not be stored (${reason}).`,
+        leftBehind: (fileNames: string[]) =>
+          `Images that did not come along to this window: ${fileNames.join(", ")}. Attach them again if you need them.`,
+      },
+    },
     turnActions: {
       copy: "Copy assistant message group",
       branch: "Branch from here",
@@ -809,6 +826,97 @@ export const en = {
       branchWhileCommandRuns:
         "Branching is available once the command still running in this chat finishes",
       copyCode: "Copy code",
+    },
+    // Commands and other tool calls of the transcript. States and lost output are said in words; what is normal
+    // (finished, all output shown) is only said in an opened card.
+    toolCalls: {
+      states: {
+        running: "Running",
+        background: "Running in background",
+        finished: "Finished",
+        failed: "Failed",
+        stopped: "Stopped",
+        unknown: "Outcome unknown",
+        blocked: "Blocked by policy",
+        denied: "Denied",
+        expired: "Not answered in time",
+        "not-run": "Not run",
+      },
+      exitCode: (code: number) => `Exit ${code}`,
+      outputIssues: {
+        incomplete: "Output incomplete",
+        unknown: "Output may be incomplete",
+        excerpt: "Excerpt only",
+      },
+      capture: {
+        in_progress: "Capture in progress",
+        complete: "Capture complete",
+        incomplete: "Capture incomplete",
+        unknown: "Capture unknown",
+      },
+      captureReasons: {
+        retention_limit: "retention limit",
+        tracking_lost: "tracking lost",
+        runtime_boundary: "session ended",
+        tracking_unavailable: "tracking unavailable",
+        projection_ambiguous: "ambiguous terminal control sequence",
+        record_expired: "record expired",
+      },
+      retainedBytes: (retained: number, observed: number) =>
+        `retained ${retained}/${observed} UTF-8 bytes`,
+      terminalControls: "terminal controls observed",
+      presentation: {
+        none: "No output",
+        noneYet: "No output yet",
+        full: "All captured output",
+        excerpt: "Excerpt of the captured output",
+      },
+      onTab: (tab: string) => `on ${tab}`,
+      earlierLines: (count: number) =>
+        `${count} earlier ${count === 1 ? "line" : "lines"}`,
+      openDetails: "Show the whole command and output",
+      closeDetails: "Show less",
+      copyCommand: "Copy command",
+      copyOutput: "Copy output",
+      copyInput: "Copy input",
+      copied: "Copied",
+      skipWait: "Skip wait",
+      skipWaitHint: "Stop waiting: the command goes on in the background",
+      showInTerminal: (tab: string) => `Show in terminal: ${tab}`,
+      toolCall: "Tool call",
+      activity: "Activity",
+      unknownFile: "Unknown file",
+      fileActions: { created: "Created", edited: "Edited", error: "Not edited" },
+      details: {
+        command: "Command",
+        input: "Input",
+        output: "Output",
+        result: "Result",
+        diff: "Diff",
+        path: "Path",
+      },
+      preview: "preview",
+      steps: (count: number) => `${count} steps`,
+      failedSteps: (count: number) => `${count} failed`,
+      working: "Working…",
+      completed: "Completed",
+      warning: "Warning",
+      approval: {
+        title: "Run this command?",
+        inputTitle: "Send this input?",
+        intent: "The agent says it is for:",
+        loading: "Loading the whole command…",
+        loadFailed: "The whole command could not be loaded.",
+        retry: "Try again",
+        length: (characters: number, lines: number) =>
+          `${characters} characters${lines > 1 ? `, ${lines} lines` : ""}: scroll to read all of it`,
+        unanswered: "Not run: the run ended without an answer",
+      },
+      keys: {
+        // the names a keyboard does not show the same in every language
+        names: {} as Record<string, string | undefined>,
+        key: (name: string) => `${name} key`,
+      },
     },
     images: {
       loading: "Loading image...",
@@ -935,6 +1043,27 @@ export const en = {
       `${count} ${count === 1 ? "message" : "messages"}`,
     listPanelChatRunning: "Running",
     listPanelChatReady: "Ready",
+    tabSearch: {
+      label: "Search tabs and chats",
+      clear: "Clear search",
+      terminals: "Terminals",
+      chats: "Chats",
+      history: "History",
+      results: (count: number) =>
+        `${count} ${count === 1 ? "result" : "results"}`,
+      noResults: (query: string) => `Nothing matches “${query}”`,
+      loadingHistory: "Looking in the history...",
+      showMore: (count: number) => `Show ${count} more`,
+      inOtherWindow: "In another window",
+      chatGone: "That chat no longer exists.",
+      openFailed: "The chat could not be opened.",
+      filterTabs: "Filter tabs",
+      stackedTabs: (count: number) => `All ${count} tabs of this panel`,
+    },
+    tabSync: {
+      show: (title: string) => `Switch to ${title}, as in the terminal`,
+      others: "Servers of the other terminal panels",
+    },
     noHostPanel: "No visible panel",
     saveCurrentLayout: "Save Current Layout",
     saveCurrentLayoutTitle: "Save Current Layout",

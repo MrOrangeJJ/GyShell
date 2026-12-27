@@ -22,6 +22,39 @@ export const resolveTerminalRevealTop = (input: {
   return Math.max(0, Math.min(Math.max(0, Math.floor(input.maxTop)), top));
 };
 
+/** Why a command asked for in a chat cannot be shown. */
+export type TerminalRevealNote = "missing" | "covered";
+
+/** After the replay a command that is only starting may still get its Activity. */
+export const COMMAND_LOOKUP_GRACE_MS = 1000;
+/** A replay that takes longer than this has failed. */
+export const COMMAND_LOOKUP_REPLAY_LIMIT_MS = 15_000;
+
+/**
+ * What to do next about a command asked for in a chat: `show` it, `wait` for it, or say why it cannot be shown. The
+ * terminal may still be replaying its history, and its rows may have left the scrollback.
+ */
+export const resolveCommandLookup = (input: {
+  /** The command's Activity is known and its rows are still there (in the Block view: as a block). */
+  located: boolean;
+  running: boolean;
+  alternateScreen: boolean;
+  replaying: boolean;
+  /** Since the request, and since the replay was last seen running. */
+  waitedMs: number;
+  waitedAfterReplayMs: number;
+}): "show" | "on-screen" | "wait" | TerminalRevealNote => {
+  if (input.located) {
+    if (!input.alternateScreen) return "show";
+    // a full-screen program that is the command itself is what the terminal shows already
+    return input.running ? "on-screen" : "covered";
+  }
+  const isPatient = input.replaying
+    ? input.waitedMs < COMMAND_LOOKUP_REPLAY_LIMIT_MS
+    : input.waitedAfterReplayMs < COMMAND_LOOKUP_GRACE_MS;
+  return isPatient ? "wait" : "missing";
+};
+
 /**
  * Where to put a Block's top edge when it is the target of a jump: a small
  * gap below the stream's top edge, so the header does not touch the edge and

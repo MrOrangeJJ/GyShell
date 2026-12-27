@@ -1,5 +1,4 @@
 import type { ChatSearchResult } from "@gyshell/shared";
-import type { Acknowledgement } from "./ipcShape";
 
 export type AgentEventType =
   | "say"
@@ -31,7 +30,10 @@ export interface AgentEvent {
   content?: string;
   command?: string;
   commandId?: string;
+  intent?: string;
+  terminalId?: string;
   tabName?: string;
+  durationMs?: number;
   toolName?: string;
   approvalId?: string;
   title?: string;
@@ -90,11 +92,12 @@ export interface AgentIpcRequests {
     options?: { startMode?: "normal" | "inserted" },
   ) => void;
   "agent:stopTask": (sessionId: string) => void;
+  /** `ok: false`: the approval it answers is not waited for any more. */
   "agent:replyMessage": (messageId: string, payload: any) => { ok: boolean };
   "agent:replyCommandApproval": (
     approvalId: string,
     decision: "allow" | "deny",
-  ) => Acknowledgement;
+  ) => { ok: boolean };
   "agent:deleteChatSession": (sessionId: string) => void;
   "agent:deleteChatSessions": (sessionIds: string[]) => void;
   "agent:renameSession": (sessionId: string, newTitle: string) => void;

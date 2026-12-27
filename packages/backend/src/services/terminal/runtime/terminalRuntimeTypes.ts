@@ -1,3 +1,4 @@
+import type { OutputGap } from '../commands/outputGap'
 import type {
   CommandResult,
   CommandTask,
@@ -35,6 +36,15 @@ export interface CommandOutputSnapshot {
   runtimeBoundary: boolean
   output: string
   capture: NonNullable<CommandResult['capture']>
+  /**
+   * 0-based lines of `output` that a carriage return replaced on the screen (a
+   * progress bar), as [first, end) ranges. Known while GyShell runs.
+   */
+  overwrittenLines: ReadonlyArray<readonly [number, number]>
+  /** What is missing in the middle of a long output. */
+  gap?: OutputGap
+  /** The last line may still be replaced, so a reader has to read it again. */
+  lastLineIsOpen: boolean
 }
 
 export interface TerminalRenderMetadata {

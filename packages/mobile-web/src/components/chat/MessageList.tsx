@@ -10,11 +10,11 @@ import { normalizeDisplayText, trimOuterBlankLines } from "../../session-store";
 import type { ChatMessage } from "../../types";
 import { MarkdownContent } from "../common/MarkdownContent";
 import { MentionContent } from "../common/MentionContent";
+import { ApprovalQuestion, type ApprovalActions } from "./ApprovalQuestion";
 import { CommandOutputStatus } from "./CommandOutputStatus";
 
-export interface MessageListProps {
+export interface MessageListProps extends ApprovalActions {
   items: ChatTimelineItem[];
-  onAskDecision: (message: ChatMessage, decision: "allow" | "deny") => void;
   onOpenDetail: (turnId: string) => void;
   onRollback: (message: ChatMessage) => void;
   onBranch: (message: ChatMessage) => void;
@@ -115,15 +115,15 @@ const UserBubble = React.memo(function UserBubble({
   );
 });
 
-interface AgentTurnBubbleProps {
+interface AgentTurnBubbleProps extends ApprovalActions {
   item: AgentTimelineItem;
-  onAskDecision: (message: ChatMessage, decision: "allow" | "deny") => void;
   onOpenDetail: (turnId: string) => void;
 }
 
 const AgentTurnBubble = React.memo(function AgentTurnBubble({
   item,
   onAskDecision,
+  onLoadWhole,
   onOpenDetail,
 }: AgentTurnBubbleProps) {
   const { t } = useMobileI18n();
@@ -143,9 +143,6 @@ const AgentTurnBubble = React.memo(function AgentTurnBubble({
     isCompaction;
   const isSpecialActivity = (isReasoning || isCompaction) && item.streaming;
   const titleClassName = `agent-event-title${isReasoning || isCompaction ? " special" : ""}${isReasoning ? " reasoning" : ""}${isCompaction ? " compaction" : ""}${isSpecialActivity ? " sweeping" : ""}`;
-  const decision = message.metadata?.decision;
-  const showDecisionButtons =
-    isAsk && decision !== "allow" && decision !== "deny";
   const markdownPreview = trimOuterBlankLines(
     normalizeDisplayText(message.content || ""),
   );
@@ -179,7 +176,14 @@ const AgentTurnBubble = React.memo(function AgentTurnBubble({
             {message.metadata?.commandOutput ? (
               <CommandOutputStatus message={message} />
             ) : null}
-            {eventPreview ? (
+            {isAsk ? (
+              <ApprovalQuestion
+                key={message.id}
+                message={message}
+                onAskDecision={onAskDecision}
+                onLoadWhole={onLoadWhole}
+              />
+            ) : eventPreview ? (
               <pre
                 className={`agent-event-body ${isToolLike ? "tool-fixed" : ""}${isCompaction ? " compaction" : ""}`}
               >
@@ -188,29 +192,6 @@ const AgentTurnBubble = React.memo(function AgentTurnBubble({
             ) : null}
           </div>
         )}
-
-        {showDecisionButtons ? (
-          <div className="decision-actions">
-            <button
-              type="button"
-              className="accent-btn"
-              onClick={() => onAskDecision(message, "allow")}
-            >
-              {t.common.allow}
-            </button>
-            <button
-              type="button"
-              className="danger-btn"
-              onClick={() => onAskDecision(message, "deny")}
-            >
-              {t.common.deny}
-            </button>
-          </div>
-        ) : null}
-
-        {isAsk && decision ? (
-          <p className="decision-result">{t.common.decision(decision)}</p>
-        ) : null}
 
         <footer>
           <span>{formatClock(message.timestamp || item.startedAt)}</span>
@@ -253,6 +234,7 @@ export function areMessageListPropsEqual(
   return (
     previous.items === next.items &&
     previous.onAskDecision === next.onAskDecision &&
+    previous.onLoadWhole === next.onLoadWhole &&
     previous.onOpenDetail === next.onOpenDetail &&
     previous.onRollback === next.onRollback &&
     previous.onBranch === next.onBranch &&
@@ -265,6 +247,7 @@ export function areMessageListPropsEqual(
 const MessageListInner: React.FC<MessageListProps> = ({
   items,
   onAskDecision,
+  onLoadWhole,
   onOpenDetail,
   onRollback,
   onBranch,
@@ -305,6 +288,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
               key={item.id}
               item={item}
               onAskDecision={onAskDecision}
+              onLoadWhole={onLoadWhole}
               onOpenDetail={onOpenDetail}
             />
           );

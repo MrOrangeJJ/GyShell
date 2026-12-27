@@ -200,6 +200,44 @@ const run = async (): Promise<void> => {
     assertEqual(calls.targets[0], '/dst/report (3).txt', 'renamed copy should skip existing numbered suffixes')
   })
 
+  await runCase('transferEntries gives one source another name, checks that name, and refuses an unclear one', async () => {
+    const targets: string[] = []
+    const terminalService = {
+      statFile: async (_terminalId: string, filePath: string) => ({
+        exists: ['/dst', '/src/a.txt', '/src/b.txt', '/dst/a.txt', '/dst/taken'].includes(filePath),
+        isDirectory: filePath === '/dst',
+        size: 5
+      }),
+      getRemoteOs: () => 'unix' as const,
+      getTerminalType: () => 'local' as const,
+      getFileSystemIdentity: () => 'local://x',
+      resolvePathForFileSystem: async (_terminalId: string, filePath: string) => filePath,
+      uploadFileFromLocalPath: async (_terminalId: string, _sourcePath: string, targetPath: string) => {
+        targets.push(targetPath)
+        return { totalBytes: 5 }
+      },
+      deletePath: async () => {}
+    }
+    const service = new FileSystemService(terminalService as unknown as TerminalService)
+    const copy = (sources: string[], targetName: string) =>
+      service.transferEntries('local-a', sources, 'local-a', '/dst', { targetName })
+
+    await copy(['/src/a.txt'], 'new name.txt')
+    assertEqual(targets.join(), '/dst/new name.txt', 'the copy has the new name, though /dst/a.txt exists')
+    const refused: Array<[string[], string, RegExp]> = [
+      [['/src/a.txt'], 'taken', /already exists: \/dst\/taken/],
+      [['/src/a.txt', '/src/b.txt'], 'x', /exactly one source/],
+      [['/src/a.txt'], '../x', /Invalid target name/],
+      [['/src/a.txt'], '..', /Invalid target name/],
+      [['/src/a.txt'], ' ', /Invalid target name/]
+    ]
+    for (const [sources, name, expected] of refused) {
+      const message = await copy(sources, name).then(() => 'no error', (error: Error) => error.message)
+      assertEqual(expected.test(message), true, `${JSON.stringify(name)}: ${message}`)
+    }
+    assertEqual(targets.length, 1, 'nothing else was written')
+  })
+
   await runCase('transferEntries increments an incoming numbered filename when keeping both', async () => {
     const calls = {
       targets: [] as string[]
@@ -391,27 +429,28 @@ const run = async (): Promise<void> => {
 
   // --- Move mode: source deleted after successful copy ---
   await runCase('transferEntries with mode=move deletes source paths after successful copy', async () => {
-    const calls = {
-      uploadCount: 0,
-      deletedPaths: [] as string[]
-    }
+    const calls = { uploadCount: 0 }
+    const files = new Set(['/src/a.txt'])
     const terminalService = {
-      statFile: async (_terminalId: string, filePath: string) => {
-        if (filePath === '/dst') return { exists: true, isDirectory: true }
-        if (filePath === '/src/a.txt') return { exists: true, isDirectory: false, size: 10 }
-        if (filePath === '/dst/a.txt') return { exists: false, isDirectory: false }
-        return { exists: false, isDirectory: false }
-      },
+      statFile: async (_terminalId: string, filePath: string) =>
+        filePath === '/dst'
+          ? { exists: true, isDirectory: true }
+          : { exists: files.has(filePath), isDirectory: false, size: 10 },
       getRemoteOs: () => 'unix' as const,
       getTerminalType: () => 'local' as const,
       getFileSystemIdentity: () => 'local://x',
       resolvePathForFileSystem: async (_terminalId: string, filePath: string) => filePath,
-      uploadFileFromLocalPath: async () => {
+      uploadFileFromLocalPath: async (_terminalId: string, _source: string, target: string) => {
         calls.uploadCount += 1
+        files.add(target)
         return { totalBytes: 10 }
       },
+      renamePath: async (_terminalId: string, from: string, to: string) => {
+        files.delete(from)
+        files.add(to)
+      },
       deletePath: async (_terminalId: string, targetPath: string) => {
-        calls.deletedPaths.push(targetPath)
+        files.delete(targetPath)
       }
     }
     const service = new FileSystemService(terminalService as unknown as TerminalService)
@@ -423,8 +462,7 @@ const run = async (): Promise<void> => {
     assertEqual(result.mode, 'move', 'result.mode should be move')
     assertEqual(result.transferredFiles, 1, 'should have transferred 1 file')
     assertEqual(calls.uploadCount, 1, 'uploadFileFromLocalPath should be called once for the copy phase')
-    const sourceDeleted = calls.deletedPaths.includes('/src/a.txt')
-    if (!sourceDeleted) throw new Error(`expected /src/a.txt in deletedPaths but got: ${JSON.stringify(calls.deletedPaths)}`)
+    assertEqual([...files].join(), '/dst/a.txt', 'only the moved file should be left')
   })
 
   // --- Failed copies leave target-side partial output for the caller to inspect ---

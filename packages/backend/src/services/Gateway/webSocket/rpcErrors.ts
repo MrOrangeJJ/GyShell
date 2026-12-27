@@ -1,3 +1,5 @@
+import { LinePatternError } from "../../terminal/commands/LinePattern";
+
 import { ModelSettingsChangeRefusedError } from "@gyshell/shared";
 
 export type WebSocketRpcErrorCode =
@@ -6,13 +8,20 @@ export type WebSocketRpcErrorCode =
   | "NOT_FOUND"
   | "METHOD_NOT_FOUND"
   | "UNKNOWN_METHOD"
+  /** Something else runs in the tab. */
+  | "BUSY"
+  /** The tab is not connected, or not yet. */
+  | "NOT_READY"
+  /** The tab can never do this. */
+  | "UNSUPPORTED"
   | "INTERNAL_ERROR";
 
-/** An error a client is sent as `{ code, message }`. */
+/** An error a client is sent as `{ code, message, details? }`; `details` lets it say what to do instead. */
 export class WebSocketRpcError extends Error {
   constructor(
     public readonly code: WebSocketRpcErrorCode,
     message: string,
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -35,6 +44,11 @@ export function asModelSettingsRefusal(error: unknown): unknown {
 /** What the client is told about a failed request: anything but a WebSocketRpcError is an INTERNAL_ERROR. */
 export function normalizeRpcError(error: unknown): WebSocketRpcError {
   if (error instanceof WebSocketRpcError) return error;
+  if (error instanceof LinePatternError)
+    return new WebSocketRpcError(
+      "BAD_REQUEST",
+      `The pattern cannot be used: ${error.message}`,
+    );
   if (error instanceof Error)
     return new WebSocketRpcError("INTERNAL_ERROR", error.message);
   return new WebSocketRpcError(

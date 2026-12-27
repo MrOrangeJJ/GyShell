@@ -61,6 +61,7 @@ runCase("detached creation normalizes transport ids and preserves opaque tabs", 
         filesystem: [],
         monitor: [],
       },
+      focus: true,
       safeMode: false,
     } satisfies NormalizedAppWindowCreationOptions,
     "only transport ids may be trimmed",
@@ -159,6 +160,27 @@ runCase("prototype, symbol, and hostile proxy inputs fail closed", () => {
     normalizeAppWindowCreationOptions(throwingProxy),
     null,
     "proxy trap failures must reject",
+  );
+});
+
+runCase("a detached window takes the keyboard unless told not to", () => {
+  const options = {
+    role: "detached",
+    detachedStateToken: "token",
+    sourceClientId: "main",
+    tabOwnership: {},
+  };
+  const focusOf = (value: unknown) => {
+    const normalized = normalizeAppWindowCreationOptions(value);
+    return normalized?.role === "detached" ? normalized.focus : null;
+  };
+  assertEqual(focusOf(options), true, "by default");
+  assertEqual(focusOf({ ...options, focus: false }), false, "told not to");
+  assertEqual(focusOf({ ...options, focus: "no" }), null, "a focus wish must be a boolean");
+  assertEqual(
+    normalizeAppWindowCreationOptions({ role: "main", focus: false }),
+    null,
+    "the main window always takes it",
   );
 });
 

@@ -1,3 +1,4 @@
+import { useScratchShellHome } from './terminal/testing/scratchShellHome'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
@@ -1136,7 +1137,7 @@ const run = async (): Promise<void> => {
     assertCondition(
       zshrc.includes(`__gyshell_${runtimeToken}_precmd_begin() { local prior=$?;`) &&
         zshrc.includes(
-          `if [ "\${__gyshell_${runtimeToken}_dispatch_completion_ready-0}" != 1 ]; then __gyshell_${runtimeToken}_command_exit=$prior; fi;`
+          `if [ "\${__gyshell_${runtimeToken}_dispatch_completion_ready-0}" != 1 ]; then if [ "\${__gyshell_${runtimeToken}_dispatch_interrupted-0}" = 1 ]; then prior=130; fi; __gyshell_${runtimeToken}_command_exit=$prior; fi;`
         ) &&
         zshrc.includes(
           `gyshell_${runtimeToken}_preend;seq=%s;nonce=%s`
@@ -1787,7 +1788,9 @@ const run = async (): Promise<void> => {
   })
 }
 
-void run().catch((error) => {
+// One case starts a real shell.
+const home = useScratchShellHome('node-pty')
+void run().finally(home.restore).catch((error) => {
   console.error(error)
   process.exit(1)
 })

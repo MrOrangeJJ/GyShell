@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { TerminalService } from './TerminalService'
+import { skipWithoutPseudoTerminals } from './terminal/testing/realShellGroups'
 
 const waitUntil = async (predicate: () => boolean, message: string): Promise<void> => {
   const deadline = Date.now() + 15_000
@@ -169,6 +170,7 @@ const run = async (): Promise<void> => {
   }
 }
 
+skipWithoutPseudoTerminals()
 void run().catch((error) => {
   console.error(error)
   process.exitCode = 1

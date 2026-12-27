@@ -36,10 +36,10 @@ interface TransferPlan {
     options: ssh2.TransferOptions,
     callback: (error?: Error | null) => void,
   ): void;
-  openStreams(sftp: ssh2.SFTPWrapper): {
+  openStreams(sftp: ssh2.SFTPWrapper): Promise<{
     readStream: Readable;
     writeStream: Writable;
-  };
+  }>;
   /** Removes what a cancelled fast transfer left behind. */
   discardPartial?(): Promise<void>;
 }
@@ -101,7 +101,7 @@ export class SftpLocalTransfers {
         totalBytes,
         startFast: (sftp, fastOptions, callback) =>
           sftp.fastGet(normalizedPath, targetLocalPath, fastOptions, callback),
-        openStreams: (sftp) => ({
+        openStreams: async (sftp) => ({
           readStream: sftp.createReadStream(normalizedPath, {
             autoClose: true,
             highWaterMark: 512 * 1024,
@@ -141,15 +141,23 @@ export class SftpLocalTransfers {
             fastOptions,
             callback,
           ),
-        openStreams: (sftp) => ({
-          readStream: fs.createReadStream(sourceLocalPath, {
-            highWaterMark: 512 * 1024,
-          }),
-          writeStream: sftp.createWriteStream(normalizedTargetPath, {
-            flags: "w",
-            autoClose: true,
-          }),
-        }),
+        openStreams: async (sftp) => {
+          // This stream sets a mode of its own on the file it opens, 0666 when it is told none.
+          const mode = await sftpStat(sftp, normalizedTargetPath).then(
+            (stat) => stat.mode & 0o7777,
+            () => 0o644,
+          );
+          return {
+            readStream: fs.createReadStream(sourceLocalPath, {
+              highWaterMark: 512 * 1024,
+            }),
+            writeStream: sftp.createWriteStream(normalizedTargetPath, {
+              flags: "w",
+              mode,
+              autoClose: true,
+            }),
+          };
+        },
       },
       options,
     );
@@ -267,7 +275,7 @@ export class SftpLocalTransfers {
   ): Promise<void> {
     const { totalBytes } = plan;
     const fallbackSftp = await this.sftp.dedicated(ptyId);
-    const { readStream, writeStream } = plan.openStreams(fallbackSftp);
+    const { readStream, writeStream } = await plan.openStreams(fallbackSftp);
     let bytesTransferred = 0;
     readStream.on("data", (chunk: Buffer | string) => {
       const byteLength = Buffer.isBuffer(chunk)

@@ -960,6 +960,17 @@ const dumpViewport = (service: TerminalService, terminalId: string, rows: number
   return lines.join('\n')
 }
 
+/** Never above the ceiling; a little below it, because an output is cut at characters and lines. */
+const assertNearRetentionCeiling = (retained: number | undefined, message: string): void => {
+  assertEqual(
+    retained !== undefined &&
+      retained <= COMMAND_CAPTURE_MAX_UTF8_BYTES &&
+      retained > COMMAND_CAPTURE_MAX_UTF8_BYTES - 1024,
+    true,
+    `${message} should end at the global byte ceiling, not at ${retained}`
+  )
+}
+
 const run = async (): Promise<void> => {
   await runCase('same-terminal command starts reserve before asynchronous preparation', async () => {
     const backend = createUnixBackend()
@@ -2643,6 +2654,61 @@ const run = async (): Promise<void> => {
       }
       service.kill(terminalId)
     }
+  })
+
+  await runCase('a prompt without a reported command start frees the tab, and the next command is tracked', async () => {
+    const terminalId = 'unix-prompt-without-start'
+    const runtimeToken = 'e5555555555555555555555555555555'
+    const backend = createUnixBackend()
+    backend.setCommandProtocol(true, runtimeToken)
+    backend.setCommandShellFamily('unix')
+    const service = createService(backend)
+    await createLocalTerminal(service, terminalId)
+    const prompt = (sequence: number, exitCode = 0) =>
+      backend.emitData(terminalId, `${tokenizedUnixBoundary(runtimeToken, 'precmd', sequence, 'prompt_alone_nonce', { exitCode })}$ `)
+    const isFree = () => service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+    const runToEnd = async (sequence: number) => {
+      const taskId = await service.runCommandNoWait(terminalId, 'true')
+      const nonce = taskId.replace(/-/g, '')
+      backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preexec', sequence, nonce))
+      backend.emitData(terminalId, tokenizedUnixBoundary(runtimeToken, 'preend', sequence, nonce))
+      backend.emitData(terminalId, `${tokenizedUnixBoundary(runtimeToken, 'precmd', sequence, nonce, { exitCode: 0 })}$ `)
+      const { exitCode } = await service.waitForTask(terminalId, taskId)
+      assertEqual(exitCode, 0, `the command with sequence ${sequence} should be tracked`)
+      await settle()
+    }
+    prompt(0)
+
+    // Typed: the shell counted the command, and Ctrl+C came before it could report the start.
+    service.write(terminalId, 'sleep 5\r')
+    service.write(terminalId, '\x03')
+    prompt(1, 130)
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    assertEqual(isFree(), true, 'a typed command that was interrupted at once should free the tab')
+    await runToEnd(2)
+
+    // The same with a command of GyShell.
+    const lostStart = await service.runCommandNoWait(terminalId, 'sleep 5')
+    service.write(terminalId, '\x03')
+    prompt(3, 130)
+    await settle()
+    assertEqual(service.getCommandTask(terminalId, lostStart)?.status === 'running', false, 'its task should end')
+    assertEqual(isFree(), true, 'and free the tab')
+    await runToEnd(4)
+
+    // Ctrl+C before the line was read to its end: the prompt has the old number.
+    const neverRead = await service.runCommandNoWait(terminalId, 'sleep 5')
+    prompt(4)
+    await settle()
+    assertEqual(isFree(), false, 'a prompt from before the line says nothing')
+    service.write(terminalId, '\x03')
+    prompt(4, 130)
+    await settle()
+    assertEqual(service.getCommandTask(terminalId, neverRead)?.status === 'running', false, 'its task should end')
+    assertEqual(isFree(), true, 'and free the tab')
+    await runToEnd(5)
+    service.kill(terminalId)
   })
 
   await runCase('aborting before Unix preexec cannot release a delayed private echo', async () => {
@@ -5848,11 +5914,7 @@ const run = async (): Promise<void> => {
 
     assertEqual(result.capture?.state, 'unknown', 'attribution uncertainty should outrank retention loss')
     assertEqual(result.capture?.reason, 'projection_ambiguous', 'raw attribution reason')
-    assertEqual(
-      result.capture?.retainedUtf8Bytes,
-      COMMAND_CAPTURE_MAX_UTF8_BYTES,
-      'raw retention should stop at the global byte ceiling'
-    )
+    assertNearRetentionCeiling(result.capture?.retainedUtf8Bytes, 'raw retention')
     assertEqual(
       result.capture?.observedUtf8Bytes,
       COMMAND_CAPTURE_MAX_UTF8_BYTES + 1024,
@@ -5860,8 +5922,13 @@ const run = async (): Promise<void> => {
     )
     assertEqual(
       Buffer.byteLength(result.stdoutDelta, 'utf8'),
-      COMMAND_CAPTURE_MAX_UTF8_BYTES,
-      'only the bounded raw prefix should enter the task record'
+      result.capture?.retainedUtf8Bytes,
+      'only the bounded raw output should enter the task record'
+    )
+    assertEqual(
+      /^R+\n\[GyShell kept the beginning and the end of this output: \d+ bytes are missing here, 0 lines and a part of the next\]\nR+$/.test(result.stdoutDelta),
+      true,
+      'both ends of the raw output are kept, with a line for what is missing'
     )
     service.kill(terminalId)
   })
@@ -5902,11 +5969,7 @@ const run = async (): Promise<void> => {
       COMMAND_CAPTURE_MAX_UTF8_BYTES * 2 + 3072,
       'merged observed bytes must include both sources plus both discarded deltas'
     )
-    assertEqual(
-      result.capture?.retainedUtf8Bytes,
-      COMMAND_CAPTURE_MAX_UTF8_BYTES,
-      'the merged transcript must still honor its single global retention ceiling'
-    )
+    assertNearRetentionCeiling(result.capture?.retainedUtf8Bytes, 'the merged transcript')
     assertEqual(
       result.capture?.state,
       'unknown',

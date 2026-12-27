@@ -13,7 +13,7 @@ Frontend implementation must not be placed under `packages/backend`.
 2. Standalone backend process (`apps/gybackend`)
 3. Deprecated TUI runtime (`apps/tui` wrapper + `packages/tui` core)
 4. Mobile-web runtime (`apps/mobile-web` wrapper + `packages/mobile-web` core)
-5. Command-only agent CLI (`apps/cli` wrapper + `packages/cli` core)
+5. Command line client for other agents, `gyll` (`apps/cli` wrapper + `packages/cli` core)
 
 ## Workspace Layout
 
@@ -27,7 +27,7 @@ GyShell/
 │   └── tui/                # deprecated historical CLI wrapper
 ├── packages/
 │   ├── backend/            # core backend runtime (agent/gateway/terminal/services)
-│   ├── cli/                # command parsing, JSON output, websocket RPC client
+│   ├── cli/                # gyll: commands for other agents, its skill, websocket client
 │   ├── electron/           # electron-only implementation (main/gateway/settings/theme)
 │   ├── mobile-web/         # mobile-web UI implementation
 │   ├── tui/                # deprecated historical tui UI implementation
@@ -78,7 +78,8 @@ GyShell/
   - `MobileWebServerService` for serving bundled mobile-web assets
   - `MonitorWindowRegistry` for monitor snapshot fan-out across desktop windows
   - `HistoryMigrationCoordinator` for the startup history upgrade and its progress overlay
-  - `DetachedWindowRegistry` for detached windows: the initial state each one boots (and reloads) from, and the tabs it owns until it closes
+  - `DetachedWindowRegistry` for detached windows: the initial state each one boots (and reloads) from, and the tabs it owns until it closes. The main window reports its tabs too, so that any window can bring up the one that has a tab
+  - `ChatDraftExchange` for unsent messages on their way between windows: the window that gives a chat away leaves its draft, the one that has the chat collects it, so a draft is never in two windows
   - `SleepBlockerService` and `quitShutdown.ts` (bounded quit steps)
   - platform window chrome adapters (`platform/*/windowChrome.ts`)
 - Electron settings/theme migration and stores:
@@ -95,6 +96,11 @@ GyShell/
 - Owns the Monitor overview and full-panel detail view (`components/Monitor/MonitorDetailView.tsx`).
 - Owns Classic and Block terminal presentation over one retained xterm runtime; see [Terminal Views and History](./terminal-views.md) for renderer and persistence contracts.
 - Owns chat links and images: reply links and images are classified by `@gyshell/shared` `chatLinks` and resolved against the chat's terminals when used (`chatFileTarget`). File links open per **Open Files With** (`lib/fileOpenAction.ts`: GyShell's editor at the linked line, or the OS default app); terminal images and web images (per **Web Images in Chat**) are shown from `ChatMediaStore` blobs, with a lightbox to copy or save them.
+- Owns the Tab List (`components/ListPanel/TabList.tsx`) and its search over terminals, open chats, and stored chats. `ChatHistoryStore` holds the stored chats while something shows them, for the Tab List and the history dialog.
+- Terminal, Files and Monitor panels each keep the tab the user chose for them; `LayoutStore` changes it only when that tab is gone. `PanelTabSyncButton` offers a file or monitor panel the server of the terminal panel used last while it shows another one (`components/Layout/panelTabSync.ts` has the rule).
+- `AppStore.openTab` is the one way to bring up a tab, in this window or the one that has it; `showCommandInTerminal` adds the command to land on, which the terminal resolves in the view that is on.
+- Owns the message being written: `ChatDraft` is part of the chat's session record in `ChatStore`, so it survives every change of the layout, goes with the chat, and is taken out when it is sent. `components/Chat/richInputText.ts` reads the text to send as the lines the composer shows.
+- Owns the tool cards of the chat: `components/Chat/commandPresentation.ts` decides what a command's state is called in both chat modes. The intent is what the model says about a command, so an approval shows the command itself first.
 - Owns chat Find: matches are found in the visible text runs of the rendered transcript (`components/Chat/chatFindRanges.ts`), highlighted one by one, and revealed by scrolling only to the match.
 - Owns chat cites: right-clicking selected transcript text (or a link inside it) offers **Cite**, which reads the selection as displayed (`lib/chatCite.ts`: the transcript and each row are marked with where their text comes from) and inserts a cite badge into that panel's composer where its caret last was. A rollback re-edit loads the full message first, so its cites come back whole.
 - Owns terminal cites: text selected in a terminal tab (**Cite**), one command with its output (**Cite Command**), or several (**Cite All Commands**) (`lib/terminalCite.ts`, `components/Terminal/terminalCommandCite.ts`, the Block view's block range). The Classic view offers Cite for its selection (the context menu, Shift+right-click when "right click pastes" is on, and a bar under a finished selection) and Cite Command on a command's gutter mark. In the Block view a block is picked whole: a click opens it, a drag across blocks selects them, and only an open block's output (or the details pane) is text to select; right-clicking offers Cite for selected text, Cite Command for one block, Cite All Commands for the selected blocks. A cite from a terminal goes to the chat composer of this window used last that can take it (`lib/chatComposerTargets.ts`).
@@ -110,9 +116,9 @@ GyShell/
 
 ### `packages/cli`
 
-- Command-only, non-interactive client for agents.
-- Owns deterministic argument validation, JSON envelopes, exit codes, and Node websocket transport.
-- Maps common mobile-web workflows to one-shot commands and keeps a raw RPC escape hatch.
+- `gyll`, a client other agents call from their bash tool: every call is one short process that addresses everything explicitly, prints bounded text (or `--json`), and never prompts. See [gyll](./cli-usage.md).
+- `src/frame/` owns arguments, the endpoint, output and its limits, exit codes, what must not be printed (`privacy.ts`), and the websocket transport; `src/commands/` has one module per group of commands.
+- `skill/` is the skill that teaches agents `gyll`. It is embedded in the binary (`gyll guide`, `gyll skill install`), so the two always match; a change of a command changes its text there as well.
 - Must not depend on Electron, React, Solid, OpenTUI, or backend implementation modules; shared vocabulary such as model roles and effort levels comes from `@gyshell/shared`.
 
 ### `packages/mobile-web`
@@ -148,20 +154,30 @@ Every piece of mutable state has one owning module and one declared lifetime. Ne
 | one terminal runtime or tab | the module in `services/terminal/` that owns the concern, implementing `TerminalStateOwner` (`runtime/terminalStateOwner.ts`) | `TerminalRuntimeRetirement`, through the one `stateOwners` list in `TerminalService` |
 | one running command | `CommandRun` in `terminal/commands/CommandTaskStore.ts` | `endActiveRun` |
 | one agent run | `AgentRunScope` in `services/agent/run/runScope.ts` | one `finally` in `agentRunner.ts` |
+| one wait of a remote client | the request it answers, ended by the `signal` of its connection (`WebSocketGatewayAdapter`) | the client leaving; it never stops the command or the run waited for |
 | one SSH session | a part of `SshSession` (`services/ssh/`) with `release()` | the one release list in `SshSessionShutdown` |
+
+A message that is sent while a run goes on ends that run only after the run has recorded its own message (`IAgentRuntime.pendingRunInput`), so that no message is missing from what the model gets.
 
 The `terminalStateLifetime`, `runScope`, and `SshSessionShutdown` specs fail when an owner is not listed or its state is left behind. State that outlives its tab on purpose, and the modules that release their own state, are declared with a reason at the top of `terminalStateLifetime.extreme.spec.ts`. Files staged on an SSH host are deleted before the connection closes; one that breaks can leave them behind (see [SSH Connections](./ssh-connections.md)).
 
 ### Where the code lives
 
 - `services/terminal/`: `runtime/` (tabs, generations and guards, launch, exit and close), `output/` (buffers, headless screen, flow control, ConPTY alignment), `shell/` (protocol boundaries, input, Windows prompts, Activities), `commands/` (admission, dispatch, tracking, completion, records), `filesystem/`, `persistence/`.
+- What stands unsent at a prompt is read from the screen: the shell integration puts invisible marks (OSC 133, as other terminals do) around the prompt, which adds a suffix to `PS1`/`PROMPT` (`shell/promptMarks.ts`, `output/PromptTracker.ts`). `shell/promptDecision.ts` holds the rule as a table of what was typed and what the screen shows; in doubt text stands there, since a command would run together with it.
+- A command is typed only when the shell has drawn its prompt. The shell integration sets no INT trap: Ctrl+C ends a command of GyShell as it ends one typed by hand (`shell/interrupt.real.extreme.spec.ts` compares the two).
+- A command's transcript keeps 16 MB (`CommandTranscriptCapture`): of more output its beginning and its end, with a line for the gap.
 - `services/agent/`: `agentCore.ts` wires everything; `graph/` (state, routing, one file per node), `run/` (run scope, runner, fenced saves, checkpoint recovery), `tools/`, `compaction/`, `sessions/`.
 - `services/ssh/`: session parts, host keys, connection routes, port forwards, shell bootstraps, the Windows sidecar, SFTP and transfers.
+
+Files are replaced through `pathReplacement.ts`: the new content is written beside the target, takes over its mode and owner, and is put in place by a rename. Nothing is removed before its replacement is there, which also covers a source and a target that turn out to be one file. A new file gets the rights of its source, as with `cp`.
+
+Specs with real shells (`npm run test:real-shells`) run in a home of their own, one at a time, and hold few pseudo-terminals: macOS has 511 for the whole machine (`terminal/testing/realShellGroups.ts`).
 
 ### Adding a gateway operation
 
 1. For GyShell's own windows, add the channel to `packages/electron/src/gateway/ipcContract/`. The handler (in `ipcHandlers/`, or in `packages/electron/src/main` for windows, monitoring, and startup) and the preload method do not compile until they exist.
-2. For remote clients (phone, CLI), add the operation to `services/Gateway/webSocket/` and, when it needs a service, its method to `webSocketBridges.ts`.
+2. For remote clients (phone, CLI), add the operation to `services/Gateway/webSocket/` and, when it needs a service, its method to `webSocketBridges.ts`. What only a client that acts on its own needs (`gyll`: one bounded answer instead of a stream to watch) goes to `remoteControlOperations.ts` and `remoteControlBridge.ts`.
 3. An operation on one surface only, or one the two surfaces do differently, is placed in `packages/electron/src/gateway/surfaces.ts`; an operation on one surface that is not placed does not compile.
 
 ## Runtime Boot Flow (Desktop)

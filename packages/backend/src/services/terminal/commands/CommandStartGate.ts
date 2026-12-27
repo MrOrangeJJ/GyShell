@@ -8,6 +8,8 @@ export interface CommandStartReservation {
   readonly deferredWrites: string[]
   /** Set while this start holds the runtime's prompt files. */
   releasePromptFileIo?: () => void
+  /** Set while a script waits in a file on the host for this start. */
+  discardStagedScript?: () => Promise<void>
   /** Set when the gate is released, for sequences that waited on it. */
   startedTaskId?: string
 }

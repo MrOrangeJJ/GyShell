@@ -1,13 +1,13 @@
 import { makeObservable, observable, action } from 'mobx'
 import { v4 as uuidv4 } from 'uuid'
-import type { InputImageAttachment } from '../lib/userInput'
+import type { UnsentImage } from '../lib/userInput'
 
 export type QueueState = 'editing' | 'running'
 
 export interface QueueItem {
   id: string
   content: string
-  images?: InputImageAttachment[]
+  images?: UnsentImage[]
   createdAt: number
 }
 
@@ -94,7 +94,7 @@ export class ChatQueueStore {
     return this.queuesBySession[sessionId] || []
   }
 
-  addItem(sessionId: string, content: string, images?: InputImageAttachment[]): QueueItem {
+  addItem(sessionId: string, content: string, images?: UnsentImage[]): QueueItem {
     const item: QueueItem = {
       id: uuidv4(),
       content,
@@ -108,7 +108,9 @@ export class ChatQueueStore {
               ...(image.sha256 ? { sha256: image.sha256 } : {}),
               ...(image.previewDataUrl ? { previewDataUrl: image.previewDataUrl } : {}),
               ...(image.status ? { status: image.status } : {}),
-              ...((image as any).localFile instanceof File ? { localFile: (image as any).localFile } : {})
+              ...(image.localFile instanceof File ? { localFile: image.localFile } : {}),
+              // the content as it is sent, for a message taken back from the queue
+              ...(image.bytes ? { bytes: image.bytes } : {})
             }))
           }
         : {}),

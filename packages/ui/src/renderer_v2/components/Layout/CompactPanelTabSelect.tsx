@@ -3,7 +3,15 @@ import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { X } from "lucide-react";
 import type { PanelKind } from "../../layout";
+import { useListCursor } from "../../lib/listCursor";
 import { resolveFloatingMenuPlacement } from "../../lib/menuPlacement";
+import {
+  foldSearchText,
+  highlightWords,
+  matchesEveryWord,
+  parseSearchWords,
+} from "../../lib/wordSearch";
+import { MarkedText, SearchField } from "../Common/SearchField";
 import {
   buildCompactPanelTabMeasureSignature,
   resolveCompactPanelTabMenuScrollbarCompensation,
@@ -13,6 +21,10 @@ import "./compactPanelTabSelect.scss";
 export interface CompactPanelTabOption {
   value: string;
   label: string;
+  /** The whole title, when the label cuts it short: the menu has room for it. */
+  fullLabel?: string;
+  /** Also found by the filter, and shown when only it says why (where a remote tab connects to). */
+  detail?: string;
   measureKey?: string;
   leading?: React.ReactNode;
   leadingMeasureKey?: string;
@@ -35,7 +47,23 @@ interface CompactPanelTabSelectProps {
   trailingMeasureKey?: string;
   actions?: React.ReactNode;
   disabled?: boolean;
+  labels: {
+    filterTabs: string;
+    clear: string;
+    noResults: (query: string) => string;
+    stackedTabs: (count: number) => string;
+  };
 }
+
+/** From this many tabs on, reading through the menu takes longer than typing part of a name. */
+const FILTER_FROM_TABS = 8;
+/** Room for a filter, and for titles the panel's header has to cut short. */
+const WIDE_MENU_PX = 300;
+/** Letters a row of the wide menu has room for, beside its icon, state and close button. */
+const WIDE_MENU_COLUMNS = 34;
+
+const fullLabelOf = (option: CompactPanelTabOption): string =>
+  option.fullLabel ?? option.label;
 
 export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
   panelId,
@@ -50,6 +78,7 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
   trailingMeasureKey,
   actions,
   disabled,
+  labels,
 }) => {
   const STACK_TOGGLE_WIDTH_PX = 24;
   const resolvedValue =
@@ -99,9 +128,25 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
   const shellWrapRef = React.useRef<HTMLDivElement | null>(null);
   const shellRef = React.useRef<HTMLDivElement | null>(null);
   const menuRef = React.useRef<HTMLDivElement | null>(null);
+  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const filterRef = React.useRef<HTMLInputElement>(null);
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   const lastDragStartedAtRef = React.useRef(0);
   const pendingMenuMeasureFrameRef = React.useRef<number | null>(null);
+
+  const [query, setQuery] = React.useState("");
+  const listId = React.useId();
+  // decided when the menu opens: tabs that are closed meanwhile do not take the field, and the keyboard in it, away
+  const [hasFilter, setHasFilter] = React.useState(false);
+  const isWideMenu = hasFilter || options.some((option) => option.fullLabel);
+  const words = parseSearchWords(query);
+  const shownOptions = options.filter((option) =>
+    matchesEveryWord(foldSearchText(fullLabelOf(option), option.detail), words),
+  );
+  const cursor = useListCursor(
+    shownOptions.map((option) => option.value),
+    words.join(" "),
+  );
 
   const cancelPendingMenuMeasurement = React.useCallback(() => {
     if (pendingMenuMeasureFrameRef.current === null) return;
@@ -117,7 +162,7 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
     const rect = anchor.getBoundingClientRect();
     const measured = menu.getBoundingClientRect();
     const desiredWidth = Math.max(
-      0,
+      isWideMenu ? WIDE_MENU_PX : 0,
       Math.ceil(rect.width) + menuScrollbarCompensationPx,
     );
     const placement = resolveFloatingMenuPlacement({
@@ -161,20 +206,19 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
         maxHeight: placement.maxHeight,
       };
     });
-  }, [menuScrollbarCompensationPx]);
+  }, [isWideMenu, menuScrollbarCompensationPx]);
 
   const recomputeMenuScrollbarCompensation = React.useCallback(() => {
-    const menu = menuRef.current;
-    if (!menu) return;
+    const list = listRef.current;
+    if (!list) return;
 
-    const menuStyles = window.getComputedStyle(menu);
     const nextCompensation = resolveCompactPanelTabMenuScrollbarCompensation({
-      clientWidth: menu.clientWidth,
-      offsetWidth: menu.offsetWidth,
-      clientHeight: menu.clientHeight,
-      scrollHeight: menu.scrollHeight,
-      borderLeftWidth: parseFloat(menuStyles.borderLeftWidth || "0"),
-      borderRightWidth: parseFloat(menuStyles.borderRightWidth || "0"),
+      clientWidth: list.clientWidth,
+      offsetWidth: list.offsetWidth,
+      clientHeight: list.clientHeight,
+      scrollHeight: list.scrollHeight,
+      borderLeftWidth: 0,
+      borderRightWidth: 0,
     });
 
     setMenuScrollbarCompensationPx((current) =>
@@ -195,6 +239,14 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
     scheduleMenuScrollbarCompensation();
   }, [recomputeMenuPlacement, scheduleMenuScrollbarCompensation]);
 
+  /** Closes the menu; its trigger takes the keyboard, which the menu had. */
+  const closeMenu = React.useCallback(() => {
+    if (menuRef.current?.contains(document.activeElement)) {
+      shellRef.current?.focus({ preventScroll: true });
+    }
+    setOpen(false);
+  }, []);
+
   React.useEffect(() => {
     if (!open) return;
 
@@ -205,24 +257,16 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
       setOpen(false);
     };
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-
     const handleReflow = () => {
       recomputeOpenMenuLayout();
     };
 
     window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("resize", handleReflow);
     window.addEventListener("scroll", handleReflow, true);
     recomputeOpenMenuLayout();
     return () => {
       window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("resize", handleReflow);
       window.removeEventListener("scroll", handleReflow, true);
     };
@@ -233,8 +277,30 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
     recomputeOpenMenuLayout();
   }, [open, recomputeOpenMenuLayout]);
 
+  // The open menu has the keyboard, with the cursor on the tab that is shown.
+  const isPlaced = menuPlacementStyle !== undefined;
+  React.useEffect(() => {
+    if (!open || !isPlaced) return;
+    (filterRef.current ?? listRef.current)?.focus({ preventScroll: true });
+  }, [isPlaced, open]);
+  React.useLayoutEffect(() => {
+    listRef.current
+      ?.querySelector(".is-cursor")
+      ?.scrollIntoView({ block: "nearest" });
+  }, [cursor.cursor?.key, isPlaced]);
+
+  // one tab left: nothing to choose from
+  const isMenuDue = open && options.length > 1;
+  React.useEffect(() => {
+    if (open && !isMenuDue) {
+      setOpen(false);
+      shellRef.current?.focus({ preventScroll: true });
+    }
+  }, [isMenuDue, open]);
+
   React.useEffect(() => {
     if (open) return;
+    setQuery("");
     cancelPendingMenuMeasurement();
     setMenuScrollbarCompensationPx(0);
     setMenuPlacementStyle(undefined);
@@ -291,8 +357,34 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
     if (Date.now() - lastDragStartedAtRef.current < 180) {
       return;
     }
-    setOpen((current) => !current);
-  }, [disabled, options.length]);
+    if (open) {
+      closeMenu();
+      return;
+    }
+    cursor.set(resolvedValue);
+    setHasFilter(options.length >= FILTER_FROM_TABS);
+    setOpen(true);
+  }, [closeMenu, cursor, disabled, open, options.length, resolvedValue]);
+
+  const chooseOption = (next: string) => {
+    closeMenu();
+    // may give the tab the keyboard
+    onChange(next);
+  };
+
+  const handleMenuKeyDown = (event: React.KeyboardEvent) => {
+    // the menu's keys are the menu's: React hands them on to the panel it is rendered from
+    event.stopPropagation();
+    if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+    const cursorKey = cursor.cursor?.key;
+    if (event.key === "ArrowDown") cursor.move(1);
+    else if (event.key === "ArrowUp") cursor.move(-1);
+    else if (event.key === "Enter" && cursorKey) chooseOption(cursorKey);
+    else if (event.key === "Escape" && query) setQuery("");
+    else if (event.key === "Escape" || event.key === "Tab") closeMenu();
+    else return;
+    event.preventDefault();
+  };
 
   const shellWrapStyle = React.useMemo<React.CSSProperties | undefined>(() => {
     if (!shellWidthPx || shellWidthPx <= 0) return undefined;
@@ -345,8 +437,8 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
         tabIndex={disabled ? -1 : 0}
         aria-haspopup={options.length > 1 ? "listbox" : undefined}
         aria-expanded={options.length > 1 ? open : undefined}
-        aria-label={`${options.length} stacked tabs`}
-        title={`${options.length} stacked tabs`}
+        aria-label={labels.stackedTabs(options.length)}
+        title={labels.stackedTabs(options.length)}
         onClick={toggleMenu}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
@@ -436,95 +528,168 @@ export const CompactPanelTabSelect: React.FC<CompactPanelTabSelectProps> = ({
             </div>
           ) : null}
         </div>
-        {open && options.length > 1
+        {isMenuDue
           ? createPortal(
               <div
                 ref={menuRef}
                 className="gyshell-compact-tab-menu"
                 data-layout-tab-kind={panelKind}
-                role="listbox"
                 style={menuStyle}
+                onBlur={(event) => {
+                  const next = event.relatedTarget as Node | null;
+                  if (
+                    next &&
+                    !event.currentTarget.contains(next) &&
+                    !rootRef.current?.contains(next)
+                  ) {
+                    setOpen(false);
+                  }
+                }}
+                onKeyDown={handleMenuKeyDown}
               >
-                {options.map((option, index) => {
-                  const isActive = option.value === resolvedValue;
-                  return (
-                    <div
-                      key={option.value}
-                      className={clsx("gyshell-compact-tab-option", {
-                        "is-active": isActive,
-                        "is-closable": !!option.onClose,
-                        "has-trailing-actions": hasTrailingActionRail,
-                      })}
-                      data-layout-tab-menu-item="true"
-                      role="option"
-                      aria-selected={isActive}
-                      tabIndex={0}
-                      draggable
-                      data-layout-tab-draggable="true"
-                      data-layout-tab-id={option.value}
-                      data-layout-tab-kind={panelKind}
-                      data-layout-tab-panel-id={panelId}
-                      data-layout-tab-index={String(index)}
-                      onClick={() => {
-                        if (Date.now() - lastDragStartedAtRef.current < 180) {
-                          return;
+                {hasFilter ? (
+                  <div className="gyshell-compact-tab-filter">
+                    <SearchField
+                      inputRef={filterRef}
+                      value={query}
+                      onChange={setQuery}
+                      label={labels.filterTabs}
+                      clearLabel={labels.clear}
+                      list={{
+                        id: listId,
+                        expanded: true,
+                        activeOptionId: cursor.cursor
+                          ? `${listId}-${cursor.cursor.index}`
+                          : undefined,
+                      }}
+                    />
+                  </div>
+                ) : null}
+                <div
+                  ref={listRef}
+                  id={listId}
+                  className="gyshell-compact-tab-list"
+                  role="listbox"
+                  aria-label={labels.stackedTabs(options.length)}
+                  tabIndex={-1}
+                  aria-activedescendant={
+                    !hasFilter && cursor.cursor
+                      ? `${listId}-${cursor.cursor.index}`
+                      : undefined
+                  }
+                >
+                  {shownOptions.map((option, index) => {
+                    const isActive = option.value === resolvedValue;
+                    const isCursor = cursor.cursor?.index === index;
+                    const label = fullLabelOf(option);
+                    const foundByDetail =
+                      !!option.detail &&
+                      !matchesEveryWord(foldSearchText(label), words);
+                    return (
+                      <div
+                        key={option.value}
+                        id={`${listId}-${index}`}
+                        className={clsx("gyshell-compact-tab-option", {
+                          "is-active": isActive,
+                          "is-cursor": isCursor,
+                          "is-closable": !!option.onClose,
+                          "has-trailing-actions": hasTrailingActionRail,
+                        })}
+                        title={label}
+                        data-layout-tab-menu-item="true"
+                        role="option"
+                        aria-label={
+                          foundByDetail ? `${label}, ${option.detail}` : label
                         }
-                        onChange(option.value);
-                        setOpen(false);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          onChange(option.value);
-                          setOpen(false);
-                        }
-                      }}
-                      onDragStart={() => {
-                        lastDragStartedAtRef.current = Date.now();
-                      }}
-                    >
-                      <div className="gyshell-compact-tab-option-main">
-                        {option.leading ? (
-                          <span className="gyshell-compact-tab-option-leading">
-                            {option.leading}
+                        aria-selected={isCursor}
+                        aria-current={isActive ? "true" : undefined}
+                        draggable
+                        data-layout-tab-draggable="true"
+                        data-layout-tab-id={option.value}
+                        data-layout-tab-kind={panelKind}
+                        data-layout-tab-panel-id={panelId}
+                        data-layout-tab-index={String(options.indexOf(option))}
+                        onClick={() => {
+                          if (
+                            Date.now() - lastDragStartedAtRef.current <
+                            180
+                          ) {
+                            return;
+                          }
+                          chooseOption(option.value);
+                        }}
+                        onDragStart={() => {
+                          lastDragStartedAtRef.current = Date.now();
+                        }}
+                      >
+                        <div className="gyshell-compact-tab-option-main">
+                          {option.leading ? (
+                            <span className="gyshell-compact-tab-option-leading">
+                              {option.leading}
+                            </span>
+                          ) : null}
+                          <span className="gyshell-compact-tab-option-label">
+                            <MarkedText
+                              segments={highlightWords(
+                                label,
+                                words,
+                                WIDE_MENU_COLUMNS,
+                              )}
+                            />
+                            {foundByDetail ? (
+                              <span className="gyshell-compact-tab-option-detail">
+                                <MarkedText
+                                  segments={highlightWords(
+                                    option.detail ?? "",
+                                    words,
+                                    Math.max(
+                                      12,
+                                      WIDE_MENU_COLUMNS - label.length - 2,
+                                    ),
+                                  )}
+                                />
+                              </span>
+                            ) : null}
                           </span>
-                        ) : null}
-                        <span className="gyshell-compact-tab-option-label">
-                          {option.label}
-                        </span>
-                        {option.trailing ? (
-                          <span className="gyshell-compact-tab-option-trailing">
-                            {option.trailing}
-                          </span>
+                          {option.trailing ? (
+                            <span className="gyshell-compact-tab-option-trailing">
+                              {option.trailing}
+                            </span>
+                          ) : null}
+                        </div>
+                        {hasTrailingActionRail ? (
+                          <div className="gyshell-compact-tab-option-actions-rail">
+                            {option.onClose ? (
+                              // a pointer's way to close, as in the Tab List: an option has no controls inside
+                              <span
+                                className="gyshell-compact-tab-option-close"
+                                title={option.closeTitle}
+                                aria-hidden="true"
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  option.onClose?.();
+                                }}
+                              >
+                                <X size={12} strokeWidth={2.2} />
+                              </span>
+                            ) : (
+                              <span
+                                className="gyshell-compact-tab-action-rail-placeholder"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </div>
                         ) : null}
                       </div>
-                      {hasTrailingActionRail ? (
-                        <div className="gyshell-compact-tab-option-actions-rail">
-                          {option.onClose ? (
-                            <button
-                              type="button"
-                              className="gyshell-compact-tab-option-close"
-                              title={option.closeTitle}
-                              aria-label={option.closeTitle}
-                              draggable={false}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                option.onClose?.();
-                              }}
-                            >
-                              <X size={12} strokeWidth={2.2} />
-                            </button>
-                          ) : (
-                            <span
-                              className="gyshell-compact-tab-action-rail-placeholder"
-                              aria-hidden="true"
-                            />
-                          )}
-                        </div>
-                      ) : null}
+                    );
+                  })}
+                  {shownOptions.length === 0 ? (
+                    <div className="gyshell-compact-tab-empty" role="status">
+                      {labels.noResults(query.trim())}
                     </div>
-                  );
-                })}
+                  ) : null}
+                </div>
               </div>,
               document.body,
             )

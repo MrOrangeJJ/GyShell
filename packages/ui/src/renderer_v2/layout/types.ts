@@ -80,3 +80,6 @@ export interface TabDragPayload {
   kind: PanelKind
   sourcePanelId: string
 }
+
+/** One tab, wherever it is. */
+export type TabRef = Pick<TabDragPayload, 'kind' | 'tabId'>

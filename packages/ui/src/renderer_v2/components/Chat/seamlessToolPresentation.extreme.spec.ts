@@ -3,12 +3,15 @@ import type { CommandOutputContractV1 } from '@gyshell/shared'
 import {
   SEAMLESS_DETAIL_PREVIEW_LIMIT,
   buildSeamlessStepPresentation,
-  getCommandOutputUiPresentation,
   getSeamlessDiffLineTone,
-  getSeamlessGroupTone,
   isSeamlessGroupRunning,
   sliceFromStartAtUnicodeBoundary,
+  summarizeSeamlessGroup,
+  type SeamlessStepPresentation,
 } from './seamlessToolPresentation'
+import { getCommandPresentation } from './commandPresentation'
+import { en } from '../../translations/en'
+import { zh } from '../../translations/zh'
 
 const assertEqual = <T>(actual: T, expected: T, message: string): void => {
   if (actual !== expected) {
@@ -35,6 +38,11 @@ const createMessage = (
     ? { streaming: overrides.streaming }
     : {}),
 })
+
+const labels = en.chat.toolCalls
+
+const present = (message: ChatMessage): SeamlessStepPresentation =>
+  buildSeamlessStepPresentation(message, labels)
 
 const runCase = (name: string, fn: () => void): void => {
   fn()
@@ -92,7 +100,7 @@ runCase('Unicode-safe prefix slicing never cuts an emoji surrogate pair', () => 
 runCase(
   'skill activities expose the skill name and rich result details',
   () => {
-    const presentation = buildSeamlessStepPresentation(
+    const presentation = present(
       createMessage({
         type: 'sub_tool',
         metadata: {
@@ -111,7 +119,7 @@ runCase(
     )
     assertEqual(
       presentation.details[0]?.label,
-      'Result',
+      'result',
       'expanded Skill activity should expose its loaded result',
     )
     assertCondition(
@@ -122,7 +130,7 @@ runCase(
 )
 
 runCase('tool calls format JSON input and keep result details separate', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'tool_call',
       content: '{"query":"seamless mode","limit":5}',
@@ -151,7 +159,7 @@ runCase('tool calls format JSON input and keep result details separate', () => {
 })
 
 runCase('tool failures receive an error tone without false positives', () => {
-  const failed = buildSeamlessStepPresentation(
+  const failed = present(
     createMessage({
       type: 'tool_call',
       content: '{}',
@@ -161,7 +169,7 @@ runCase('tool failures receive an error tone without false positives', () => {
       },
     }),
   )
-  const successful = buildSeamlessStepPresentation(
+  const successful = present(
     createMessage({
       type: 'tool_call',
       content: '{}',
@@ -185,7 +193,7 @@ runCase('tool failures receive an error tone without false positives', () => {
 })
 
 runCase('structured tool failures receive an error tone', () => {
-  const statusFailure = buildSeamlessStepPresentation(
+  const statusFailure = present(
     createMessage({
       type: 'tool_call',
       metadata: {
@@ -194,7 +202,7 @@ runCase('structured tool failures receive an error tone', () => {
       },
     }),
   )
-  const booleanFailure = buildSeamlessStepPresentation(
+  const booleanFailure = present(
     createMessage({
       type: 'tool_call',
       metadata: {
@@ -203,7 +211,7 @@ runCase('structured tool failures receive an error tone', () => {
       },
     }),
   )
-  const success = buildSeamlessStepPresentation(
+  const success = present(
     createMessage({
       type: 'tool_call',
       metadata: {
@@ -227,7 +235,7 @@ runCase('structured tool failures receive an error tone', () => {
 })
 
 runCase('explicit tool error levels handle unstructured exception messages', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'tool_call',
       metadata: {
@@ -246,7 +254,7 @@ runCase('explicit tool error levels handle unstructured exception messages', () 
 })
 
 runCase('sub-tool failure output overrides a legacy info level', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'sub_tool',
       metadata: {
@@ -267,7 +275,7 @@ runCase('sub-tool failure output overrides a legacy info level', () => {
 runCase(
   'commands expose execution state and output without repeating input',
   () => {
-    const presentation = buildSeamlessStepPresentation(
+    const presentation = present(
       createMessage({
         type: 'command',
         content: 'npm run typecheck:web',
@@ -286,8 +294,13 @@ runCase(
     )
     assertEqual(
       presentation.meta,
+      undefined,
+      'a command that finished normally needs no words in its closed row',
+    )
+    assertEqual(
+      presentation.result,
       'Exit 0',
-      'exit status should remain visible',
+      'its exit code is in the opened row',
     )
     assertEqual(
       presentation.details[0]?.content,
@@ -298,7 +311,7 @@ runCase(
 )
 
 runCase('typed command metadata keeps all three output axes distinct', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'generate-report',
@@ -317,8 +330,8 @@ runCase('typed command metadata keeps all three output axes distinct', () => {
   )
 
   assertEqual(
-    presentation.meta,
-    'Exit 0 · Capture complete · Result: captured-output excerpt',
+    presentation.result,
+    'Exit 0 · Capture complete · Excerpt of the captured output',
     'a response excerpt must not be described as incomplete capture',
   )
   assertEqual(
@@ -329,7 +342,7 @@ runCase('typed command metadata keeps all three output axes distinct', () => {
 })
 
 runCase('incomplete capture remains a warning even when all retained output is shown', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'very-chatty-command',
@@ -350,9 +363,14 @@ runCase('incomplete capture remains a warning even when all retained output is s
   )
 
   assertEqual(
-    presentation.meta,
-    'Exit 0 · Capture incomplete (retention limit); retained 16000000/20000000 UTF-8 bytes; terminal controls observed · Result: all captured output',
+    presentation.result,
+    'Exit 0 · Capture incomplete (retention limit; retained 16000000/20000000 UTF-8 bytes; terminal controls observed) · All captured output',
     'capture loss and presentation completeness should remain separate facts',
+  )
+  assertEqual(
+    presentation.meta,
+    'Output incomplete',
+    'lost output is said in the closed row too',
   )
   assertEqual(
     presentation.tone,
@@ -362,7 +380,7 @@ runCase('incomplete capture remains a warning even when all retained output is s
 })
 
 runCase('running commands distinguish capture progress from an empty presentation', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'long-running-command',
@@ -390,9 +408,10 @@ runCase('running commands distinguish capture progress from an empty presentatio
     }),
   )
 
+  assertEqual(presentation.meta, 'Running', 'the closed row says it runs')
   assertEqual(
-    presentation.meta,
-    'Running · Capture in progress · Result: none yet',
+    presentation.result,
+    'Running · Capture in progress · No output yet',
     'running state should not imply that capture or presentation is complete',
   )
 })
@@ -422,8 +441,8 @@ runCase('typed nowait execution keeps its seamless group running after streaming
     'typed background execution must outrank the transport streaming flag',
   )
   assertEqual(
-    getCommandOutputUiPresentation(running)?.isDone,
-    false,
+    getCommandPresentation(running).isRunning,
+    true,
     'the standalone desktop command banner must not render a running nowait command as completed',
   )
   assertEqual(
@@ -450,7 +469,7 @@ runCase('typed nowait execution keeps its seamless group running after streaming
 })
 
 runCase('read_command_output tool calls expose the same typed recovery state', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'tool_call',
       content: '{"history_command_match_id":"command-1"}',
@@ -470,8 +489,8 @@ runCase('read_command_output tool calls expose the same typed recovery state', (
   )
 
   assertEqual(
-    presentation.meta,
-    'Exit 0 · Capture complete · Result: captured-output excerpt',
+    presentation.result,
+    'Exit 0 · Capture complete · Excerpt of the captured output',
     'paging tool results should preserve command-output semantics in history',
   )
   assertEqual(
@@ -483,7 +502,7 @@ runCase('read_command_output tool calls expose the same typed recovery state', (
 
 runCase('typed command details hide the model-facing result envelope', () => {
   const contract = createCommandOutputContract()
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'tool_call',
       content: '{"history_command_match_id":"command-1"}',
@@ -511,7 +530,7 @@ runCase('typed command details hide the model-facing result envelope', () => {
 
 runCase('expanded details preserve whitespace-sensitive output', () => {
   const output = '  aligned\n'
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'printf output',
@@ -528,7 +547,7 @@ runCase('expanded details preserve whitespace-sensitive output', () => {
 
 runCase('multiline commands retain their exact expanded input', () => {
   const rawCommand = "cat <<'EOF'\nfirst  value\nEOF"
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: rawCommand,
@@ -537,7 +556,7 @@ runCase('multiline commands retain their exact expanded input', () => {
 
   assertEqual(
     presentation.details[0]?.label,
-    'Command',
+    'command',
     'non-compact command input should receive a dedicated detail section',
   )
   assertEqual(
@@ -549,7 +568,7 @@ runCase('multiline commands retain their exact expanded input', () => {
 
 runCase('long one-line commands remain expandable after truncation', () => {
   const rawCommand = `echo ${'x'.repeat(180)}`
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: rawCommand,
@@ -569,7 +588,7 @@ runCase('long one-line commands remain expandable after truncation', () => {
 })
 
 runCase('background commands keep their async sentinel out of error state', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'npm run build',
@@ -580,7 +599,11 @@ runCase('background commands keep their async sentinel out of error state', () =
     }),
   )
 
-  assertEqual(presentation.meta, 'Async', 'nowait commands should read Async')
+  assertEqual(
+    presentation.meta,
+    'Running in background',
+    'a nowait command says that it goes on',
+  )
   assertEqual(
     presentation.tone,
     'neutral',
@@ -589,7 +612,7 @@ runCase('background commands keep their async sentinel out of error state', () =
 })
 
 runCase('async commands still surface real startup failures', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'blocked-command',
@@ -602,8 +625,8 @@ runCase('async commands still surface real startup failures', () => {
 
   assertEqual(
     presentation.meta,
-    'Exit -1',
-    'a real async startup failure should show its exit code',
+    'Failed',
+    'a command that never ran has no exit code to show',
   )
   assertEqual(
     presentation.tone,
@@ -613,7 +636,7 @@ runCase('async commands still surface real startup failures', () => {
 })
 
 runCase('file edits expose diff counts and the actual diff preview', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'file_edit',
       metadata: {
@@ -634,7 +657,7 @@ runCase('file edits expose diff counts and the actual diff preview', () => {
 
 runCase('long pathless file-edit errors remain expandable', () => {
   const error = `Failure: ${'x'.repeat(160)}`
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'file_edit',
       content: error,
@@ -650,7 +673,7 @@ runCase('long pathless file-edit errors remain expandable', () => {
 })
 
 runCase('diff content beginning with repeated signs is not a file header', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'file_edit',
       metadata: {
@@ -689,7 +712,7 @@ runCase('diff content beginning with repeated signs is not a file header', () =>
 })
 
 runCase('case-sensitive tool results are not deduplicated', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'tool_call',
       content: 'HELLO',
@@ -713,7 +736,7 @@ runCase('case-sensitive tool results are not deduplicated', () => {
 })
 
 runCase('large outputs are bounded and clearly marked as previews', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'sub_tool',
       metadata: {
@@ -738,7 +761,7 @@ runCase('large outputs are bounded and clearly marked as previews', () => {
 runCase('large Unicode previews preserve both ends without broken surrogate pairs', () => {
   const tail = 'TAIL-SENTINEL-😀'
   const output = `a${'😀'.repeat(7_000)}${tail}`
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'command',
       content: 'unicode-output',
@@ -763,7 +786,7 @@ runCase('large Unicode previews preserve both ends without broken surrogate pair
 })
 
 runCase('large tool inputs are bounded before JSON formatting work', () => {
-  const presentation = buildSeamlessStepPresentation(
+  const presentation = present(
     createMessage({
       type: 'tool_call',
       content: JSON.stringify({ payload: 'x'.repeat(50_000) }),
@@ -786,7 +809,7 @@ runCase('primitive JSON values remain visible in collapsed summaries', () => {
     ['null', 'null'],
   ]
   primitiveCases.forEach(([content, expected]) => {
-    const presentation = buildSeamlessStepPresentation(
+    const presentation = present(
       createMessage({
         type: 'tool_call',
         content,
@@ -802,34 +825,83 @@ runCase('primitive JSON values remain visible in collapsed summaries', () => {
 })
 
 runCase('group tone preserves earlier failures and warnings', () => {
-  const neutral = buildSeamlessStepPresentation(
-    createMessage({ type: 'sub_tool', content: 'Done' }),
-  )
-  const warning = buildSeamlessStepPresentation(
-    createMessage({
-      type: 'sub_tool',
-      content: 'Warning',
-      metadata: { subToolLevel: 'warning' },
-    }),
-  )
-  const error = buildSeamlessStepPresentation(
-    createMessage({
-      type: 'command',
-      content: 'false',
-      metadata: { exitCode: 1 },
-    }),
-  )
+  const neutral = createMessage({ type: 'sub_tool', content: 'Done' })
+  const warning = createMessage({
+    type: 'sub_tool',
+    content: 'Warning',
+    metadata: { subToolLevel: 'warning' },
+  })
+  const error = createMessage({
+    type: 'command',
+    content: 'false',
+    metadata: { exitCode: 1 },
+  })
 
+  const failed = summarizeSeamlessGroup([error, warning, error, neutral])
   assertEqual(
-    getSeamlessGroupTone([error, neutral]),
+    failed.tone,
     'error',
     'a later success must not hide an earlier failure',
   )
+  assertEqual(failed.failedCount, 2, 'the group says how many steps failed')
   assertEqual(
-    getSeamlessGroupTone([warning, neutral]),
+    summarizeSeamlessGroup([warning, neutral]).tone,
     'warning',
     'a later neutral step must not hide an earlier warning',
   )
+})
+
+runCase('a command shows its intent, and the command one click away', () => {
+  const message = createMessage({
+    type: 'command',
+    content: 'rm -rf ./dist',
+    metadata: { intent: 'Remove the old build', tabName: 'Local', exitCode: 0 },
+  })
+  const step = present(message)
+
+  assertEqual(step.summary, 'Remove the old build', 'the row is the intent alone')
+  assertEqual(
+    step.fullSummary,
+    'Remove the old build · $ rm -rf ./dist · on Local',
+    'the tooltip has the command and its tab',
+  )
+  assertEqual(
+    step.details[0]?.content,
+    'rm -rf ./dist',
+    'a short command is a detail too: the intent does not replace it',
+  )
+  assertEqual(
+    present({
+      ...message,
+      metadata: { ...message.metadata, intent: 'rm -rf ./dist' },
+    }).details.length,
+    1,
+    'an intent that repeats the command does not hide it',
+  )
+  assertEqual(
+    present({
+      ...message,
+      metadata: { ...message.metadata, output: 'rm -rf ./dist' },
+    }).details.length,
+    2,
+    'output that equals the command is shown when the row shows the intent',
+  )
+})
+
+runCase('steps are written in the language of the app', () => {
+  const failed = buildSeamlessStepPresentation(
+    createMessage({ type: 'command', content: 'false', metadata: { exitCode: 2 } }),
+    zh.chat.toolCalls,
+  )
+  assertEqual(failed.meta, '退出码 2', 'the state is translated')
+  const edited = buildSeamlessStepPresentation(
+    createMessage({
+      type: 'file_edit',
+      metadata: { action: 'created', filePath: '/a.ts' },
+    }),
+    zh.chat.toolCalls,
+  )
+  assertEqual(edited.summary, '已创建 · /a.ts', 'file actions are translated')
 })
 
 console.log('All seamless tool presentation extreme tests passed.')

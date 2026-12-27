@@ -1,7 +1,11 @@
 import path from 'node:path'
 import {
   FileCommandPolicyStore,
+  type CommandApprovalOutcome,
+  type CommandApprovalRequest,
+  type FeedbackWaiter,
   type CommandPolicyMode,
+  type CommandRuleMatch,
   type CommandPolicyLists,
   type CommandPolicyListName,
 } from '../../command-policy/FileCommandPolicyStore'
@@ -24,9 +28,7 @@ export class NodeCommandPolicyService {
     })
   }
 
-  setFeedbackWaiter(
-    waiter: (messageId: string, timeoutMs?: number) => Promise<any | null>,
-  ): void {
+  setFeedbackWaiter(waiter: FeedbackWaiter): void {
     this.store.setFeedbackWaiter(waiter)
   }
 
@@ -56,6 +58,10 @@ export class NodeCommandPolicyService {
     return this.store.setLists(lists)
   }
 
+  matchRules(command: string): Promise<CommandRuleMatch> {
+    return this.store.matchRules(command)
+  }
+
   async evaluate(
     command: string,
     mode: CommandPolicyMode,
@@ -63,14 +69,9 @@ export class NodeCommandPolicyService {
     return this.store.evaluate(command, mode)
   }
 
-  async requestApproval(params: {
-    sessionId: string
-    messageId: string
-    command: string
-    toolName: string
-    sendEvent: (sessionId: string, event: any) => void
-    signal?: AbortSignal
-  }): Promise<boolean> {
+  async requestApproval(
+    params: CommandApprovalRequest,
+  ): Promise<CommandApprovalOutcome> {
     return this.store.requestApproval(params)
   }
 }

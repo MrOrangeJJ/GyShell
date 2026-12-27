@@ -1,3 +1,4 @@
+import { LinePattern } from "../../terminal/commands/LinePattern";
 import { readOpaqueNonBlankWellFormedString } from "@gyshell/shared";
 import type { CommandPolicyListName } from "../../CommandPolicy/CommandPolicyService";
 import { badRequest } from "./rpcErrors";
@@ -117,6 +118,33 @@ export function readOptionalBoolean(
     throw badRequest(`${name} must be boolean when provided.`);
   }
   return value;
+}
+
+export function readOptionalInteger(
+  params: RpcParams,
+  name: string,
+  min: number,
+  max: number,
+): number | undefined {
+  return params[name] === undefined
+    ? undefined
+    : readInteger(params, name, min, max);
+}
+
+/** A regular expression as JavaScript writes them, without the slashes. */
+export function readOptionalPattern(
+  params: RpcParams,
+  name: string,
+): LinePattern | undefined {
+  const source = readOptionalString(params, name);
+  if (source === undefined) return undefined;
+  try {
+    return new LinePattern(source);
+  } catch (error) {
+    throw badRequest(
+      `${name} is no valid regular expression: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 /** The one optional reader that takes null for a parameter left out. */

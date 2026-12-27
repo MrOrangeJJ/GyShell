@@ -63,6 +63,10 @@ export type WindowingTabKind = "chat" | "terminal" | "filesystem" | "monitor";
 export interface WindowingTabTarget {
   kind: WindowingTabKind;
   tabId: string;
+  /** `false`: the tab is shown without giving it the keyboard. */
+  focus?: boolean;
+  /** A command to show in the terminal tab: its Activity, or the tool call that ran it. */
+  command?: { activityId?: string; messageId?: string };
 }
 
 export type WindowingTabOwnership = Partial<Record<WindowingTabKind, string[]>>;
@@ -100,6 +104,24 @@ export interface HistoryMigrationIpcEvents {
   "historyMigration:state": HistoryMigrationState;
 }
 
+/** Why a message being written is still there, or not all there. */
+export type ChatDraftProblem =
+  /** An image could not be read; the message was not sent. */
+  | { kind: "unreadable"; fileName: string; reason: string }
+  /** An image could not be stored for sending; the message was not sent. */
+  | { kind: "notStored"; fileName: string; reason: string }
+  /** These images were still being read when the window that had the chat closed. */
+  | { kind: "leftBehind"; fileNames: string[] };
+
+/** The unsent message of a chat, for the window the chat goes to. */
+export interface ChatDraftParcel {
+  sessionId: string;
+  body: { text: string; html?: string; caret?: readonly number[] };
+  /** Images not stored yet bring their content. */
+  images: (InputImageAttachment & { bytes?: Uint8Array })[];
+  problem?: ChatDraftProblem;
+}
+
 export interface WindowingIpcRequests {
   /** `initialState` is the new window's serialized detached state; a reused window ignores it. */
   "windowing:openDetached": (
@@ -122,6 +144,15 @@ export interface WindowingIpcRequests {
     ok: boolean;
     registered: boolean;
   };
+  /**
+   * Shows a tab another window has: that window comes to the front and gets windowing:activateTab. Not ok when no
+   * other window has the tab.
+   */
+  "windowing:showTab": (target: WindowingTabTarget) => { ok: boolean };
+  /** Leaves the drafts of chats this window gives away for the window that gets them. */
+  "windowing:leaveChatDrafts": (parcels: ChatDraftParcel[]) => void;
+  /** Takes over the drafts left for these chats. Each is handed out once. */
+  "windowing:collectChatDrafts": (sessionIds: string[]) => ChatDraftParcel[];
   "windowing:closeDetachedWindows": () => {
     ok: boolean;
     closed: number;
@@ -129,8 +160,18 @@ export interface WindowingIpcRequests {
   };
 }
 
+export interface WindowingIpcSyncRequests {
+  /**
+   * The drafts of a window that is being unloaded, when there is no time left to wait for an answer. They are given
+   * away only if it closes; a reloaded window collects them itself.
+   */
+  "windowing:leaveChatDraftsForClose": (parcels: ChatDraftParcel[]) => void;
+}
+
 export interface WindowingIpcEvents {
   "windowing:activateTab": WindowingTabTarget;
+  /** Drafts were left for these chats: the window that has one of them collects it. */
+  "windowing:chatDraftsLeft": { sessionIds: string[] };
   /** Tabs of a detached window that closed, for the window that handed them over. */
   "windowing:reclaimDetachedTabs": {
     sourceClientId: string;

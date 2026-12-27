@@ -182,39 +182,48 @@ runCase('user image strips and banner defaults stay component-specific', () => {
   )
   assertEqual(
     resolveChatRowHeightEstimate(command),
-    168,
-    'short expanded command banners should preserve the established fallback',
+    36,
+    'a command without an intent and without output is one line',
   )
   assertEqual(
     resolveChatRowHeightEstimate(fileEdit),
-    38,
-    'collapsed file-edit banners should use their compact measured height',
+    36,
+    'a closed file-edit card is one line',
   )
 })
 
-runCase('command output estimates grow with content and cap at banner max height', () => {
-  const short = createChatRowHeightEstimate(
-    createMessage({
-      role: 'assistant',
-      type: 'command',
-      content: 'echo ok',
-      metadata: { output: 'ok\\n' },
-    }),
-    'assistant',
+runCase('closed command cards count their lines, whatever the width; open ones grow and stay bounded', () => {
+  const height = (
+    output: string,
+    { isOpen = false, viewportWidth = 710, intent = 'Do it' } = {},
+  ): number =>
+    resolveChatRowHeightEstimate(
+      createChatRowHeightEstimate(
+        createMessage({
+          role: 'assistant',
+          type: 'command',
+          content: 'echo ' + 'x'.repeat(400),
+          metadata: { output, intent },
+        }),
+        'assistant',
+        isOpen,
+      ),
+      { viewportWidth },
+    )
+  assertEqual(height(''), 59, 'header and command')
+  assertEqual(height('one\n'), 75, 'one line of output')
+  assertEqual(height('1\n2\n3\n4\n'), 123, 'four lines')
+  assertEqual(height('line\n'.repeat(2_000)), 123, 'a longer output takes no more room')
+  assertEqual(height('1\n\n\n2\n'), 91, 'blank lines take no room')
+  assertEqual(
+    height('x'.repeat(5_000), { viewportWidth: 291 }),
+    height('x'.repeat(5_000), { viewportWidth: 900 }),
+    'closed lines are cut, not wrapped',
   )
-  const long = createChatRowHeightEstimate(
-    createMessage({
-      role: 'assistant',
-      type: 'command',
-      content: 'echo many',
-      metadata: { output: 'line\\n'.repeat(2_000) },
-    }),
-    'assistant',
-  )
-  const shortHeight = resolveChatRowHeightEstimate(short, { viewportWidth: 710 })
-  const longHeight = resolveChatRowHeightEstimate(long, { viewportWidth: 710 })
-  assertEqual(longHeight > shortHeight, true, 'long command output should reserve more banner height')
-  assertEqual(longHeight <= 300, true, 'command banners should honor the bounded CSS body height')
+  const openShort = height('one\n', { isOpen: true })
+  const openLong = height('line\n'.repeat(2_000), { isOpen: true })
+  assertEqual(openLong > openShort, true, 'an open card shows more of a longer output')
+  assertEqual(openLong < 720, true, 'and scrolls inside after that')
 })
 
 runCase('extreme payload estimates stay finite and bounded by linear work', () => {

@@ -317,7 +317,14 @@ class FakeTerminalBackend implements TerminalBackend {
     const ptyId = this.getPtyIdForTerminalId(terminalId)
     const session = this.sessions.get(ptyId)
     if (!session) return
-    session.exitCallbacks.forEach((callback) => callback(code))
+    // A shell that ends right after its start is not started again: this one has lived for a while.
+    const realNow = Date.now
+    Date.now = () => realNow() + 10_000
+    try {
+      session.exitCallbacks.forEach((callback) => callback(code))
+    } finally {
+      Date.now = realNow
+    }
     this.sessions.delete(ptyId)
     this.initializationStateByPtyId.delete(ptyId)
   }
@@ -2477,7 +2484,7 @@ const run = async (): Promise<void> => {
       )
     })
 
-    await runCase('synchronous local exit registration queues one safe auto-restart', async () => {
+    await runCase('a local shell that has ended while it is registered leaves an ended tab, and one start', async () => {
       const backend = new FakeTerminalBackend()
       const service = createService(stateFilePath, backend)
       const terminalId = 'local-sync-registration-exit'
@@ -2490,23 +2497,19 @@ const run = async (): Promise<void> => {
         cols: 80,
         rows: 24
       })
-      await waitUntil(
-        () =>
-          backend.getSpawnConfigs().filter((entry) => entry.id === terminalId)
-            .length === 2 &&
-          service.getTerminalRuntimeSnapshot(terminalId)?.runtimeState === 'ready',
-        'synchronous registration exit did not settle through one queued restart'
-      )
-
+      await sleep(50)
       assertEqual(
         backend.getSpawnConfigs().filter((entry) => entry.id === terminalId).length,
-        2,
-        'a synchronous exit callback should produce exactly one replacement spawn'
+        1,
+        'a shell that ends at once should not be started again'
       )
+      const tab = service.getTerminalById(terminalId)
+      assertEqual(tab?.runtimeState, 'exited', 'nothing after the registration may make the tab ready again')
+      assertEqual(tab?.lastExitCode, 130, 'the tab should keep the exit code')
       assertEqual(
-        backend.hasSessionForTerminalId(terminalId),
-        true,
-        'the replacement backend session must survive old registration cleanup'
+        service.getTerminalRuntimeSnapshot(terminalId)?.canRunCommand,
+        false,
+        'an ended tab takes no command'
       )
     })
 

@@ -367,6 +367,15 @@ export class TerminalPersistenceStore {
     return this.agentCommands.get(terminalId, commandId)
   }
 
+  /** Commands of this process are known by their terminal; this finds restored ones. */
+  findAgentCommandTerminal(commandId: string): string | undefined {
+    if (this.closed) return undefined
+    const terminalId = this.agentCommands.findTerminalId(commandId)
+    return terminalId !== undefined && this.hasAgentCommand(terminalId, commandId)
+      ? terminalId
+      : undefined
+  }
+
   /** Metadata-only: true when a record exists, without reading its output. */
   hasAgentCommand(terminalId: string, commandId: string): boolean {
     if (this.closed) return false

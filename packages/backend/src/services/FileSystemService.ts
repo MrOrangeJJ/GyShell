@@ -1,7 +1,9 @@
 import fsPromises from 'node:fs/promises'
 import { extname, win32 as win32Path } from 'node:path'
 import { FILE_DOWNLOAD_TOO_LARGE_CODE } from '@gyshell/shared'
-import type { FileSystemEntry } from '../types'
+import type { FileStatInfo, FileSystemEntry } from '../types'
+import { assertRegularFile } from './terminal/filesystem/regularFile'
+import { LeftBehindError, removeMovedSource, replacePath, type PathAccess } from './pathReplacement'
 import {
   TerminalRuntimeChangedError,
   type TerminalRuntimeGuard,
@@ -40,9 +42,15 @@ export interface FileSystemStatResult {
   path: string
   exists: boolean
   isDirectory: boolean
+  /** A pipe, a socket or a device: it is not a file whose content could be read to its end. */
+  isSpecial?: boolean
+  /** The path itself is a link. The other fields tell of what it leads to; a link that leads nowhere does not exist. */
+  isSymbolicLink?: boolean
   size?: number
   /** Last modification, in milliseconds since the epoch, when the backend reports it. */
   modifiedAt?: number
+  /** Who may read, write and execute it (0o777); not on Windows. */
+  mode?: number
 }
 
 export type FileTransferMode = 'copy' | 'move'
@@ -63,6 +71,8 @@ export interface TransferEntriesResult {
   totalBytes: number
   transferredFiles: number
   totalFiles: number
+  /** Links inside a copied folder that lead nowhere, or back to a folder around them. */
+  skippedLinks: string[]
 }
 
 interface TransferNode {
@@ -70,6 +80,8 @@ interface TransferNode {
   name: string
   isDirectory: boolean
   size: number
+  /** Rights of the source, for a new file or folder; unknown on Windows. */
+  mode?: number
   fileCount: number
   children: TransferNode[]
 }
@@ -78,23 +90,54 @@ interface TransferRootPlan {
   sourcePath: string
   targetPath: string
   targetAlreadyExisted: boolean
-  removeExistingTarget: boolean
+  /** Something is there that the copy takes the place of; two folders are merged instead. */
+  replacesTarget: boolean
+  /** Of these, a file that takes the place of a file. */
+  keepsAttributes: boolean
   node: TransferNode
+  /** Links in it were skipped: a move would lose them. */
+  keepsSource: boolean
+}
+
+interface CopyTransferNodeOptions {
+  sourceTerminalId: string
+  targetTerminalId: string
+  sourceType: string
+  targetType: string
+  targetOs: 'unix' | 'windows' | undefined
+  chunkSize: number
+  node: TransferNode
+  targetPath: string
+  progressState: { bytesTransferred: number; transferredFiles: number }
+  ensureNotCancelled: () => void
+  markMutationDispatched: () => void
+  sourceRuntimeGuard?: TerminalRuntimeGuard
+  targetRuntimeGuard?: TerminalRuntimeGuard
+  signal?: AbortSignal
+  overwrite: boolean
+  notifyProgress: (eof: boolean) => void
+  sourceAccess: PathAccess
+  targetAccess: PathAccess
+  /** The target is an empty file that was made for this content. */
+  isPrepared?: boolean
 }
 
 interface ResolveTransferTargetPathResult {
   targetPath: string
   targetAlreadyExisted: boolean
-  removeExistingTarget: boolean
+  /** Something is there that the copy takes the place of; two folders are merged instead. */
+  replacesTarget: boolean
+  /** Of these, a file that takes the place of a file. */
+  keepsAttributes: boolean
 }
 
 type ReadFileChunkResult = Awaited<ReturnType<TerminalService['readFileChunk']>>
 
-const createTransferCancelledError = (): Error & { code: string } => {
-  const error = new Error('Transfer cancelled by user.') as Error & { code: string }
-  error.code = FILESYSTEM_TRANSFER_CANCELLED_CODE
-  return error
-}
+const createTransferCancelledError = (leftBehind?: string): Error & { code: string } =>
+  Object.assign(new Error(`Transfer cancelled by user.${leftBehind ? ` ${leftBehind}` : ''}`), {
+    code: FILESYSTEM_TRANSFER_CANCELLED_CODE,
+    leftBehind
+  })
 
 export const isFileSystemTransferCancelledError = (error: unknown): boolean => {
   const maybeError = error as { code?: unknown; message?: unknown } | null
@@ -107,6 +150,43 @@ const isAbortLikeError = (error: unknown): boolean => {
   const maybeError = error as { name?: unknown; code?: unknown; message?: unknown } | null
   return maybeError?.name === 'AbortError' || maybeError?.code === 'ABORT_ERR'
 }
+
+/** SFTP often says no more than "Failure": which path it was about has to be added. */
+const namingPath = async <Result>(path: string, operation: () => Promise<Result>): Promise<Result> => {
+  try {
+    return await operation()
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      !isFileSystemTransferCancelledError(error) &&
+      !isAbortLikeError(error) &&
+      !error.message.includes(path)
+    ) {
+      error.message = `${path}: ${error.message}`
+    }
+    throw error
+  }
+}
+
+/** Without them a copy could not be written; they are taken away at the end if the source has none. */
+const OWNER_WRITE = 0o200
+const OWNER_FOLDER_RIGHTS = 0o700
+
+/** On Windows a new file has the rights of its folder; modes do not exist there. */
+const keepsAttributes = (
+  node: TransferNode,
+  existing: FileStatInfo,
+  targetOs: 'unix' | 'windows' | undefined
+): boolean =>
+  targetOs !== 'windows' &&
+  !node.isDirectory &&
+  existing.exists &&
+  !existing.isDirectory &&
+  !existing.isSpecial
+
+/** Something has this name, be it a link that leads nowhere: writing there would follow it. */
+const isOccupied = (stat: FileStatInfo): boolean =>
+  stat.exists || stat.isSymbolicLink === true
 
 export class FileSystemService {
   constructor(private readonly terminalService: TerminalService) {}
@@ -319,8 +399,11 @@ export class FileSystemService {
       path: this.toListedPath(terminalId, resolvedPath, runtimeGuard),
       exists: stat.exists,
       isDirectory: stat.exists && stat.isDirectory,
+      ...(stat.isSpecial ? { isSpecial: true } : {}),
+      ...(stat.isSymbolicLink ? { isSymbolicLink: true } : {}),
       ...(stat.exists && !stat.isDirectory && stat.size !== undefined ? { size: stat.size } : {}),
-      ...(stat.exists && Number.isFinite(stat.modifiedAt) ? { modifiedAt: stat.modifiedAt } : {})
+      ...(stat.exists && Number.isFinite(stat.modifiedAt) ? { modifiedAt: stat.modifiedAt } : {}),
+      ...this.getPosixMode(terminalId, stat, runtimeGuard)
     }
   }
 
@@ -419,6 +502,103 @@ export class FileSystemService {
     return { size: offset }
   }
 
+  /** One part of a file of any size. */
+  async readFileChunk(
+    terminalId: string,
+    filePath: string,
+    offset: number,
+    length: number
+  ): Promise<{ contentBase64: string; nextOffset: number; totalSize: number; eof: boolean }> {
+    const runtimeGuard = this.resolveFilesystemRuntimeGuard(
+      terminalId,
+      undefined,
+      'file chunk read admission'
+    )
+    const stat = await this.terminalService.statFile(terminalId, filePath, runtimeGuard)
+    if (!stat.exists) {
+      throw new Error(`File not found: ${filePath}`)
+    }
+    if (stat.isDirectory) {
+      throw new Error(`Path is a directory: ${filePath}`)
+    }
+    assertRegularFile(stat, filePath)
+    // Files of the kernel say that they are empty, and are not.
+    const hasSize =
+      stat.size !== 0 ||
+      !/^\/(?:proc|sys)\//.test(
+        await this.terminalService.resolvePathForFileSystem(terminalId, filePath, runtimeGuard)
+      )
+    if (hasSize && stat.size !== undefined && offset >= stat.size) {
+      return { contentBase64: '', nextOffset: offset, totalSize: stat.size, eof: true }
+    }
+    const { chunk, nextOffset, totalSize, eof } = await this.terminalService.readFileChunk(
+      terminalId,
+      filePath,
+      offset,
+      length,
+      hasSize ? undefined : { totalSizeHint: Number.MAX_SAFE_INTEGER },
+      runtimeGuard
+    )
+    // A file that shrank meanwhile, or one without a size, ends where nothing comes any more.
+    const isEnd = eof || chunk.length === 0
+    return {
+      contentBase64: chunk.toString('base64'),
+      nextOffset,
+      totalSize: hasSize ? totalSize : nextOffset,
+      eof: isEnd
+    }
+  }
+
+  /** One part of a file; the part at offset 0 creates or empties it first. */
+  async writeFileChunk(
+    terminalId: string,
+    filePath: string,
+    offset: number,
+    content: Buffer,
+    last: boolean,
+    /** Of the file the content comes from: a new file gets no more rights than that. */
+    sourceMode?: number
+  ): Promise<{ nextOffset: number }> {
+    const runtimeGuard = this.resolveFilesystemRuntimeGuard(
+      terminalId,
+      undefined,
+      'file chunk write admission'
+    )
+    const isNew =
+      offset === 0 &&
+      sourceMode !== undefined &&
+      this.terminalService.getRemoteOs(terminalId, runtimeGuard, { filesystem: true }) !== 'windows' &&
+      !isOccupied(await this.terminalService.statFile(terminalId, filePath, runtimeGuard))
+    if (isNew) {
+      await this.terminalService.createFile(
+        terminalId,
+        filePath,
+        runtimeGuard,
+        (sourceMode & 0o777) | OWNER_WRITE
+      )
+    }
+    const { nextOffset } = await this.terminalService.writeFileChunk(
+      terminalId,
+      filePath,
+      offset,
+      content,
+      { truncate: offset === 0, close: last },
+      runtimeGuard
+    )
+    return { nextOffset }
+  }
+
+  private getPosixMode(
+    terminalId: string,
+    { mode }: FileStatInfo,
+    runtimeGuard: TerminalRuntimeGuard | undefined
+  ): { mode?: number } {
+    return mode === undefined ||
+      this.terminalService.getRemoteOs(terminalId, runtimeGuard, { filesystem: true }) === 'windows'
+      ? {}
+      : { mode }
+  }
+
   async writeTextFile(terminalId: string, filePath: string, content: string): Promise<void> {
     const runtimeGuard = this.resolveFilesystemRuntimeGuard(
       terminalId,
@@ -471,6 +651,8 @@ export class FileSystemService {
       mode?: FileTransferMode
       overwrite?: boolean
       conflictStrategy?: FileTransferConflictStrategy
+      /** Another name for the one source at the target. */
+      targetName?: string
       chunkSize?: number
       transferId?: string
       /** Internal trust boundary: only explicit user-owned tasks may delegate credentials. */
@@ -492,6 +674,15 @@ export class FileSystemService {
       .filter((item) => item.length > 0)
     if (sourceList.length <= 0) {
       throw new Error('sourcePaths must contain at least one path.')
+    }
+    const targetName = options?.targetName
+    if (targetName !== undefined) {
+      if (sourceList.length > 1) {
+        throw new Error('A target name needs exactly one source path.')
+      }
+      if (!targetName.trim() || targetName === '.' || targetName === '..' || /[\\/\0]/.test(targetName)) {
+        throw new Error(`Invalid target name: ${JSON.stringify(targetName)}`)
+      }
     }
 
     const signal = options?.signal
@@ -574,6 +765,7 @@ export class FileSystemService {
 
     const rootPlans: TransferRootPlan[] = []
     const targetPathSet = new Set<string>()
+    const skippedLinks: string[] = []
     const seenSources = new Set<string>()
     for (const sourcePath of sourceList) {
       ensureNotCancelled()
@@ -590,15 +782,20 @@ export class FileSystemService {
       if (seenSources.has(sourceKey)) continue
       seenSources.add(sourceKey)
 
-      const node = await this.buildTransferNode(
+      const skippedBefore = skippedLinks.length
+      const sourceNode = await this.buildTransferNode(
         sourceTerminalId,
         resolvedSourcePath,
         {
           ensureNotCancelled,
           signal,
-          runtimeGuard: sourceRuntimeGuard
+          runtimeGuard: sourceRuntimeGuard,
+          skippedLinks,
+          openFolders: []
         }
       )
+      if (!sourceNode) throw new Error(`Source path not found: ${sourcePath}`)
+      const node = targetName === undefined ? sourceNode : { ...sourceNode, name: targetName }
       const targetPath = this.joinPathForOs(targetDirPath, node.name, targetOs)
       const resolvedTargetPath = await this.awaitWithCancellation(
         () =>
@@ -672,8 +869,10 @@ export class FileSystemService {
         sourcePath: resolvedSourcePath,
         targetPath: resolvedTarget.targetPath,
         targetAlreadyExisted: resolvedTarget.targetAlreadyExisted,
-        removeExistingTarget: resolvedTarget.removeExistingTarget,
-        node
+        replacesTarget: resolvedTarget.replacesTarget,
+        keepsAttributes: resolvedTarget.keepsAttributes,
+        node,
+        keepsSource: skippedLinks.length > skippedBefore
       })
     }
 
@@ -682,7 +881,8 @@ export class FileSystemService {
         mode,
         totalBytes: 0,
         transferredFiles: 0,
-        totalFiles: 0
+        totalFiles: 0,
+        skippedLinks
       }
     }
 
@@ -709,6 +909,17 @@ export class FileSystemService {
       })
     }
 
+    const sourceAccess = this.createPathAccess(sourceTerminalId, sourceRuntimeGuard)
+    const targetAccess = this.createPathAccess(targetTerminalId, targetRuntimeGuard)
+    const removeSource = (plan: TransferRootPlan): Promise<void> =>
+      removeMovedSource({
+        source: sourceAccess,
+        sourcePath: plan.sourcePath,
+        targetPath: plan.targetPath,
+        targetExists: () => targetAccess.exists(plan.targetPath),
+        signal
+      })
+
     try {
       notifyProgress(false)
       const peerPlan = this.resolvePeerTransferPlan({
@@ -725,56 +936,66 @@ export class FileSystemService {
       })
       if (peerPlan) {
         ensureNotCancelled()
-        if (peerPlan.removeExistingTarget) {
+        const transferToPeer = async (targetPath: string): Promise<boolean> => {
           markMutationDispatched()
-          await this.terminalService.deletePath(
+          const { status } = await this.terminalService.tryPeerFileTransfer(
+            sourceTerminalId,
+            peerPlan.sourcePath,
             targetTerminalId,
-            peerPlan.targetPath,
-            { recursive: true },
+            targetPath,
+            {
+              expectedBytes: peerPlan.node.size,
+              signal,
+              isPrivate: peerPlan.keepsAttributes,
+              onProgress: (currentFileBytes) => {
+                progressState.bytesTransferred = Math.min(
+                  peerPlan.node.size,
+                  Math.max(0, Number(currentFileBytes) || 0)
+                )
+                notifyProgress(false)
+              }
+            },
+            sourceRuntimeGuard,
             targetRuntimeGuard
           )
-          peerPlan.removeExistingTarget = false
+          return status === 'transferred'
         }
-
-        markMutationDispatched()
-        const peerResult = await this.terminalService.tryPeerFileTransfer(
-          sourceTerminalId,
-          peerPlan.sourcePath,
-          targetTerminalId,
-          peerPlan.targetPath,
-          {
-            expectedBytes: peerPlan.node.size,
-            signal,
-            onProgress: (currentFileBytes) => {
-              progressState.bytesTransferred = Math.min(
-                peerPlan.node.size,
-                Math.max(0, Number(currentFileBytes) || 0)
-              )
-              notifyProgress(false)
-            }
-          },
-          sourceRuntimeGuard,
-          targetRuntimeGuard
-        )
-        if (peerResult.status === 'transferred') {
+        const transferred = peerPlan.replacesTarget
+          ? await replacePath({
+              target: targetAccess,
+              targetPath: peerPlan.targetPath,
+              keepsAttributes: peerPlan.keepsAttributes,
+              write: transferToPeer,
+              sourcePath: peerPlan.sourcePath,
+              sourceExists: () => sourceAccess.exists(peerPlan.sourcePath),
+              onReplace: ensureNotCancelled,
+              signal
+            })
+          : await transferToPeer(peerPlan.targetPath)
+        if (transferred && !peerPlan.keepsAttributes && peerPlan.node.mode !== undefined) {
+          // scp passes the rights of the source on, special bits too.
+          await this.terminalService.restrictMode(
+            targetTerminalId,
+            peerPlan.targetPath,
+            peerPlan.node.mode,
+            targetRuntimeGuard
+          )
+        }
+        if (transferred) {
           progressState.bytesTransferred = peerPlan.node.size
           progressState.transferredFiles = 1
           if (mode === 'move') {
             ensureNotCancelled()
             markMutationDispatched()
-            await this.terminalService.deletePath(
-              sourceTerminalId,
-              peerPlan.sourcePath,
-              { recursive: true },
-              sourceRuntimeGuard
-            )
+            await removeSource(peerPlan)
           }
           notifyProgress(true)
           return {
             mode,
             totalBytes,
             transferredFiles: 1,
-            totalFiles
+            totalFiles,
+            skippedLinks
           }
         }
 
@@ -785,15 +1006,6 @@ export class FileSystemService {
 
       for (const plan of rootPlans) {
         ensureNotCancelled()
-        if (plan.removeExistingTarget) {
-          markMutationDispatched()
-          await this.terminalService.deletePath(
-            targetTerminalId,
-            plan.targetPath,
-            { recursive: true },
-            targetRuntimeGuard
-          )
-        }
         await this.copyTransferNode({
           sourceTerminalId,
           targetTerminalId,
@@ -810,7 +1022,9 @@ export class FileSystemService {
           targetRuntimeGuard,
           signal,
           overwrite,
-          notifyProgress
+          notifyProgress,
+          sourceAccess,
+          targetAccess
         })
       }
 
@@ -818,12 +1032,7 @@ export class FileSystemService {
         ensureNotCancelled()
         for (const plan of rootPlans) {
           markMutationDispatched()
-          await this.terminalService.deletePath(
-            sourceTerminalId,
-            plan.sourcePath,
-            { recursive: true },
-            sourceRuntimeGuard
-          )
+          if (!plan.keepsSource) await removeSource(plan)
         }
       }
 
@@ -832,11 +1041,12 @@ export class FileSystemService {
         mode,
         totalBytes,
         transferredFiles: progressState.transferredFiles,
-        totalFiles
+        totalFiles,
+        skippedLinks
       }
     } catch (error) {
       if (signal?.aborted || isAbortLikeError(error) || isFileSystemTransferCancelledError(error)) {
-        throw createTransferCancelledError()
+        throw createTransferCancelledError(error instanceof LeftBehindError ? error.leftBehind : undefined)
       }
       throw error
     }
@@ -1005,24 +1215,26 @@ export class FileSystemService {
       if (initialTargetReserved) {
         throw new Error(`Duplicate target path in transfer batch: ${initialResolvedTargetPath}`)
       }
-      if (initialTargetStat.exists && conflictStrategy !== 'overwrite') {
+      if (isOccupied(initialTargetStat) && conflictStrategy !== 'overwrite') {
         throw new Error(`Target path already exists: ${initialResolvedTargetPath}`)
       }
       return {
         targetPath: initialResolvedTargetPath,
-        targetAlreadyExisted: initialTargetStat.exists,
-        removeExistingTarget:
-          initialTargetStat.exists &&
+        targetAlreadyExisted: isOccupied(initialTargetStat),
+        replacesTarget:
+          isOccupied(initialTargetStat) &&
           conflictStrategy === 'overwrite' &&
-          !(node.isDirectory && initialTargetStat.isDirectory)
+          !(node.isDirectory && initialTargetStat.isDirectory),
+        keepsAttributes: keepsAttributes(node, initialTargetStat, targetOs)
       }
     }
 
-    if (!initialTargetStat.exists && !initialTargetReserved) {
+    if (!isOccupied(initialTargetStat) && !initialTargetReserved) {
       return {
         targetPath: initialResolvedTargetPath,
         targetAlreadyExisted: false,
-        removeExistingTarget: false
+        replacesTarget: false,
+        keepsAttributes: false
       }
     }
 
@@ -1053,11 +1265,12 @@ export class FileSystemService {
           ),
         signal
       )
-      if (!candidateStat.exists) {
+      if (!isOccupied(candidateStat)) {
         return {
           targetPath: resolvedCandidatePath,
           targetAlreadyExisted: false,
-          removeExistingTarget: false
+          replacesTarget: false,
+        keepsAttributes: false
         }
       }
     }
@@ -1090,24 +1303,11 @@ export class FileSystemService {
     }
   }
 
-  private async copyTransferNode(params: {
-    sourceTerminalId: string
-    targetTerminalId: string
-    sourceType: string
-    targetType: string
-    targetOs: 'unix' | 'windows' | undefined
-    chunkSize: number
-    node: TransferNode
-    targetPath: string
-    progressState: { bytesTransferred: number; transferredFiles: number }
-    ensureNotCancelled: () => void
-    markMutationDispatched: () => void
-    sourceRuntimeGuard?: TerminalRuntimeGuard
-    targetRuntimeGuard?: TerminalRuntimeGuard
-    signal?: AbortSignal
-    overwrite: boolean
-    notifyProgress: (eof: boolean) => void
-  }): Promise<void> {
+  private copyTransferNode(params: CopyTransferNodeOptions): Promise<void> {
+    return namingPath(params.node.sourcePath, () => this.copyTransferNodeContent(params))
+  }
+
+  private async copyTransferNodeContent(params: CopyTransferNodeOptions): Promise<void> {
     const {
       sourceTerminalId,
       targetTerminalId,
@@ -1124,89 +1324,77 @@ export class FileSystemService {
       targetRuntimeGuard,
       signal,
       overwrite,
-      notifyProgress
+      notifyProgress,
+      sourceAccess,
+      targetAccess
     } = params
 
     ensureNotCancelled()
 
+    const existing = overwrite
+      ? await this.terminalService.statFile(targetTerminalId, targetPath, targetRuntimeGuard)
+      : undefined
+    if (existing && isOccupied(existing) && !(node.isDirectory && existing.isDirectory)) {
+      const isPrepared = keepsAttributes(node, existing, targetOs)
+      await replacePath({
+        target: targetAccess,
+        targetPath,
+        keepsAttributes: isPrepared,
+        write: async (replacementPath) => {
+          await this.copyTransferNode({
+            ...params,
+            targetPath: replacementPath,
+            overwrite: false,
+            isPrepared
+          })
+          return true
+        },
+        sourcePath: node.sourcePath,
+        sourceExists: () => sourceAccess.exists(node.sourcePath),
+        onReplace: ensureNotCancelled,
+        signal
+      })
+      return
+    }
+
+    const isNew = !existing?.exists && !params.isPrepared
+    const mode = targetOs === 'windows' ? undefined : node.mode
     if (node.isDirectory) {
-      if (overwrite) {
-        const targetStat = await this.terminalService.statFile(
-          targetTerminalId,
-          targetPath,
-          targetRuntimeGuard
-        )
-        if (targetStat.exists && !targetStat.isDirectory) {
-          markMutationDispatched()
-          await this.terminalService.deletePath(
-            targetTerminalId,
-            targetPath,
-            { recursive: true },
-            targetRuntimeGuard
-          )
-          markMutationDispatched()
-          await this.terminalService.createDirectory(
-            targetTerminalId,
-            targetPath,
-            targetRuntimeGuard
-          )
-        } else if (!targetStat.exists) {
-          markMutationDispatched()
-          await this.terminalService.createDirectory(
-            targetTerminalId,
-            targetPath,
-            targetRuntimeGuard
-          )
-        }
-      } else {
+      if (isNew) {
         markMutationDispatched()
         await this.terminalService.createDirectory(
           targetTerminalId,
           targetPath,
-          targetRuntimeGuard
+          targetRuntimeGuard,
+          mode === undefined ? undefined : mode | OWNER_FOLDER_RIGHTS
         )
       }
       for (const child of node.children) {
         const childTargetPath = this.joinPathForOs(targetPath, child.name, targetOs)
         await this.copyTransferNode({
-          sourceTerminalId,
-          targetTerminalId,
-          sourceType,
-          targetType,
-          targetOs,
-          chunkSize,
+          ...params,
           node: child,
           targetPath: childTargetPath,
-          progressState,
-          ensureNotCancelled,
-          markMutationDispatched,
-          sourceRuntimeGuard,
-          targetRuntimeGuard,
-          signal,
-          overwrite,
-          notifyProgress
+          isPrepared: false
         })
+      }
+      if (isNew && mode !== undefined && (mode & OWNER_FOLDER_RIGHTS) !== OWNER_FOLDER_RIGHTS) {
+        await this.terminalService.restrictMode(targetTerminalId, targetPath, mode, targetRuntimeGuard)
       }
       return
     }
 
-    if (overwrite) {
-      const targetStat = await this.terminalService.statFile(
+    if (isNew && mode !== undefined) {
+      // As cp does: with these rights from the start, limited by the umask there, it is never more readable than its
+      // source, whatever becomes of the copy.
+      markMutationDispatched()
+      await this.terminalService.createFile(
         targetTerminalId,
         targetPath,
-        targetRuntimeGuard
+        targetRuntimeGuard,
+        mode | OWNER_WRITE
       )
-      if (targetStat.exists && targetStat.isDirectory) {
-        markMutationDispatched()
-        await this.terminalService.deletePath(
-          targetTerminalId,
-          targetPath,
-          { recursive: true },
-          targetRuntimeGuard
-        )
-      }
     }
-
     await this.copyFileBetweenTerminals({
       sourceTerminalId,
       sourceType,
@@ -1226,9 +1414,31 @@ export class FileSystemService {
         notifyProgress(false)
       }
     })
+    if (isNew && mode !== undefined && (mode & OWNER_WRITE) === 0) {
+      await this.terminalService.restrictMode(targetTerminalId, targetPath, mode, targetRuntimeGuard)
+    }
 
     progressState.transferredFiles += 1
     notifyProgress(false)
+  }
+
+  /** Not cancellable: a replacement that has begun is finished or undone. */
+  private createPathAccess(
+    terminalId: string,
+    runtimeGuard: TerminalRuntimeGuard | undefined
+  ): PathAccess {
+    return {
+      exists: async (path) =>
+        (await this.terminalService.statFile(terminalId, path, runtimeGuard)).exists,
+      rename: (from, to) =>
+        this.terminalService.renamePath(terminalId, from, to, runtimeGuard),
+      remove: (path) =>
+        this.terminalService.deletePath(terminalId, path, { recursive: true }, runtimeGuard),
+      createPrivateFile: (path) =>
+        this.terminalService.createFile(terminalId, path, runtimeGuard, 0o600),
+      takeOverAttributes: (from, to) =>
+        this.terminalService.takeOverFileAttributes(terminalId, from, to, runtimeGuard)
+    }
   }
 
   private async copyFileBetweenTerminals(params: {
@@ -1427,21 +1637,27 @@ export class FileSystemService {
       ensureNotCancelled: () => void
       signal?: AbortSignal
       runtimeGuard?: TerminalRuntimeGuard
-    }
-  ): Promise<TransferNode> {
+      skippedLinks: string[]
+      /** The folders around this path, by their real paths: a link to one of them would never end. */
+      openFolders: readonly string[]
+    },
+    realPath = sourcePath
+  ): Promise<TransferNode | undefined> {
     // NOTE: This method recursively scans the full directory tree into memory before
     // any bytes are transferred. This trade-off allows totalFiles/totalBytes to be known
     // upfront for accurate progress reporting. For very large directories the discovery
     // phase may take noticeable time before transfer begins.
     options.ensureNotCancelled()
-    const stat = await this.awaitWithCancellation(
-      () =>
-        this.terminalService.statFile(
-          terminalId,
-          sourcePath,
-          options.runtimeGuard
-        ),
-      options.signal
+    const stat = await namingPath(sourcePath, () =>
+      this.awaitWithCancellation(
+        () =>
+          this.terminalService.statFile(
+            terminalId,
+            sourcePath,
+            options.runtimeGuard
+          ),
+        options.signal
+      )
     )
     if (!stat.exists) {
       throw new Error(`Source path not found: ${sourcePath}`)
@@ -1458,6 +1674,8 @@ export class FileSystemService {
       throw new Error(`Invalid source path: ${sourcePath}`)
     }
 
+    const mode =
+      osType !== 'windows' && stat.mode !== undefined ? { mode: stat.mode } : {}
     if (!stat.isDirectory) {
       // Prefer the size from stat to avoid a redundant readFileChunk round-trip.
       const size = stat.size !== undefined
@@ -1468,33 +1686,62 @@ export class FileSystemService {
         name,
         isDirectory: false,
         size,
+        ...mode,
         fileCount: 1,
         children: []
       }
     }
 
-    const listed = await this.awaitWithCancellation(
-      () =>
-        this.terminalService.listDirectory(
-          terminalId,
-          sourcePath,
-          options.runtimeGuard
-        ),
-      options.signal
+    const folder = stat.realPath ?? realPath
+    if (options.openFolders.includes(folder)) {
+      options.skippedLinks.push(sourcePath)
+      return undefined
+    }
+    const openFolders = [...options.openFolders, folder]
+    const listed = await namingPath(sourcePath, () =>
+      this.awaitWithCancellation(
+        () =>
+          this.terminalService.listDirectory(
+            terminalId,
+            sourcePath,
+            options.runtimeGuard
+          ),
+        options.signal
+      )
     )
     options.ensureNotCancelled()
     const children: TransferNode[] = []
     for (const entry of listed.entries) {
       options.ensureNotCancelled()
       if (entry.isDirectory) {
-        children.push(await this.buildTransferNode(terminalId, entry.path, options))
+        const child = await this.buildTransferNode(
+          terminalId,
+          entry.path,
+          { ...options, openFolders },
+          this.joinPathForOs(folder, entry.name, osType)
+        )
+        if (child) children.push(child)
         continue
       }
+      if (entry.isSymbolicLink) {
+        // What a link itself has, size and rights, says nothing about what is copied.
+        const linked = await namingPath(entry.path, () =>
+          this.terminalService.statFile(terminalId, entry.path, options.runtimeGuard)
+        )
+        const child = linked.exists
+          ? await this.buildTransferNode(terminalId, entry.path, { ...options, openFolders })
+          : undefined
+        if (child) children.push(child)
+        else if (!linked.exists) options.skippedLinks.push(entry.path)
+        continue
+      }
+      const childMode = entry.mode === undefined ? undefined : Number.parseInt(entry.mode, 8)
       children.push({
         sourcePath: entry.path,
         name: entry.name,
         isDirectory: false,
         size: Math.max(0, Number(entry.size) || 0),
+        ...(osType !== 'windows' && childMode !== undefined ? { mode: childMode } : {}),
         fileCount: 1,
         children: []
       })
@@ -1506,6 +1753,7 @@ export class FileSystemService {
       name,
       isDirectory: true,
       size,
+      ...mode,
       fileCount,
       children
     }

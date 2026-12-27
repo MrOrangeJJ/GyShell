@@ -1,4 +1,4 @@
-import type { CommandOutputContractV1, TerminalConnectionStatus } from '@gyshell/shared'
+import type { ApprovalState, CommandOutputContractV1, TerminalConnectionStatus } from '@gyshell/shared'
 
 export type MessageType =
   | 'text'
@@ -38,6 +38,9 @@ export interface ChatMessage {
   metadata?: {
     tabName?: string
     commandId?: string
+    intent?: string
+    terminalId?: string
+    durationMs?: number
     exitCode?: number
     output?: string
     diff?: string
@@ -51,7 +54,7 @@ export interface ChatMessage {
     subToolHint?: string
     subToolLevel?: 'info' | 'warning' | 'error'
     approvalId?: string
-    decision?: 'allow' | 'deny'
+    decision?: ApprovalState
     command?: string
     modelName?: string
     totalTokens?: number
@@ -66,7 +69,7 @@ export interface ChatMessage {
   }
   timestamp: number
   streaming?: boolean
-  /** Fields the backend sent as a bounded preview; the full message loads on request (`agent:getUiMessages`). */
+  /** Fields the backend sent as a bounded preview; the full message loads on request (`agent:getFullUiMessages`). */
   deferredPayload?: { fields: string[] }
 }
 

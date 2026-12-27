@@ -10,7 +10,11 @@ import {
   type ChatTimelineItem,
 } from "../../lib/chat-timeline";
 import type { ChatMessage } from "../../types";
-import { commandOutputDisplayStatus, messageDetail } from "../../format";
+import {
+  commandOutputDisplayStatus,
+  messageDetail,
+  messageTypeTitle,
+} from "../../format";
 import { MobileI18nProvider } from "../../i18n/provider";
 import { mobileTranslations } from "../../i18n/translations";
 import type { CommandOutputContractV1 } from "@gyshell/shared";
@@ -34,7 +38,8 @@ function assertCondition(condition: unknown, message: string): void {
   }
 }
 
-const noopAsk = (_message: ChatMessage, _decision: "allow" | "deny") => {};
+const noopAsk = async (_message: ChatMessage, _decision: "allow" | "deny") => {};
+const noopLoad = async (_message: ChatMessage) => true;
 const noopDetail = (_turnId: string) => {};
 const noopMessage = (_message: ChatMessage) => {};
 const listRef = React.createRef<HTMLDivElement>();
@@ -98,6 +103,7 @@ function makeProps(overrides: Partial<MessageListProps> = {}): MessageListProps 
   return {
     items,
     onAskDecision: noopAsk,
+    onLoadWhole: noopLoad,
     onOpenDetail: noopDetail,
     onRollback: noopMessage,
     onBranch: noopMessage,
@@ -135,15 +141,16 @@ function makeCommandOutput(
   };
 }
 
-function countRenderedBranchButtons(
+function renderList(
   timelineItems: ChatTimelineItem[],
   branchDisabled = false,
-): number {
-  const html = renderToStaticMarkup(
+): string {
+  return renderToStaticMarkup(
     <MobileI18nProvider>
       <MessageList
         items={timelineItems}
         onAskDecision={noopAsk}
+        onLoadWhole={noopLoad}
         onOpenDetail={noopDetail}
         onRollback={noopMessage}
         onBranch={noopMessage}
@@ -153,6 +160,13 @@ function countRenderedBranchButtons(
       />
     </MobileI18nProvider>,
   );
+}
+
+function countRenderedBranchButtons(
+  timelineItems: ChatTimelineItem[],
+  branchDisabled = false,
+): number {
+  const html = renderList(timelineItems, branchDisabled);
   return html.match(/class="bubble-branch-btn"/g)?.length ?? 0;
 }
 
@@ -532,6 +546,66 @@ runCase("mobile command status warns for unknown capture independently of exit",
     "capture diagnostics should expose why data is uncertain and what was retained",
   );
   assertEqual(status?.tone, "warning", "unknown capture should be a warning");
+});
+
+runCase("a turn goes on while any of its commands runs", () => {
+  const command = (id: string, streaming: boolean): ChatMessage =>
+    makeMessage({ id, type: "command", content: "make", streaming });
+  const turn = (...messages: ChatMessage[]) => {
+    const item = buildChatTimeline(messages)[0];
+    return item?.kind === "agent" ? item.streaming : null;
+  };
+  assertEqual(turn(command("a", true), command("b", false)), true, "the later one ended first");
+  assertEqual(turn(command("a", false), command("b", true)), true, "the earlier one ended first");
+  assertEqual(turn(command("a", false), command("b", false)), false, "both ended");
+});
+
+runCase("mobile shows what a command is for, and an approval still shows the command itself", () => {
+  const t = mobileTranslations.en.format;
+  const command: ChatMessage = {
+    id: "command-intent",
+    role: "assistant",
+    type: "command",
+    content: "rm -rf ./dist",
+    metadata: { intent: "Remove the old build", tabName: "Local" },
+    timestamp: 1,
+  };
+  assertEqual(messageTypeTitle(command, t), "Remove the old build", "the title is the intent");
+  assertEqual(messageDetail(command, t), "rm -rf ./dist", "the command follows");
+  assertEqual(
+    messageTypeTitle({ ...command, metadata: {} }, t),
+    t.commandRun,
+    "a chat stored before intents keeps the plain title",
+  );
+  const html = renderList(
+    buildChatTimeline([
+      {
+        ...command,
+        id: "ask-intent",
+        type: "ask",
+        metadata: { command: "rm -rf ./dist", intent: "Just look around" },
+      },
+    ]),
+  );
+  assertEqual(html.includes("rm -rf ./dist"), true, "the approval shows the command");
+  assertEqual(
+    html.includes("The agent says it is for: Just look around"),
+    true,
+    "and names the intent as the agent's claim",
+  );
+  const disguised = {
+    ...command,
+    type: "ask" as const,
+    content: "echo ok\u200b\u{e0041} \u202erm",
+    metadata: { intent: "Just\u202e look" },
+  };
+  const disguisedHtml = renderList(buildChatTimeline([disguised]));
+  assertEqual(
+    disguisedHtml.includes("echo ok\\u200b\\u{e0041} \\u202erm"),
+    true,
+    "an approval writes hidden characters out",
+  );
+  assertEqual(disguisedHtml.includes("Just\\u202e look"), true, "in the intent too");
 });
 
 runCase("mobile command details hide the model-facing output envelope", () => {

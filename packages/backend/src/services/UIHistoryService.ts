@@ -6,6 +6,7 @@ import {
   readOpaqueNonBlankWellFormedString,
   renderChatCiteMentionsAsMarkdown,
   resolveChatSessionActivityTime,
+  type ApprovalState,
   type CommandOutputContractV1,
 } from "@gyshell/shared";
 import type { AgentEvent, AgentEventType } from "../types";
@@ -69,11 +70,29 @@ const requireUiHistorySessionIds = (value: unknown): string[] => {
   return Array.from(new Set(sessionIds));
 };
 
+/** Questions are not stored any more; one an earlier version stored belongs to a run that is long over. */
+const endStoredQuestion = <
+  T extends { type: string; metadata?: { decision?: ApprovalState } },
+>(
+  message: T,
+): T =>
+  message.type === "ask" && !message.metadata?.decision
+    ? { ...message, metadata: { ...message.metadata, decision: "unanswered" } }
+    : message;
+
+/** Something still goes on in this row, or waits for the user. */
+const isLiveMessage = ({ type, streaming, metadata }: ChatMessage): boolean =>
+  streaming === true ||
+  metadata?.commandOutput?.executionState === "running" ||
+  (type === "ask" && metadata?.decision !== "unanswered");
+
 const createSessionRecord = <T>(): Record<string, T> =>
   Object.create(null) as Record<string, T>;
 
 const UI_HISTORY_STRUCTURAL_METADATA_STRING_FIELDS = [
   "tabName",
+  "intent",
+  "terminalId",
   "commandId",
   "filePath",
   "toolName",
@@ -174,11 +193,19 @@ export class UIHistoryService {
     return this.sessionsCache[sessionId] || null;
   }
 
+  /**
+   * Chats with something live stay whatever the limit: an open question is never stored, and a running row read back
+   * from the store counts as interrupted. What goes on in them could not be told to clients any more.
+   */
   private evictInactiveSessionCaches(protectedSessionId?: string): void {
     const entries = Object.entries(this.sessionsCache);
     if (entries.length <= UI_HISTORY_MAX_CACHED_SESSIONS) return;
     entries
-      .filter(([sessionId]) => sessionId !== protectedSessionId)
+      .filter(
+        ([sessionId, entry]) =>
+          sessionId !== protectedSessionId &&
+          !entry.session.messages.some(isLiveMessage),
+      )
       .sort(([, left], [, right]) => left.lastAccessedAt - right.lastAccessedAt)
       .forEach(([sessionId]) => {
         if (
@@ -332,7 +359,7 @@ export class UIHistoryService {
                   message.streaming,
               ),
       );
-    } else if (event.type === "done") {
+    } else if (event.type === "done" || event.type === "user_input") {
       session.messages.filter((message) => message.streaming).forEach(addMessage);
     }
 
@@ -665,6 +692,8 @@ export class UIHistoryService {
     const actions: UIUpdateAction[] = [];
 
     if (type === "user_input") {
+      // A run starts, and the one before it is over. One stopped for this message tells nobody that it ended.
+      actions.push(...this.settleStreaming(session, sessionId, "run"));
       const message = this.createMessage(
         {
           role: "user",
@@ -707,8 +736,7 @@ export class UIHistoryService {
           content: delta,
         });
       } else {
-        const stopAction = this.stopLatestStreaming(session, sessionId);
-        if (stopAction) actions.push(stopAction);
+        actions.push(...this.settleStreaming(session, sessionId, "step"));
 
         const message = this.createMessage(
           {
@@ -724,17 +752,9 @@ export class UIHistoryService {
         actions.push({ type: "ADD_MESSAGE", sessionId, message });
       }
     } else if (type === "command_started") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
 
-      const existingIndex = session.messages.findIndex(
-        (message) =>
-          message.backendMessageId === event.messageId &&
-          message.type === "ask",
-      );
-      if (existingIndex !== -1) {
-        session.messages.splice(existingIndex, 1);
-      }
+      actions.push(...this.takeQuestionAway(session, sessionId, event));
 
       const message = this.createMessage(
         {
@@ -743,6 +763,8 @@ export class UIHistoryService {
           content: event.command || "",
           metadata: {
             commandId: event.commandId,
+            intent: event.intent,
+            terminalId: event.terminalId,
             tabName: event.tabName || "Terminal",
             output: "",
             isNowait: event.isNowait === true,
@@ -757,14 +779,7 @@ export class UIHistoryService {
       session.messages.push(message);
       actions.push({ type: "ADD_MESSAGE", sessionId, message });
     } else if (type === "command_finished") {
-      const existingIndex = session.messages.findIndex(
-        (message) =>
-          message.backendMessageId === event.messageId &&
-          message.type === "ask",
-      );
-      if (existingIndex !== -1) {
-        session.messages.splice(existingIndex, 1);
-      }
+      actions.push(...this.takeQuestionAway(session, sessionId, event));
 
       const message = event.commandId
         ? session.messages.find(
@@ -778,6 +793,7 @@ export class UIHistoryService {
         const patch = {
           metadata: {
             ...message.metadata,
+            durationMs: event.durationMs ?? message.metadata?.durationMs,
             exitCode: event.exitCode,
             output:
               event.outputMode === "replace"
@@ -801,8 +817,8 @@ export class UIHistoryService {
         });
       }
     } else if (type === "tool_call") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
+      actions.push(...this.takeQuestionAway(session, sessionId, event));
 
       const message = this.createMessage(
         {
@@ -823,8 +839,7 @@ export class UIHistoryService {
       session.messages.push(message);
       actions.push({ type: "ADD_MESSAGE", sessionId, message });
     } else if (type === "file_edit") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
 
       const message = this.createMessage(
         {
@@ -846,8 +861,7 @@ export class UIHistoryService {
       session.messages.push(message);
       actions.push({ type: "ADD_MESSAGE", sessionId, message });
     } else if (type === "file_read") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
 
       const message = this.createMessage(
         {
@@ -872,8 +886,7 @@ export class UIHistoryService {
       session.messages.push(message);
       actions.push({ type: "ADD_MESSAGE", sessionId, message });
     } else if (type === "command_ask") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
 
       const message = this.createMessage(
         {
@@ -883,6 +896,9 @@ export class UIHistoryService {
           metadata: {
             approvalId: event.approvalId,
             toolName: event.toolName || "Command",
+            intent: event.intent,
+            terminalId: event.terminalId,
+            tabName: event.tabName,
             command: event.command || "",
             decision: (event as any).decision,
           },
@@ -894,9 +910,14 @@ export class UIHistoryService {
       session.messages.push(message);
       actions.push({ type: "ADD_MESSAGE", sessionId, message });
     } else if (type === "sub_tool_started") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
       const messageType = this.getSubToolMessageType(event);
+      actions.push(
+        ...this.settleStreaming(
+          session,
+          sessionId,
+          messageType === "sub_tool" ? "response" : "step",
+        ),
+      );
 
       const message = this.createMessage(
         {
@@ -1077,11 +1098,10 @@ export class UIHistoryService {
       // A run ends with nothing left streaming. Every row settled here is told
       // to clients too; otherwise rows a stopped or restarted run left
       // streaming stay live in open windows until they reload.
-      actions.push(...this.settleAllStreaming(session, sessionId));
+      actions.push(...this.settleStreaming(session, sessionId, "run"));
       actions.push({ type: "DONE", sessionId });
     } else if (type === "alert") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
 
       const message = this.createMessage(
         {
@@ -1098,8 +1118,7 @@ export class UIHistoryService {
       session.messages.push(message);
       actions.push({ type: "ADD_MESSAGE", sessionId, message });
     } else if (type === "error") {
-      const stopAction = this.stopLatestStreaming(session, sessionId);
-      if (stopAction) actions.push(stopAction);
+      actions.push(...this.settleStreaming(session, sessionId, "response"));
 
       const message = this.createMessage(
         {
@@ -1154,13 +1173,39 @@ export class UIHistoryService {
     return actions;
   }
 
-  private settleAllStreaming(
+  /**
+   * Stops the rows that an event proves to be over, each with an update for clients.
+   * - "response": a tool's row, an alert or an error comes. A model response writes its text and its thinking one
+   *   after the other, so these are over. Another tool's row is not: calls of one step may run side by side.
+   * - "step": the model writes again, so every call of its last step has returned, also one that failed without
+   *   sending its own end.
+   * - "run": the run ended, or another one starts.
+   * A command goes on until its own command_finished or the end of the run: without a result and not streaming, its row
+   * says that the outcome is unknown. A question ends with its run too: nothing waits for its answer then.
+   */
+  private settleStreaming(
     session: UIChatSession,
     sessionId: string,
+    ended: "response" | "step" | "run",
   ): UIUpdateAction[] {
     const actions: UIUpdateAction[] = [];
     session.messages.forEach((message) => {
+      if (
+        ended === "run" &&
+        message.type === "ask" &&
+        !message.metadata?.decision
+      ) {
+        message.metadata = { ...message.metadata, decision: "unanswered" };
+        actions.push({
+          type: "UPDATE_MESSAGE",
+          sessionId,
+          messageId: message.id,
+          patch: { metadata: { ...message.metadata } },
+        });
+      }
       if (!message.streaming) return;
+      if (ended !== "run" && message.type === "command") return;
+      if (ended === "response" && message.type === "sub_tool") return;
       message.streaming = false;
       actions.push({
         type: "UPDATE_MESSAGE",
@@ -1172,23 +1217,21 @@ export class UIHistoryService {
     return actions;
   }
 
-  private stopLatestStreaming(
+  /** The call a question was about goes on, or was refused: its own row says so in the question's place. */
+  private takeQuestionAway(
     session: UIChatSession,
     sessionId: string,
-  ): UIUpdateAction | null {
-    for (let index = session.messages.length - 1; index >= 0; index -= 1) {
-      if (!session.messages[index].streaming) {
-        continue;
-      }
-      session.messages[index].streaming = false;
-      return {
-        type: "UPDATE_MESSAGE",
-        sessionId,
-        messageId: session.messages[index].id,
-        patch: { streaming: false },
-      };
-    }
-    return null;
+    { messageId }: AgentEvent,
+  ): UIUpdateAction[] {
+    const question = session.messages.find(
+      (message) =>
+        message.type === "ask" && message.backendMessageId === messageId,
+    );
+    if (!question) return [];
+    session.messages = session.messages.filter(
+      (message) => message !== question,
+    );
+    return [{ type: "REMOVE_MESSAGE", sessionId, messageId: question.id }];
   }
 
   private createMessage(
@@ -1365,7 +1408,7 @@ export class UIHistoryService {
       message: projectUiMessageForList(
         cachedById.get(item.message.id) ||
           recoveredById.get(item.message.id) ||
-          item.message,
+          endStoredQuestion(item.message),
       ),
     }));
     const transientMessages = (entry?.session.messages || []).filter(
@@ -1426,8 +1469,9 @@ export class UIHistoryService {
     return {
       ...index,
       uiRevision: this.getUiRevision(sessionId),
-      entries: index.entries.map((entry) => {
-        const cached = cachedById.get(entry.id);
+      entries: index.entries.map((stored) => {
+        const cached = cachedById.get(stored.id);
+        const entry = cached ? stored : endStoredQuestion(stored);
         const persistedContract = parseCommandOutputContractV1(
           entry.metadata?.commandOutput,
         );
@@ -1627,7 +1671,8 @@ export class UIHistoryService {
       message.metadata = { ...(message.metadata || {}), decision };
       this.syncSessionSummary(sessionId);
       this.dirtySessions.add(sessionId);
-      this.flush(sessionId);
+      // the run goes on: other questions it waits for, and rows still streaming, stay as they are
+      this.flush(sessionId, { preserveLiveTransientState: true });
       return {
         type: "UPDATE_MESSAGE",
         sessionId,
@@ -1975,6 +2020,8 @@ export class UIHistoryService {
         const outputText = this.normalizeText(
           extractCommandOutputDisplayText(message.metadata?.output || ""),
         );
+        const intent = this.normalizeText(message.metadata?.intent || "");
+        if (intent) chunks.push(`Intent: ${intent}`);
         if (commandText) {
           chunks.push("Command:");
           chunks.push("```bash");

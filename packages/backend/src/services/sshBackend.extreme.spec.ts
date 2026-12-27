@@ -1797,7 +1797,7 @@ const run = async (): Promise<void> => {
             `__gyshell_${runtimeToken}_precmd_begin() { local prior=$?;`,
           ) &&
           script.includes(
-            `if [ "\${__gyshell_${runtimeToken}_dispatch_completion_ready-0}" != 1 ]; then __gyshell_${runtimeToken}_command_exit=$prior; fi;`,
+            `if [ "\${__gyshell_${runtimeToken}_dispatch_completion_ready-0}" != 1 ]; then if [ "\${__gyshell_${runtimeToken}_dispatch_interrupted-0}" = 1 ]; then prior=130; fi; __gyshell_${runtimeToken}_command_exit=$prior; fi;`,
           ) &&
           script.includes(`gyshell_${runtimeToken}_preend;seq=%s;nonce=%s`) &&
           script.includes(

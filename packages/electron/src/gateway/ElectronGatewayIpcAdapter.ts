@@ -1,7 +1,7 @@
 import type {
   GatewayIpcRequests,
+  GatewayIpcSyncRequests,
   IpcMessages,
-  IpcSyncRequests,
 } from "./ipcContract";
 import { createAgentIpcHandlers } from "./ipcHandlers/agentIpcHandlers";
 import { createDesktopIpcHandlers } from "./ipcHandlers/desktopIpcHandlers";
@@ -44,6 +44,6 @@ export class ElectronGatewayIpcAdapter {
       ...terminal.messages,
       ...desktop.messages,
     });
-    registerIpcSyncRequests<IpcSyncRequests>(settings.syncRequests);
+    registerIpcSyncRequests<GatewayIpcSyncRequests>(settings.syncRequests);
   }
 }

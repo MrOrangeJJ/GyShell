@@ -133,3 +133,25 @@ button.terminal-connection-status.is-failed {
   color: var(--fg-muted);
   text-transform: none;
 }
+
+// Says why a command asked for in a chat cannot be shown (XTermView).
+.terminal-reveal-note {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  z-index: 6;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+
+  > span {
+    padding: 5px 10px;
+    border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--warning) 9%, var(--panel-bg));
+    box-shadow: var(--shadow);
+    color: var(--fg);
+    font: 11.5px/1.4 var(--font-ui);
+  }
+}

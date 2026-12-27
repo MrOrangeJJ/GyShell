@@ -25,7 +25,10 @@ interface MessageRowProps {
   store: AppStore;
   sessionId: string;
   messageId: string;
-  onAskDecision: (messageId: string, decision: "allow" | "deny") => void;
+  onAskDecision: (
+    messageId: string,
+    decision: "allow" | "deny",
+  ) => Promise<void>;
   onRollback: (msg: ChatMessage) => void;
   onBranch: (msg: ChatMessage) => void;
   askLabels: { allow: string; deny: string; allowed: string; denied: string };
@@ -143,6 +146,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
 
     if (!session) return null;
     const turnActionLabels = store.i18n.t.chat.turnActions;
+    const toolCallLabels = store.i18n.t.chat.toolCalls;
     // Historical rows may start from a bounded projection. Render that
     // projection immediately; the store hydrates deferred fields in the
     // background so a long history never turns into a blank-row/reflow loop.
@@ -218,6 +222,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
           )}
           <SeamlessToolGroupBanner
             messages={groupMessages}
+            labels={toolCallLabels}
             expanded={bannerUiState?.expanded}
             onExpandedChange={(expanded) =>
               onBannerUiStateChange?.({ expanded })
@@ -284,9 +289,12 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       isUser && !!msg.backendMessageId && !msg.streaming && !isThinking;
 
     const citeSource = chatCiteSourceOfMessage(msg);
-    const renderAssistantRow = (children: React.ReactNode) => (
+    const renderAssistantRow = (
+      children: React.ReactNode,
+      isToolCall = false,
+    ) => (
       <div
-        className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}`}
+        className={`message-row-container role-assistant${mergeWithPreviousAssistant ? " is-group-continuation" : ""}${isToolCall ? " is-tool-call" : ""}`}
         data-cite-source={citeSource ?? undefined}
       >
         {showAssistantRoleLabel && (
@@ -352,6 +360,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
       return renderAssistantRow(
         <CommandBanner
           msg={msg}
+          labels={toolCallLabels}
           expanded={bannerUiState?.expanded}
           onExpandedChange={(expanded) => onBannerUiStateChange?.({ expanded })}
           isSkipping={bannerUiState?.isSkipping}
@@ -359,24 +368,29 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
             onBannerUiStateChange?.({ isSkipping })
           }
         />,
+        true,
       );
     }
     if (msg.type === "tool_call") {
       return renderAssistantRow(
         <ToolCallBanner
           msg={msg}
+          labels={toolCallLabels}
           expanded={bannerUiState?.expanded}
           onExpandedChange={(expanded) => onBannerUiStateChange?.({ expanded })}
         />,
+        true,
       );
     }
     if (msg.type === "file_edit") {
       return renderAssistantRow(
         <FileEditBanner
           msg={msg}
+          labels={toolCallLabels}
           expanded={bannerUiState?.expanded}
           onExpandedChange={(expanded) => onBannerUiStateChange?.({ expanded })}
         />,
+        true,
       );
     }
     if (msg.type === "sub_tool") {
@@ -386,6 +400,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
           expanded={bannerUiState?.expanded}
           onExpandedChange={(expanded) => onBannerUiStateChange?.({ expanded })}
         />,
+        true,
       );
     }
     if (msg.type === "reasoning") {
@@ -395,6 +410,7 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
           expanded={bannerUiState?.expanded}
           onExpandedChange={(expanded) => onBannerUiStateChange?.({ expanded })}
         />,
+        true,
       );
     }
     if (msg.type === "compaction") {
@@ -406,9 +422,12 @@ export const MessageRow: React.FC<MessageRowProps> = observer(
           msg={msg}
           expanded={bannerUiState?.expanded}
           onExpandedChange={(expanded) => onBannerUiStateChange?.({ expanded })}
-          onDecision={(id, decision) => onAskDecision(id, decision)}
-          labels={askLabels}
+          onDecision={onAskDecision}
+          onRequestFullMessage={() => requestFullMessages([msg.id])}
+          labels={toolCallLabels}
+          decisionLabels={askLabels}
         />,
+        true,
       );
     }
     if (msg.type === "alert" || msg.type === "error") {

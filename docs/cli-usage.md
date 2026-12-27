@@ -2,236 +2,271 @@
 
 ## English
 
-### Purpose
+`gyll` lets other agents (Claude Code, Codex, Cursor and so on) use a running GyShell through their bash tool. They run
+commands in its terminal tabs, local and SSH, edit files on the hosts behind them, answer interactive programs, and give
+tasks to GyShell's own agent. The user sees all of it in the app.
 
-The current `gyll` is a command-only control surface for agents. It is not the
-historical interactive TUI. Every invocation performs one operation, writes one
-JSON envelope, and exits.
+```bash
+gyll status                                     # where am I: tabs, connections, open approvals
+gyll open web --title work                      # a tab of the saved connection "web"
+gyll exec -t work -- 'cd /srv/app && make test' # output on stdout, exit code of the command
+gyll file edit -t work /srv/app/app.conf --old 'port = 80' --new 'port = 8080'
+gyll agent run -- 'On the tab "work": find out why nginx does not start. Change nothing.'
+```
 
-It connects to the same WebSocket gateway used by mobile-web, so the desktop app
-or `gybackend` must already be running with the gateway enabled.
+### Teach your agent
 
-### Build and run
+`gyll` carries the skill that explains it to an agent, in the version that fits:
 
-From the repository root:
+```bash
+gyll skill install                          # writes ~/.agents/skills/gyll
+gyll skill install --dir ~/.claude/skills   # another skills folder; writes gyll/ in it
+gyll guide                                  # the same text on stdout, topic by topic
+```
+
+The command also removes the older `gyll-gyshell-control` skill from the same folder, because its commands no longer
+exist. Run it again after an update of GyShell.
+
+### Commands
+
+`gyll help` is one screen, `gyll help <command>` is complete.
+
+| Command | Does |
+| --- | --- |
+| `status` | version, address, host and data folder of the GyShell; tabs with state, directory and what runs in them; saved connections; sessions at work; open approvals |
+| `open [<connection>]`, `close`, `reconnect` | tabs. `open` returns when the tab takes commands and prints its id |
+| `exec -t <tab> -- <command>` | runs a command, or a script of several lines from stdin |
+| `wait`, `output`, `interrupt`, `history` | go on waiting, read (the rest of) an output, press Ctrl+C, list the commands of a tab |
+| `send`, `screen` | type text and press keys, read the rendered screen, optionally after waiting for a text or for silence |
+| `file read, write, edit, ls, stat, mkdir, mv, rm` | files on the tab's machine |
+| `file put, get, copy, wait` | copies between this machine and a tab's, and between two tabs' machines |
+| `agent run, wait, stop` | gives GyShell's agent a task and prints its final reply |
+| `agent approvals, approve, deny` | the commands the agent asks for |
+| `agent sessions, transcript, rename, delete` | the agent's chat sessions |
+| `config profile, skill, tool, memory, policy, settings, agent-setting` | how GyShell and its agent are set up |
+| `rpc <method> ['<json>']` | any gateway method, for what has no command |
+| `guide`, `skill install`, `help`, `--version` | work without a running GyShell |
+
+Models get images (`agent run --image <file>`) only when every model of the active profile has **Accepts Images** on.
+
+### Contract
+
+- **stdout holds the result and nothing else**, so `gyll exec -t web --full -- cat x.json | jq .` works. State, what was
+  left out and the next step go to stderr, in lines that start with `gyll:`.
+- **Exit codes.** `exec` and `wait` end with the exit code of the command. `124`: not finished, it goes on running. `125`:
+  gyll could not do it, or the outcome is unknown. Every other command ends with `0`, `124` or `125`. `send` ends with `0`
+  once the keys are sent, also while the command they went to still runs; `state` in its JSON tells.
+- **`--json`** prints one JSON document on stdout, for errors as well: `{"ok":false,"error":{"code","message","hint"}}`.
+- **Waiting.** A call waits 50 seconds unless `--wait <seconds>` says otherwise. gyll never ends a command by leaving: a
+  call that ran out of time, was cut off or was killed leaves it running, and stderr names the command that goes on
+  waiting. `--until <regex>` ends the wait with 0 when a line of the output matches; when the command ends well without
+  such a line, the exit code is 125.
+- **Long output** is shortened to 16 KB, beginning and end, with a marker line in between and the command that reads the
+  rest on stderr. `--full` prints all of it. GyShell keeps the output of the newest commands of a tab, also after a
+  restart; that of a closed tab until GyShell ends.
+- **Files that exist already** are replaced by `file write`, `put` and `get`. `file copy` refuses unless `--overwrite` is
+  given, `file mv` always. A replaced file keeps its mode. A new one has the mode of its source, as with `cp`; from
+  `file write` it is a plain file.
+- **`agent run`** ends with `0` when the agent has replied. stderr and `activity` in the JSON say how many commands it ran
+  and how many files it changed, because a reply can claim what was not done.
+- **Tabs** are named by id or title, first exactly, then in any letter case. A tab is never guessed. Ids are not used
+  again. `status` names the saved connection a tab belongs to (`connection` in the JSON), because several can have one
+  address. It says nothing where that is not certain, for example after the connection was changed.
+- **`by: "external"`**, "a gyll client": GyShell cannot tell which program used gyll. It need not be the one that asks.
+- **State.** Directory and variables stay in the tab, as when typing. A script that contains `exit`, `exec` or `set -e`
+  runs in a subshell so that it cannot end the tab's shell; stderr says so.
+- `exec` works with bash, zsh and PowerShell. Tabs with another shell can be used with `send` and `screen`.
+
+### Connection
+
+The desktop app or [`gybackend`](./gybackend-usage.md) must be running with its WebSocket gateway on, in the same version
+as `gyll` or a newer one.
+
+- `--url`, or `GYSHELL_URL` (also `GYSHELL_WS_URL`), or the port alone in `GYSHELL_WS_PORT` / `GYBACKEND_WS_PORT`. The
+  default is `ws://127.0.0.1:17888`. A variable that is set but empty is an error and not the default: it usually comes
+  from a script that lost the address.
+- `GYSHELL_TOKEN` holds the access token. `--token` works too, but other processes can see it.
+- `--timeout <seconds>` is for one answer, waiting not counted (default 15).
+
+When the address is not the default one, errors and the commands that list, open or change something name it in front of
+their first line on stderr: `gyll: [ws://host:port] ...`. `exec`, `wait`, `output`, `send`, `screen` and `history` do not;
+`--json` always has it as `gyshell`.
+
+### Trust and privacy
+
+- **What gyll runs is trusted like typing in the terminal.** GyShell's command policy (`config policy`) and its approvals
+  are for its own agent; they do not check `exec` or `send`. `config policy list` shows the mode as well, which decides
+  about commands on none of the lists. An agent with `gyll` can do what the user can do in these
+  tabs. Restrict it in the agent that uses gyll, for example with a rule for `gyll exec`.
+- `status` and `screen` say when text stands at a prompt that was typed and not sent. `exec` refuses such a tab: the shell
+  would run that text together with the command.
+- `status` and `agent sessions` show titles, cut to 60 characters, and never message previews. `agent transcript` reads
+  one named session.
+- Passwords, keys and tokens are shown as `[REDACTED]` in `config` and `rpc`. `--include-secrets` prints them. JSON that
+  still contains `[REDACTED]` is refused by `config settings set` and `config settings models`.
+- When the key of an SSH host has changed, gyll says so and says that only the user may decide. How to forget the old key is
+  shown in the app only.
+
+### Changing models
+
+`config settings set` merges a partial object into the settings, without `models` and the gateway. Models change one step at
+a time:
+
+```bash
+gyll config settings models '{"type":"setActiveProfile","id":"<profile-id>"}'
+gyll config settings models < change.json
+```
+
+A change is `upsertModel` (with `"model"`), `removeModel`, `upsertProfile` (with `"profile"`), `removeProfile`,
+`setActiveProfile` (each with `"id"`) or `setProfileEffort` (with `"profileId"`, `"role"`, `"effort"`). `upsertModel` and
+`upsertProfile` replace the whole entry with that `id`: start from `config settings get models --include-secrets` and send
+the change on stdin. A saved profile keeps its efforts; `config profile effort <level>` changes them.
+
+### Installation
+
+- macOS: the app contains `Contents/Resources/cli/bin/gyll`. Move GyShell to an Applications folder and accept the
+  first-run prompt, or choose **GyShell → Install 'gyll' Command…**. This links `/usr/local/bin/gyll` to the binary in the
+  app and edits no shell profile. The same menu repairs or removes the link.
+- Windows Setup: installs `resources\cli\bin\gyll.exe` and adds that folder to the user's PATH; uninstalling removes that
+  entry only. Start a new terminal or agent process afterwards. In Git Bash, put `MSYS_NO_PATHCONV=1` in front of commands
+  with paths of a Unix host, or Git Bash rewrites them; gyll refuses a rewritten path.
+- Windows Portable: does not change PATH. Use the Setup installer for a global `gyll`.
+- Linux deb/rpm/pacman: the package owns `/usr/bin/gyll`.
+- Linux AppImage/unpacked: the app offers to copy its CLI to `~/.local/bin/gyll` and says what to add to PATH if needed. A
+  copy is only ever replaced by a newer one.
+
+Local terminals of an installed GyShell have `gyll` first in their PATH. The command needs no Node.js.
+
+From the repository:
 
 ```bash
 npm run build:cli
-npm --silent run cli -- --help
 npm --silent run cli -- status
 ```
-
-To expose the development wrapper locally:
-
-```bash
-cd apps/cli
-npm link
-gyll --help
-```
-
-The npm workspace also exposes the `gyshell-cli` alias. Desktop installers expose
-the canonical `gyll` command using a separately executable Node SEA; users do not
-need Node.js, npm, Bun, or Electron's `ELECTRON_RUN_AS_NODE` mode.
-
-### Installed desktop packages
-
-- macOS: the app always contains `Contents/Resources/cli/bin/gyll`. After moving
-  GyShell to an Applications folder, accept the first-run prompt or choose
-  **GyShell → Install 'gyll' Command…**. This creates
-  `/usr/local/bin/gyll` as a link to the app-owned binary and never edits shell
-  profiles. The same menu can repair or uninstall the link.
-- Windows Setup: NSIS installs `resources\\cli\\bin\\gyll.exe`, adds that exact
-  directory to the user PATH, broadcasts the environment change, and removes
-  only that entry on uninstall. Start a new terminal/agent process after install.
-- Windows Portable: the portable artifact carries the CLI for GyShell's own local
-  terminals but intentionally does not mutate PATH. Use the Setup installer when
-  a global `gyll` command is required.
-- Linux deb/rpm/pacman: the package owns `/usr/bin/gyll`; install, upgrade, and
-  removal are handled by the package manager.
-- Linux AppImage/unpacked: the app offers an explicit setup that atomically copies
-  its CLI to `~/.local/bin/gyll`. It never links into the ephemeral AppImage mount
-  and never edits `.profile`, `.bashrc`, or `.zshrc`. Owned copies update only
-  when the bundled app version moves forward; opening an older retained AppImage
-  never silently downgrades the command. If `~/.local/bin` is not already on PATH,
-  the app shows the exact directory to add.
-
-Packaged GyShell local terminals place the bundled CLI directory first after the
-startup configuration of platform-default and common custom shells (bash, zsh,
-fish, Nu, POSIX sh/ksh, PowerShell/cmd, and csh/tcsh), including on first launch.
-Unknown shells retain the already-prepended parent PATH and log a diagnostic.
-
-### Connection and output contract
-
-```bash
-gyll --url ws://127.0.0.1:17888 status
-GYSHELL_TOKEN='<token>' gyll --url ws://192.168.1.8:17888 status
-gyll --pretty session list
-```
-
-Global configuration:
-
-- `--url`, `GYSHELL_URL`, or `GYSHELL_WS_URL`
-- `--token` or `GYSHELL_TOKEN`; the environment variable avoids shell history
-- `--timeout` or `GYSHELL_TIMEOUT_MS`
-- `GYSHELL_WS_PORT` / `GYBACKEND_WS_PORT` for the default local URL
-
-Success is written to stdout:
-
-```json
-{ "ok": true, "command": "status", "data": { "pong": true, "ts": 123 } }
-```
-
-Failure is written to stderr. Exit codes are `2` for usage, `3` for connection,
-`4` for RPC/runtime failure, and `5` for timeout.
-
-### Common agent workflows
-
-```bash
-# Sessions
-gyll session list
-gyll session create
-gyll session get --session-id '<id>'
-gyll session rename --session-id '<id>' --title 'Investigate failure'
-gyll session delete --session-id '<id>'
-
-# Submit and inspect work
-gyll chat send --message 'Run tests and fix failures'
-gyll chat send --session-id '<id>' --message 'Continue' --wait
-printf '%s' 'Long prompt' | gyll chat send --stdin --wait
-gyll chat wait --session-id '<id>' --wait-timeout 600000
-gyll chat stop --session-id '<id>'
-
-# Images (repeat --image)
-gyll chat send --message 'Inspect these screenshots' --image one.png --image two.jpg
-
-# Approval is always explicit
-gyll approval reply --approval-id '<id>' --decision allow
-gyll approval reply --backend-message-id '<id>' --decision deny
-
-# Terminal tabs
-gyll terminal list
-gyll terminal create --type local --cwd /workspace
-gyll terminal create --type ssh --connection-id '<saved-connection-id>'
-gyll terminal write --terminal-id '<id>' --data 'npm test' --enter
-gyll terminal buffer --terminal-id '<id>' --from-offset 0
-
-# Runtime configuration
-gyll profile list
-gyll profile use --profile-id '<id>'
-gyll profile effort --level high                      # the active profile's chat effort
-gyll profile effort --level off --profile-id '<id>' --role action
-gyll skill enable --name '<name>'
-gyll tool disable --kind mcp --name '<name>'
-gyll policy add --list asklist --rule 'git push*'
-```
-
-`chat send` returns immediately by default. Add `--wait` to wait until the
-session completes, needs approval, or reaches `--wait-timeout`. A timeout returns
-the latest session with `status: "running"`; it does not stop the task. The old
-headless spellings remain as convenience aliases: `gyll run <message>` means
-`chat send --wait`, and `gyll hook <message>` means `chat send`.
-
-Images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) reach the model only when every
-model of the active profile has **Accepts Images** turned on; otherwise the
-profile works text-only.
-
-`profile effort` sets what the chat effort switch sets: by default the `main`
-role of the active profile. Levels are `off`, `minimal`, `low`, `medium`,
-`high`, `xhigh`, and `max`; a level the model does not offer runs at the
-next higher level it offers (or, if there is none, the next lower one). A Global profile has one effort (`--role main` only), and a
-role whose model is not a reasoning model has no effort; both are refused.
-
-### Settings and raw RPC
-
-`settings get` recursively redacts credential-shaped fields. Use
-`--include-secrets` only when the caller truly needs them.
-
-`settings set` refuses `models`. Model settings change one named change at a
-time with `settings change-models`, which answers with the stored settings,
-redacted like `settings get`.
-
-```bash
-gyll settings get
-gyll settings set --json '{"memory":{"enabled":true}}'
-gyll settings change-models --json '{"type":"setActiveProfile","id":"<profile-id>"}'
-gyll settings change-models --json '{"type":"removeModel","id":"<model-id>"}'
-gyll settings change-models --file change.json
-gyll rpc gateway:ping
-gyll rpc session:get --params '{"sessionId":"<id>"}'
-```
-
-A change is one of `upsertModel` (with `"model"`), `removeModel`,
-`upsertProfile` (with `"profile"`), `removeProfile`, `setActiveProfile` (each
-with `"id"`), or `setProfileEffort` (with `"profileId"`, `"role"`, and
-`"effort"`). `upsertModel` and `upsertProfile` replace the whole entry with that
-`id`, so start from `settings get --include-secrets`: a model copied from the
-redacted output would store `[REDACTED]` as its API key. A saved profile keeps
-its stored efforts; change them with `setProfileEffort` or `profile effort`.
-
-`rpc` is an explicit escape hatch and can return sensitive data when invoking a
-low-level method such as `settings:get`; callers own that risk.
 
 ## 中文
 
-### 定位
+`gyll` 让其他 agent（Claude Code、Codex、Cursor 等）通过自己的 bash 工具使用正在运行的 GyShell：在它的终端标签页（本地和
+SSH）里执行命令、修改远程主机上的文件、应答交互式程序，以及把任务交给 GyShell 自己的 agent。用户在应用里能看到全部过程。
 
-现在的 `gyll` 是面向 agent 的纯命令控制面，不是历史上的交互式 TUI。
-每次调用只执行一个操作、输出一个 JSON envelope，然后退出。它与 Mobile Web
-使用相同的 WebSocket gateway，因此需要先启动桌面端或 `gybackend` 并启用网关。
+```bash
+gyll status                                     # 先看这里：标签页、连接、待审批
+gyll open web --title work                      # 用已保存的连接 "web" 打开标签页
+gyll exec -t work -- 'cd /srv/app && make test' # stdout 是输出，退出码就是命令的退出码
+gyll file edit -t work /srv/app/app.conf --old 'port = 80' --new 'port = 8080'
+gyll agent run -- '在标签页 "work" 里查明 nginx 为什么起不来，不要改动任何东西。'
+```
 
-### 构建与运行
+### 让你的 agent 学会使用
+
+`gyll` 内置了与自身版本一致的 skill：
+
+```bash
+gyll skill install                          # 写入 ~/.agents/skills/gyll
+gyll skill install --dir ~/.claude/skills   # 写入其他 skills 目录下的 gyll/
+gyll guide                                  # 直接输出同样的内容，可按主题查看
+```
+
+该命令会同时删除同一目录下旧的 `gyll-gyshell-control`（其中的命令已不存在）。升级 GyShell 后请再执行一次。
+
+### 命令
+
+`gyll help` 只有一屏，`gyll help <命令>` 是完整说明。
+
+| 命令 | 作用 |
+| --- | --- |
+| `status` | GyShell 的版本、地址、主机和数据目录；标签页的状态、目录和正在运行的命令；已保存的连接；正在工作的会话；待审批 |
+| `open [<连接>]`、`close`、`reconnect` | 标签页。`open` 在标签页可以接受命令时返回，并输出它的 id |
+| `exec -t <标签页> -- <命令>` | 执行命令，或从 stdin 读取多行脚本 |
+| `wait`、`output`、`interrupt`、`history` | 继续等待、读取（剩余）输出、按 Ctrl+C、列出标签页的历史命令 |
+| `send`、`screen` | 输入文字和按键；读取渲染后的屏幕，可等待某段文字出现或输出静止 |
+| `file read、write、edit、ls、stat、mkdir、mv、rm` | 标签页所在机器上的文件 |
+| `file put、get、copy、wait` | 本机与标签页机器之间、两个标签页机器之间的复制 |
+| `agent run、wait、stop` | 把任务交给 GyShell 的 agent，输出最终回复 |
+| `agent approvals、approve、deny` | agent 请求批准的命令 |
+| `agent sessions、transcript、rename、delete` | agent 的对话会话 |
+| `config profile、skill、tool、memory、policy、settings、agent-setting` | GyShell 及其 agent 的配置 |
+| `rpc <方法> ['<json>']` | 直接调用网关方法，用于没有对应命令的情况 |
+| `guide`、`skill install`、`help`、`--version` | 不需要 GyShell 正在运行 |
+
+只有当前配置（Profile）中所有模型都开启 **接受图片** 时，`agent run --image <文件>` 的图片才会发送给模型。
+
+### 约定
+
+- **stdout 只有结果**，因此 `gyll exec -t web --full -- cat x.json | jq .` 可以直接使用。状态、省略说明和下一步写到 stderr，
+  每行以 `gyll:` 开头。
+- **退出码**：`exec` 和 `wait` 返回命令自身的退出码；`124` 表示尚未结束、仍在运行；`125` 表示 gyll 未能完成或结果未知。
+  其他命令只返回 `0`、`124` 或 `125`。`send` 在按键发出后即返回 `0`，即使接收按键的命令仍在运行；JSON 中的 `state` 会说明。
+- **`--json`** 在 stdout 输出一个 JSON 文档，出错时也是：`{"ok":false,"error":{"code","message","hint"}}`。
+- **等待**：默认等待 50 秒，可用 `--wait <秒>` 调整。gyll 离开从不会结束命令：超时、被截断或被杀死后命令仍在运行，stderr
+  会给出继续等待的命令。`--until <正则>` 在某行输出匹配时以 0 结束等待；如果命令正常结束却没有出现匹配的行，退出码为 125。
+- **长输出** 缩短为 16 KB（开头和结尾），中间有一行标记，stderr 给出读取其余部分的命令；`--full` 输出全部。GyShell 会保留
+  标签页最近命令的输出，重启后仍在；已关闭标签页的输出保留到 GyShell 退出。
+- **已存在的文件** 会被 `file write`、`put` 和 `get` 替换；`file copy` 会拒绝，除非加上 `--overwrite`；`file mv` 总是拒绝。
+  被替换的文件保留原权限；新文件沿用源文件的权限（与 `cp` 相同），`file write` 新建的是普通文件。
+- **`agent run`** 在 agent 给出回复时以 `0` 退出。stderr 和 JSON 中的 `activity` 会说明它执行了多少条命令、修改了多少个文件，因为
+  回复可能声称做了并未做的事。
+- **标签页** 用 id 或标题指定，先精确匹配，再忽略大小写匹配，从不猜测。id 不会被重复使用。`status` 会写明标签页所属的已保存连接
+  （JSON 中为 `connection`），因为多个连接可能使用同一地址；无法确定时（例如该连接已被修改）则不写。
+- **`by: "external"`**（"a gyll client"）：GyShell 无法知道是哪个程序使用了 gyll，不一定是当前提问的这个。
+- **状态**：目录和变量保留在标签页中，与手动输入一样。包含 `exit`、`exec` 或 `set -e` 的脚本在子 shell 中运行，以免结束标签页
+  的 shell，stderr 会说明。
+- `exec` 支持 bash、zsh 和 PowerShell。其他 shell 的标签页可以使用 `send` 和 `screen`。
+
+### 连接
+
+桌面端或 [`gybackend`](./gybackend-usage.md) 必须正在运行并开启 WebSocket 网关，版本与 `gyll` 相同或更新。
+
+- 地址：`--url`，或 `GYSHELL_URL`（也可用 `GYSHELL_WS_URL`），或只用 `GYSHELL_WS_PORT` / `GYBACKEND_WS_PORT` 指定端口。默认为
+  `ws://127.0.0.1:17888`。变量已设置但为空会报错，而不是使用默认地址：这通常说明脚本丢失了地址。
+- `GYSHELL_TOKEN` 是访问令牌。也可以用 `--token`，但其他进程能看到它。
+- `--timeout <秒>` 是单次应答的时限，不含等待时间（默认 15）。
+
+地址不是默认地址时，错误信息以及列出、打开或修改内容的命令会在 stderr 第一行开头写明地址：`gyll: [ws://host:port] ...`。
+`exec`、`wait`、`output`、`send`、`screen` 和 `history` 不写；`--json` 中始终有 `gyshell` 字段。
+
+### 信任与隐私
+
+- **gyll 执行的内容等同于用户在终端里输入。** GyShell 的命令策略（`config policy`）和审批只针对它自己的 agent，不检查 `exec`
+  或 `send`。`config policy list` 也会显示策略模式，它决定不在任何列表中的命令如何处理。拥有 `gyll` 的 agent 能做用户在这些标签页里能做的一切；如需限制，请在使用 gyll 的 agent 一侧设置，例如为
+  `gyll exec` 添加规则。
+- 提示符后有已输入但未发送的文字时，`status` 和 `screen` 会说明；`exec` 会拒绝这样的标签页，否则 shell 会把这段文字和命令
+  一起执行。
+- `status` 和 `agent sessions` 只显示标题（截断到 60 个字符），从不显示消息预览。`agent transcript` 只读取指定的一个会话。
+- `config` 和 `rpc` 中的密码、密钥和令牌显示为 `[REDACTED]`，`--include-secrets` 才会输出原值。仍包含 `[REDACTED]` 的 JSON 会被
+  `config settings set` 和 `config settings models` 拒绝。
+- SSH 主机密钥发生变化时，gyll 会说明情况并指出只有用户可以决定；如何清除旧密钥只在应用内显示。
+
+### 修改模型
+
+`config settings set` 把部分对象合并到设置中，不包括 `models` 和网关。模型每次修改一项：
+
+```bash
+gyll config settings models '{"type":"setActiveProfile","id":"<profile-id>"}'
+gyll config settings models < change.json
+```
+
+可用的变更：`upsertModel`（带 `"model"`）、`removeModel`、`upsertProfile`（带 `"profile"`）、`removeProfile`、`setActiveProfile`
+（均带 `"id"`）和 `setProfileEffort`（带 `"profileId"`、`"role"`、`"effort"`）。`upsertModel` 与 `upsertProfile` 会整体替换同 `id`
+的条目，请基于 `config settings get models --include-secrets` 的输出修改，并通过 stdin 提交。已保存的配置会保留其强度，用
+`config profile effort <强度>` 修改。
+
+### 安装
+
+- macOS：应用内置 `Contents/Resources/cli/bin/gyll`。把 GyShell 移入 Applications 目录，接受首次启动提示，或选择
+  **GyShell → Install 'gyll' Command…**。它只创建 `/usr/local/bin/gyll` 链接，不修改 shell profile；同一菜单可修复或移除。
+- Windows Setup：安装 `resources\cli\bin\gyll.exe` 并把该目录加入用户 PATH，卸载时只删除这一项。安装后请重新启动终端或
+  agent 进程。在 Git Bash 中，带 Unix 主机路径的命令前请加 `MSYS_NO_PATHCONV=1`，否则路径会被改写；gyll 会拒绝被改写的路径。
+- Windows Portable：不修改 PATH。需要全局 `gyll` 时请使用 Setup 安装包。
+- Linux deb/rpm/pacman：由安装包提供 `/usr/bin/gyll`。
+- Linux AppImage/unpacked：应用会询问是否把 CLI 复制到 `~/.local/bin/gyll`，需要时提示应加入 PATH 的目录。已有副本只会被更新的
+  版本替换。
+
+已安装的 GyShell 的本地终端会把 `gyll` 放在 PATH 首位。该命令不需要 Node.js。
+
+在仓库中：
 
 ```bash
 npm run build:cli
-npm --silent run cli -- --help
 npm --silent run cli -- status
-
-cd apps/cli
-npm link
-gyll --help
 ```
-
-开发用 npm workspace 也提供 `gyshell-cli` 别名。桌面发行包提供的是规范的
-`gyll` 命令，并将同一套命令代码构建为独立 Node SEA；目标机器不需要安装
-Node.js、npm、Bun，也不依赖 Electron 的 `ELECTRON_RUN_AS_NODE`。
-
-### 桌面安装包中的 CLI
-
-- macOS：App 始终内置 `Contents/Resources/cli/bin/gyll`。先把 GyShell 移入
-  Applications 目录，再接受首次启动提示，或选择
-  **GyShell → Install 'gyll' Command…**；它只会创建
-  `/usr/local/bin/gyll` symlink，不修改任何 shell profile。相同菜单可修复或卸载。
-- Windows Setup：NSIS 把 `gyll.exe` 安装到 `resources\\cli\\bin`，精确加入用户
-  PATH，并在卸载时只删除这一项。安装后需重启已有 Terminal/agent 进程。
-- Windows Portable：便携包不会修改 PATH；如需全局 `gyll`，请使用 Setup 安装包。
-- Linux deb/rpm/pacman：安装包直接拥有 `/usr/bin/gyll`，升级与卸载由包管理器负责。
-- Linux AppImage/unpacked：用户明确同意后，App 会原子复制 CLI 到
-  `~/.local/bin/gyll`，不会链接到临时 mount，也不会修改 `.profile`、`.bashrc`
-  或 `.zshrc`。只有 App 版本向前升级时才会自动更新已有副本，打开保留的旧
-  AppImage 不会静默降级命令。若该目录尚未位于 PATH，App 会显示需要添加的准确目录。
-
-已打包 GyShell 会在平台默认及常见自定义 shell（bash、zsh、fish、Nu、POSIX
-sh/ksh、PowerShell/cmd、csh/tcsh）完成启动配置后，再把 App 内 CLI 目录放到
-Local Terminal 的 PATH 首位，因此首次启动时也可直接运行 `gyll`。无法识别的
-shell 会保留父进程中已前置的 PATH，并写入诊断日志。
-
-### 关键约定
-
-- 默认连接 `ws://127.0.0.1:17888`。
-- 推荐用 `GYSHELL_TOKEN` 传 token，避免写入 shell history。
-- 成功只向 stdout 写一条 JSON；失败只向 stderr 写一条 JSON。
-- 所有审批必须由 `approval reply` 显式完成，不会自动批准。
-- `chat send` 默认异步返回；加 `--wait` 后等待完成、待审批或超时。
-- 只有当前配置（Profile）中所有模型都开启 **接受图片** 时，`--image` 附带的图片才会发送给模型；否则该配置只发送文本。
-- `profile effort --level <off|minimal|low|medium|high|xhigh|max>` 设置聊天强度开关对应的强度，默认是当前配置的 `main` 角色；全局配置只有 `main` 一个强度，非推理模型的角色没有强度，这两种情况都会被拒绝。
-- `settings get` 默认递归脱敏；只有显式 `--include-secrets` 才返回凭据。
-- `settings set` 不能修改 `models`。模型设置请用 `settings change-models`，每次提交一个变更：`upsertModel`、`removeModel`、`upsertProfile`、`removeProfile`、`setActiveProfile` 或 `setProfileEffort`，例如：
-
-  ```bash
-  gyll settings change-models --json '{"type":"setActiveProfile","id":"<profile-id>"}'
-  ```
-
-  `upsertModel` 与 `upsertProfile` 会整体替换同 `id` 的条目，请基于 `settings get --include-secrets` 的输出修改，否则 API Key 会被保存为 `[REDACTED]`。
-- `rpc` 是高级逃生口，调用者需要自行承担低层接口和敏感数据风险。
-
-完整命令列表以 `gyll --help` 为准，上方英文部分包含常见 agent 工作流示例。

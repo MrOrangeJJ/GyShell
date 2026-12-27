@@ -1,0 +1,468 @@
+// The slim card of a tool call (ToolCard.tsx). The heights of a closed card are fixed, whatever its text and the panel's
+// width: chatRowHeightEstimate.ts counts with the same numbers (CLOSED_CARD_*), so scrolling does not jump.
+.tool-card {
+  --tool-card-header-height: 26px;
+  --tool-card-line-height: 17px;
+  --tool-card-output-line-height: 16px;
+  --tool-card-tone: color-mix(in srgb, var(--fg) 10%, transparent);
+
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--tool-card-tone);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 3%, var(--panel-bg));
+  container: tool-card / inline-size;
+
+  &.is-error {
+    --tool-card-tone: color-mix(in srgb, var(--danger) 38%, transparent);
+  }
+  &.is-warning {
+    --tool-card-tone: color-mix(in srgb, var(--warning) 38%, transparent);
+  }
+}
+
+.tool-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tool-card-header-height);
+  padding: 0 8px;
+  cursor: pointer;
+  user-select: none;
+
+  &:hover {
+    background: color-mix(in srgb, var(--fg) 4%, transparent);
+  }
+}
+
+.tool-card-toggle {
+  display: flex;
+  // the note keeps its width first, but a long one never takes more than half of the line from the title
+  flex: 1 1 0;
+  align-items: center;
+  gap: 7px;
+  min-width: 50%;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg);
+  font: 600 12.5px/1.3 var(--font-ui);
+  text-align: left;
+  cursor: inherit;
+
+  &:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  code {
+    font: 500 11.5px/1.3 var(--font-mono);
+  }
+}
+
+.tool-card-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--fg-muted);
+
+  .tool-card.command.is-neutral & {
+    color: var(--success);
+  }
+  .tool-card.command.is-neutral &:has(.spin) {
+    color: var(--accent);
+  }
+  .tool-card.is-error & {
+    color: var(--danger);
+  }
+  .tool-card.is-warning & {
+    color: var(--warning);
+  }
+}
+
+.tool-card-title {
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  > :only-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tool-card.is-open & {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.tool-card-verb {
+  flex: none;
+}
+
+// The folder gives way first, from its end; the file's name stays.
+.tool-card-path {
+  display: flex;
+  min-width: 0;
+  font: 400 11.5px/1.45 var(--font-mono);
+
+  > :first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--fg-muted);
+    text-overflow: ellipsis;
+  }
+  > :last-child {
+    flex: 0 0 auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tool-card.is-open & {
+    flex-wrap: wrap;
+
+    > :last-child {
+      overflow-wrap: anywhere;
+    }
+  }
+}
+
+.tool-card-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font: 11px/1.3 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  strong {
+    font-weight: 600;
+  }
+  .tool-card.is-error & strong {
+    color: var(--danger);
+  }
+  .tool-card.is-warning & strong {
+    color: var(--warning);
+  }
+}
+
+.tool-card-tab {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  color: var(--fg-faint);
+  font: 11px/1.3 var(--font-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.show-in-terminal,
+.tool-card-action,
+.tool-card-copy {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: 11px/1 var(--font-ui);
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--fg) 10%, transparent);
+    color: var(--fg);
+  }
+  &:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 0;
+  }
+  &:disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
+}
+
+.show-in-terminal > span {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-card-chevron {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--fg-faint);
+}
+
+.tool-card-body {
+  // in line with the title
+  padding: 0 8px 6px 28px;
+
+  .tool-card:not(.is-open) & {
+    cursor: pointer;
+  }
+  // a command without an intent and without output is all in the header
+  &:empty {
+    display: none;
+  }
+}
+
+.tool-card-line,
+.tool-card-preview,
+.tool-card-input pre,
+.tool-card-output {
+  margin: 0;
+  font-family: var(--font-mono);
+  user-select: text;
+}
+
+.tool-card-line {
+  overflow: hidden;
+  color: color-mix(in srgb, var(--accent) 78%, var(--fg));
+  font-size: 11.5px;
+  line-height: var(--tool-card-line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-card-preview {
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: var(--tool-card-output-line-height);
+
+  > span {
+    display: block;
+    height: var(--tool-card-output-line-height);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: pre;
+  }
+}
+
+.tool-card-fold {
+  color: var(--fg-faint);
+  font: 11px var(--font-ui);
+  line-height: var(--tool-card-output-line-height);
+  user-select: none;
+
+  &::before {
+    content: '⋯ ';
+  }
+}
+
+.tool-card-input {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+
+  pre {
+    flex: 1;
+    min-width: 0;
+    max-height: 240px;
+    overflow: hidden;
+    color: color-mix(in srgb, var(--accent) 78%, var(--fg));
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+}
+
+.tool-card-result {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  border-top: 1px dashed color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg-muted);
+  font: 11px/1.4 var(--font-ui);
+
+  > span {
+    flex: 1;
+    min-width: 0;
+    padding: 3px 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+.tool-card-output {
+  max-height: 340px;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+
+  &:focus-visible {
+    outline: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
+    outline-offset: 2px;
+  }
+}
+
+// Only the card in use takes the wheel; over any other card the chat scrolls on.
+.tool-card.is-scroll-active,
+.tool-card:focus-within {
+  .tool-card-output,
+  .tool-card-input pre {
+    overflow-y: auto;
+  }
+}
+
+.diff-count.add {
+  color: var(--success);
+}
+.diff-count.del {
+  color: var(--danger);
+}
+
+// The state and the title need the room most: names give way to icons.
+@container tool-card (max-width: 440px) {
+  .show-in-terminal > span,
+  .tool-card-action > span,
+  .tool-card-tab {
+    display: none;
+  }
+}
+
+// ── Approval ────────────────────────────────────────────────────────────────
+.approval-card {
+  padding: 8px 10px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warning) 5%, var(--panel-bg));
+}
+
+.approval-card-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 20px;
+  color: var(--fg);
+  font: 600 12.5px/1.3 var(--font-ui);
+
+  > svg {
+    flex: none;
+    color: var(--warning);
+  }
+  .tool-card-tab {
+    margin-left: auto;
+    color: var(--fg-muted);
+    font-weight: 400;
+  }
+}
+
+.approval-card-command {
+  // always scrolls, without a click first: nothing of it may stay unseen for lack of knowing how
+  max-height: min(320px, 38vh);
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  overflow: auto;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--fg);
+  font: 12px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+  white-space: pre-wrap;
+
+  &:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 0;
+  }
+}
+
+.approval-card-hint {
+  margin-top: 4px;
+  color: var(--warning);
+  font: 11px/1.4 var(--font-ui);
+
+  button {
+    margin-left: 8px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+}
+
+.terminal-key {
+  margin: 0 3px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--fg) 28%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg);
+  font: 600 0.88em/1.35 var(--font-ui);
+  white-space: nowrap;
+}
+
+.approval-card-intent {
+  margin-top: 6px;
+  color: var(--fg-muted);
+  font: 11.5px/1.45 var(--font-ui);
+  overflow-wrap: anywhere;
+
+  bdi {
+    color: var(--fg);
+  }
+}
+
+.approval-card-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 9px;
+
+  button {
+    height: 26px;
+    padding: 0 16px;
+    border: 1px solid color-mix(in srgb, var(--fg) 20%, transparent);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--fg) 8%, transparent);
+    color: var(--fg);
+    font: 600 12px/1 var(--font-ui);
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--fg) 14%, transparent);
+    }
+    &:focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: 2px;
+    }
+    &:disabled {
+      cursor: not-allowed;
+      opacity: 0.4;
+    }
+
+    &.is-allow {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--panel-bg);
+
+      &:hover:not(:disabled) {
+        background: color-mix(in srgb, var(--accent) 88%, var(--fg));
+      }
+    }
+  }
+}

@@ -1,18 +1,19 @@
 import {
+  UiUpdateBootstrapBuffer,
   applyRenameToUnloadedSession,
   applyUiUpdate,
   applyUiUpdateToUnloadedSession,
   autoTitle,
   cloneSessionRecord,
   createSessionRecord,
-  createUnloadedRenamedSession,
   createSessionState,
+  createUnloadedRenamedSession,
+  normalizeDisplayText,
   normalizeMobileSessionSummaries,
   normalizeSessionPreview,
-  normalizeDisplayText,
   previewFromSession,
   readMatchingMobileSessionSnapshot,
-  UiUpdateBootstrapBuffer,
+  settleQuestion,
 } from "./session-store";
 import type { ChatMessage } from "./types";
 import {
@@ -270,6 +271,26 @@ runCase(
     );
   },
 );
+
+runCase("mobile knows by itself what became of a question it answered", () => {
+  const message = (id: string, type: ChatMessage["type"], backendMessageId: string): ChatMessage => ({
+    id, type, backendMessageId, role: "assistant", content: "rm x", timestamp: 1,
+  });
+  const question = message("q", "ask", "call-1");
+  const started = message("c", "command", "call-1");
+  const rows = (messages: ChatMessage[]) =>
+    messages.map(({ type, metadata }) => `${type}:${metadata?.decision ?? "-"}`).join();
+  const allowed = settleQuestion([question], "q", "allow");
+  assertEqual(rows(allowed), "ask:allow", "the answer is shown");
+  assertEqual(rows(settleQuestion(allowed, "q", "unanswered")), "ask:allow", "and stands");
+  assertEqual(rows(settleQuestion([question, started], "q", "unanswered")), "command:-", "a started command is never said not to have run");
+  const session = createSessionState("s1", "Chat");
+  session.messages = [question];
+  applyUiUpdate(session, { type: "ADD_MESSAGE", sessionId: "s1", message: message("d", "command", "call-2") });
+  assertEqual(rows(session.messages), "ask:-,command:-", "another command leaves the question alone");
+  applyUiUpdate(session, { type: "ADD_MESSAGE", sessionId: "s1", message: started });
+  assertEqual(rows(session.messages), "command:-,command:-", "its own row takes its place");
+});
 
 runCase("mobile SESSION_RENAMED updates the session title", () => {
   const session = createSessionState("s1", "New Chat");

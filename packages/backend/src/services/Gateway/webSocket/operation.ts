@@ -13,6 +13,8 @@ export interface WebSocketOperationContext {
   bridges: WebSocketGatewayBridges;
   /** Whether the client is connected from the machine GyShell runs on. */
   isSameMachine: boolean;
+  /** Aborts when the client's connection ends: an operation that waits must stop waiting then. */
+  signal: AbortSignal;
   logger: { error(message: string, error?: unknown): void };
 }
 
@@ -66,7 +68,10 @@ export function bridgeOperation<
     /** The error message when this gateway has no such bridge method, when it does not simply name the method. */
     unavailable?: string;
     /** The arguments of the bridge method, read from the request in the order their errors are reported in. */
-    params?: (params: RpcParams) => [...Args];
+    params?: (
+      params: RpcParams,
+      context: WebSocketOperationContext,
+    ) => [...Args];
     /** The answer; left out, it is what the bridge method returned. */
     answer?: (
       returned: Awaited<ReturnType<BridgeMethod<Name, Method>>>,
@@ -75,14 +80,15 @@ export function bridgeOperation<
     failure?: (error: unknown) => unknown;
   } = {},
 ): WebSocketOperation {
-  return async (params, { method, bridges }) => {
+  return async (params, context) => {
+    const { method, bridges } = context;
     const bridge = bridges[bridgeName] as
       | Record<Method, ((...args: unknown[]) => unknown) | undefined>
       | undefined;
     if (!bridge?.[methodName]) {
       throw unavailable(method, definition.unavailable);
     }
-    const args = definition.params ? definition.params(params) : [];
+    const args = definition.params ? definition.params(params, context) : [];
     let returned: unknown;
     try {
       returned = await bridge[methodName](...args);

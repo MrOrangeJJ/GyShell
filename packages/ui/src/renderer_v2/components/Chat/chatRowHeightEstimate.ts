@@ -4,6 +4,7 @@ import {
   type ChatMessageGeometry,
   type ChatTextGeometryShape,
 } from '@gyshell/shared'
+import { resolveOutputPreviewRows } from './commandPresentation'
 
 export type ChatEstimatedRowKind = 'assistant' | 'user' | 'boundary'
 
@@ -35,26 +36,28 @@ const estimateMarkdownImagesHeight = (text: string): number => {
   return height
 }
 
-// These are the established fallbacks used before geometry became content-aware.
-// They remain the lower bound for special rows so an unloaded row does not
-// visibly collapse while its bounded payload is being hydrated.
-const EXPANDED_COMMAND_MIN_HEIGHT = 168
-const EXPANDED_TOOL_CALL_MIN_HEIGHT = 150
-const COLLAPSED_FILE_EDIT_BANNER_HEIGHT = 38
-const COLLAPSED_SUB_TOOL_BANNER_HEIGHT = 38
+// A closed tool card has a fixed height for its number of lines (toolCard.scss uses the same numbers): the header, the
+// command below an intent, one row per line of the output's excerpt, and the row's own spacing.
+const CLOSED_CARD_HEADER_HEIGHT = 28
+const CLOSED_CARD_INPUT_LINE_HEIGHT = 17
+const CLOSED_CARD_OUTPUT_LINE_HEIGHT = 16
+const CLOSED_CARD_BODY_PADDING = 6
+const TOOL_ROW_SPACING = 8
+const OPEN_CARD_INPUT_LINE_HEIGHT = 17.25
+const OPEN_CARD_INPUT_MAX_HEIGHT = 240
+const OPEN_CARD_RESULT_LINE_HEIGHT = 27
+const OPEN_CARD_OUTPUT_LINE_HEIGHT = 16.7
+const OPEN_CARD_OUTPUT_MAX_HEIGHT = 340
+const OPEN_CARD_HORIZONTAL_PADDING = 70
+
+const COLLAPSED_SUB_TOOL_ROW_HEIGHT = 30
 const STREAMING_REASONING_BANNER_HEIGHT = 160
-const COMPACTION_BANNER_HEIGHT = 38
-const EXPANDED_ASK_BANNER_HEIGHT = 132
+const COMPACTION_BANNER_HEIGHT = 42
+const APPROVAL_CARD_CHROME = 120
+const APPROVAL_COMMAND_MAX_HEIGHT = 320
 const ALERT_BANNER_HEIGHT = 118
 const COMPACTION_BOUNDARY_HEIGHT = 40
-
-const BANNER_HEADER_HEIGHT = 32
-const BANNER_ROW_CHROME = 28
-const BANNER_CONTENT_VERTICAL_PADDING = 24
-const BANNER_CONTENT_LINE_GAP = 6
-const BANNER_CONTENT_MAX_HEIGHT = 220
-const BANNER_MAX_HEIGHT = 300
-const ESTIMATED_BANNER_LINE_HEIGHT = 17
+const REASONING_ROW_CHROME = 28
 const ESTIMATED_BANNER_OUTPUT_LINE_HEIGHT = 16.8
 
 export interface ChatTextHeightBucket {
@@ -78,6 +81,8 @@ export interface ChatRowHeightEstimate {
   diffShape?: ChatTextHeightShape | null
   detailsShape?: ChatTextHeightShape | null
   bannerKind?: ChatMessage['type'] | 'boundary' | null
+  /** The user opened the card: it shows its whole text. */
+  isOpen?: boolean
 }
 
 export interface ResolveChatRowHeightEstimateOptions {
@@ -233,44 +238,59 @@ const estimateWrappedTextHeight = (
   return wrappedLineCount * lineHeight + shape.blankLineCount * blankLineHeight
 }
 
-const estimateExpandedBannerHeight = (
+const isEmptyShape = (shape: ChatTextHeightShape | null | undefined): boolean =>
+  !shape || shape.lineBuckets.length === 0
+
+/** A closed card's rows below its header: independent of the width, since each line is cut to one row. */
+const closedCardBodyHeight = (
+  hasInputLine: boolean,
+  outputShape: ChatTextHeightShape | null,
+): number => {
+  const { shown, hidden } = resolveOutputPreviewRows(
+    getChatTextShapeLineCount(outputShape),
+  )
+  const outputRows = shown + (hidden > 0 ? 1 : 0)
+  return hasInputLine || outputRows > 0
+    ? CLOSED_CARD_BODY_PADDING +
+        (hasInputLine ? CLOSED_CARD_INPUT_LINE_HEIGHT : 0) +
+        outputRows * CLOSED_CARD_OUTPUT_LINE_HEIGHT
+    : 0
+}
+
+const estimateOpenCardBodyHeight = (
   estimate: ChatRowHeightEstimate,
   viewportWidth: number | null | undefined,
-  minimumHeight: number,
 ): number => {
-  const commandHeight = estimate.textShape
-    ? estimateWrappedTextHeight(
-        estimate.textShape,
-        viewportWidth,
-        ESTIMATED_BANNER_LINE_HEIGHT,
-        5,
-        40,
-      )
-    : 0
-  const outputHeight = estimate.outputShape
-    ? estimateWrappedTextHeight(
-        estimate.outputShape,
-        viewportWidth,
-        ESTIMATED_BANNER_OUTPUT_LINE_HEIGHT,
-        5,
-        40,
-      )
-    : 0
-  const bodyHeight = Math.min(
-    BANNER_CONTENT_MAX_HEIGHT,
-    Math.max(
-      44,
-      BANNER_CONTENT_VERTICAL_PADDING +
-        commandHeight +
-        (outputHeight > 0 ? BANNER_CONTENT_LINE_GAP + outputHeight : 0),
-    ),
-  )
-  return Math.min(
-    BANNER_MAX_HEIGHT,
-    Math.max(
-      minimumHeight,
-      BANNER_HEADER_HEIGHT + bodyHeight + BANNER_ROW_CHROME,
-    ),
+  const textHeight = (
+    shape: ChatTextHeightShape | null | undefined,
+    lineHeight: number,
+    maxHeight: number,
+  ): number =>
+    shape && !isEmptyShape(shape)
+      ? Math.min(
+          maxHeight,
+          estimateWrappedTextHeight(
+            shape,
+            viewportWidth,
+            lineHeight,
+            lineHeight,
+            OPEN_CARD_HORIZONTAL_PADDING,
+          ),
+        )
+      : 0
+  return (
+    CLOSED_CARD_BODY_PADDING +
+    textHeight(
+      estimate.textShape,
+      OPEN_CARD_INPUT_LINE_HEIGHT,
+      OPEN_CARD_INPUT_MAX_HEIGHT,
+    ) +
+    OPEN_CARD_RESULT_LINE_HEIGHT +
+    textHeight(
+      estimate.outputShape,
+      OPEN_CARD_OUTPUT_LINE_HEIGHT,
+      OPEN_CARD_OUTPUT_MAX_HEIGHT,
+    )
   )
 }
 
@@ -279,26 +299,19 @@ const estimateBannerContentDelta = (
   viewportWidth: number | null | undefined,
 ): number => {
   const kind = estimate.bannerKind
-  if (!kind) return 0
-
-  if (kind === 'command') {
-    return estimateExpandedBannerHeight(
-      estimate,
-      viewportWidth,
-      EXPANDED_COMMAND_MIN_HEIGHT,
-    )
+  if (kind === 'command' || kind === 'tool_call') {
+    return estimate.isOpen
+      ? estimateOpenCardBodyHeight(estimate, viewportWidth)
+      : 0
   }
-  if (kind === 'tool_call') {
-    return estimateExpandedBannerHeight(
-      estimate,
-      viewportWidth,
-      EXPANDED_TOOL_CALL_MIN_HEIGHT,
+  if (kind === 'ask' && estimate.textShape) {
+    return Math.min(
+      APPROVAL_COMMAND_MAX_HEIGHT,
+      estimateWrappedTextHeight(estimate.textShape, viewportWidth, 18, 18, 72),
     )
   }
 
-  // Non-expanded special banners use their fixed fallback. Streaming reasoning
-  // is the one exception: its existing 160px fallback is a lower bound for the
-  // visible output body, not an additional amount to add twice.
+  // Streaming reasoning: its fixed height is a lower bound for the visible output body, not an amount to add twice.
   if (kind === 'reasoning' && estimate.outputShape) {
     const outputHeight = estimateWrappedTextHeight(
       estimate.outputShape,
@@ -311,7 +324,7 @@ const estimateBannerContentDelta = (
       0,
       Math.min(
         STREAMING_REASONING_BANNER_HEIGHT,
-        42 + outputHeight + BANNER_ROW_CHROME,
+        42 + outputHeight + REASONING_ROW_CHROME,
       ) - estimate.fixedHeight,
     )
   }
@@ -330,6 +343,7 @@ export const createFixedChatRowHeightEstimate = (
 export const createChatRowHeightEstimate = (
   message: ChatMessage,
   kind: ChatEstimatedRowKind,
+  isOpen = false,
 ): ChatRowHeightEstimate => {
   if (kind === 'boundary') {
     return createFixedChatRowHeightEstimate(COMPACTION_BOUNDARY_HEIGHT)
@@ -367,29 +381,36 @@ export const createChatRowHeightEstimate = (
 
   switch (message.type) {
     case 'command':
+    case 'tool_call': {
+      const hasInputLine =
+        !isEmptyShape(contentShape) &&
+        (message.type === 'tool_call' || !!message.metadata?.intent?.trim())
       return {
-        fixedHeight: 0,
+        fixedHeight:
+          CLOSED_CARD_HEADER_HEIGHT +
+          TOOL_ROW_SPACING +
+          (isOpen ? 0 : closedCardBodyHeight(hasInputLine, outputShape)),
         textShape: contentShape,
         outputShape,
-        bannerKind: 'command',
+        bannerKind: message.type,
+        isOpen,
       }
-    case 'tool_call':
-      return {
-        fixedHeight: 0,
-        textShape: contentShape,
-        outputShape,
-        bannerKind: 'tool_call',
-      }
+    }
     case 'file_edit':
       return {
-        fixedHeight: COLLAPSED_FILE_EDIT_BANNER_HEIGHT,
+        fixedHeight:
+          CLOSED_CARD_HEADER_HEIGHT +
+          TOOL_ROW_SPACING +
+          (message.metadata?.action === 'error'
+            ? closedCardBodyHeight(false, outputShape)
+            : 0),
         textShape: null,
         diffShape,
         bannerKind: 'file_edit',
       }
     case 'sub_tool':
       return {
-        fixedHeight: COLLAPSED_SUB_TOOL_BANNER_HEIGHT,
+        fixedHeight: COLLAPSED_SUB_TOOL_ROW_HEIGHT,
         textShape: null,
         outputShape,
         bannerKind: 'sub_tool',
@@ -398,7 +419,7 @@ export const createChatRowHeightEstimate = (
       return {
         fixedHeight: message.streaming
           ? STREAMING_REASONING_BANNER_HEIGHT
-          : COLLAPSED_SUB_TOOL_BANNER_HEIGHT,
+          : COLLAPSED_SUB_TOOL_ROW_HEIGHT,
         textShape: null,
         outputShape,
         bannerKind: 'reasoning',
@@ -410,11 +431,15 @@ export const createChatRowHeightEstimate = (
         bannerKind: 'compaction',
       }
     case 'ask':
-      return {
-        fixedHeight: EXPANDED_ASK_BANNER_HEIGHT,
-        textShape: null,
-        bannerKind: 'ask',
-      }
+      return message.metadata?.decision
+        ? createFixedChatRowHeightEstimate(
+            CLOSED_CARD_HEADER_HEIGHT + TOOL_ROW_SPACING,
+          )
+        : {
+            fixedHeight: APPROVAL_CARD_CHROME,
+            textShape: contentShape,
+            bannerKind: 'ask',
+          }
     case 'alert':
     case 'error':
       return {

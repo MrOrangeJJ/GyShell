@@ -4,6 +4,7 @@ import {
   resolveSeamlessOverlayMessages,
 } from './chatRenderModel'
 import { resolveChatRowHeightEstimate } from './chatRowHeightEstimate'
+import { ChatDraft } from '../../stores/ChatDraft'
 import type { ChatMessage, ChatSession } from '../../stores/ChatStore'
 import type { CommandOutputContractV1 } from '@gyshell/shared'
 
@@ -65,6 +66,7 @@ const createSession = (messages: ChatMessage[]): ChatSession => {
     isThinking: false,
     isSessionBusy: false,
     lockedProfileId: null,
+    draft: new ChatDraft(),
   }
 }
 
@@ -815,6 +817,36 @@ runCase(
     )
   },
 )
+
+runCase('a question floats until it is answered or its run ended, whatever comes after it', () => {
+  const rows = (decision?: 'allow' | 'unanswered') => {
+    const session = createSession([
+      createMessage({ id: 'u1', role: 'user', type: 'text', content: 'hello' }),
+      createMessage({
+        id: 'ask',
+        role: 'system',
+        type: 'ask',
+        content: 'rm x',
+        ...(decision ? { metadata: { decision } } : {}),
+      }),
+      createMessage({ id: 'c1', role: 'assistant', type: 'command', content: 'make' }),
+    ])
+    return {
+      floating: resolveSeamlessOverlayMessages(session).map(({ id }) => id),
+      listed: buildChatRenderItems(session, false, 'seamless').map(({ id }) => id),
+    }
+  }
+  assertDeepEqual(
+    rows(),
+    { floating: ['ask'], listed: ['u1', 'c1'] },
+    'a command that runs beside it does not take the question away',
+  )
+  assertDeepEqual(
+    rows('unanswered'),
+    { floating: [], listed: ['u1', 'ask', 'c1'] },
+    'one that ended is part of the transcript',
+  )
+})
 
 runCase('seamless overlay only includes the trailing overlay block', () => {
   const session = createSession([

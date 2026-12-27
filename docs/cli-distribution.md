@@ -6,8 +6,8 @@ to Docker Desktop or LM Studio than to a developer-only npm script.
 ## Runtime choice
 
 Release builds use a dedicated Node Single Executable Application (SEA). The
-current command bundle and its `ws` dependency are embedded into one console
-executable. This gives agents normal stdin/stdout/stderr, exit codes, waiting,
+current command bundle, its `ws` dependency and the skill for agents
+(`packages/cli/skill`) are embedded into one console executable. This gives agents normal stdin/stdout/stderr, exit codes, waiting,
 and signal behavior without requiring system Node.js.
 
 The Electron GUI executable is deliberately not the CLI:
@@ -21,7 +21,7 @@ The Electron GUI executable is deliberately not the CLI:
 
 The build follows the official [Node SEA process](https://nodejs.org/docs/latest-v22.x/api/single-executable-applications.html):
 
-1. bundle the command client to CommonJS;
+1. bundle the command client and the skill to CommonJS (`apps/cli/build.mjs`);
 2. download a pinned official Node 22 LTS archive and verify both archive and
    extracted executable SHA-256 values;
 3. generate a preparation blob with snapshot/code-cache disabled for cross-target safety;

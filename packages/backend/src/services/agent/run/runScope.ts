@@ -42,6 +42,12 @@ export class AgentRunScope {
    * applied only while that revision is current.
    */
   revisionClaim: RunRevisionClaim | null = null;
+  /**
+   * Settles once the graph holds the message the run was started with, or the run is over; null from then on. A run
+   * stopped before that leaves the message in no transcript.
+   */
+  pendingInput: Promise<void> | null;
+  private settlePendingInput: () => void = () => {};
   /** Messages that persist output the run was interrupted in; the abort save appends them. */
   abortedMessages: BaseMessage[] | null = null;
   committedCompaction: CommittedCompactionSnapshot | null = null;
@@ -58,6 +64,14 @@ export class AgentRunScope {
     this.physicalRunId = identity.physicalRunId;
     this.sessionId = identity.sessionId;
     this.agentRunId = identity.agentRunId;
+    this.pendingInput = new Promise((resolve) => {
+      this.settlePendingInput = resolve;
+    });
+  }
+
+  markInputRecorded(): void {
+    this.pendingInput = null;
+    this.settlePendingInput();
   }
 
   get pendingNativeRecords(): ReadonlyMap<
@@ -137,6 +151,7 @@ export class AgentRunRegistry {
   /** Drops every state of the run. */
   close(scope: AgentRunScope): void {
     this.scopes.delete(scope.physicalRunId);
+    scope.markInputRecorded();
     if (
       scope.agentRunBound &&
       this.agentRunIdBySession.get(scope.sessionId) === scope.agentRunId
@@ -149,6 +164,16 @@ export class AgentRunRegistry {
   find(physicalRunId: unknown): AgentRunScope | undefined {
     const exactId = readOpaqueNonBlankWellFormedString(physicalRunId);
     return exactId === undefined ? undefined : this.scopes.get(exactId);
+  }
+
+  /** AgentRunScope.pendingInput of the session's open run; null without one. */
+  pendingInputOf(sessionId: string): Promise<void> | null {
+    for (const scope of this.scopes.values()) {
+      if (scope.sessionId === sessionId && scope.pendingInput) {
+        return scope.pendingInput;
+      }
+    }
+    return null;
   }
 
   /**

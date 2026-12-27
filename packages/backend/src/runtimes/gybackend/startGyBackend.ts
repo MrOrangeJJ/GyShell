@@ -203,6 +203,7 @@ export async function startGyBackend(): Promise<void> {
   }
 
   const wsBridges = createWebSocketGatewayBridges({
+    dataDir,
     gatewayService,
     terminalService,
     terminalCommandDraftService,

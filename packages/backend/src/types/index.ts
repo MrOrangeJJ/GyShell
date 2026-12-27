@@ -296,6 +296,8 @@ export interface LocalConnectionConfig extends BaseConnectionConfig {
 
 export interface SSHConnectionConfig extends BaseConnectionConfig {
   type: 'ssh'
+  /** Id of the saved connection the tab was opened from; the settings may have changed or lost that one since. */
+  savedConnectionId?: string
   host: string
   port: number
   username: string
@@ -469,10 +471,18 @@ export interface CommandTask {
 export interface FileStatInfo {
   exists: boolean
   isDirectory: boolean
+  /** A pipe, a socket or a device: it is not a file whose content could be read to its end. */
+  isSpecial?: boolean
+  /** The path itself is a link. The other fields tell of what it leads to; a link that leads nowhere does not exist. */
+  isSymbolicLink?: boolean
+  /** Of a link to a folder: the folder. */
+  realPath?: string
   /** File size in bytes. Only present when the file exists and is not a directory. */
   size?: number
   /** Last modification, in milliseconds since the epoch, when the backend reports it. */
   modifiedAt?: number
+  /** Who may read, write and execute it (0o777); not on Windows. */
+  mode?: number
 }
 
 export interface FileSystemEntry {
@@ -564,7 +574,13 @@ export interface AgentEvent {
   content?: string
   command?: string
   commandId?: string
+  /** What the model says the command is for. */
+  intent?: string
+  /** The tab the command runs in, and its title. */
+  terminalId?: string
   tabName?: string
+  /** How long an ended command took. */
+  durationMs?: number
   toolName?: string
   approvalId?: string
   title?: string
@@ -971,6 +987,8 @@ export interface TerminalExecOptions {
 }
 
 export interface PeerFileTransferOptions {
+  /** Whatever is written at the target meanwhile can only be read by its owner: the caller sets the final mode. */
+  isPrivate?: boolean
   expectedBytes: number
   signal?: AbortSignal
   onProgress?: (bytesTransferred: number) => void
@@ -1076,12 +1094,12 @@ export interface TerminalFileSystemBackend {
   /**
    * Create a new directory.
    */
-  createDirectory(ptyId: string, dirPath: string): Promise<void>
+  createDirectory(ptyId: string, dirPath: string, mode?: number): Promise<void>
 
   /**
    * Create an empty file.
    */
-  createFile(ptyId: string, filePath: string): Promise<void>
+  createFile(ptyId: string, filePath: string, mode?: number): Promise<void>
 
   /**
    * Delete a file or directory.
@@ -1100,6 +1118,12 @@ export interface TerminalFileSystemBackend {
     sourcePath: string,
     targetPath: string,
   ): Promise<void>
+
+  /** Takes rights away that are not in `mode`; gives none. */
+  restrictMode(ptyId: string, filePath: string, mode: number): Promise<void>
+
+  /** Gives a file mode, owner and group of another one, as far as the account may, and never more rights than that has. */
+  takeOverFileAttributes(ptyId: string, fromPath: string, toPath: string): Promise<void>
 
   /**
    * Write file bytes through the backend connection.

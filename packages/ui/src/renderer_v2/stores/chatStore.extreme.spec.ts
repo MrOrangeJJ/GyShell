@@ -60,6 +60,42 @@ runCase('a pruned user message keeps a readable placeholder around its cites', (
   assertCondition(assistant.content.includes('MENTION_CITE'), 'other roles keep the plain head and tail')
 })
 
+runCase('a window knows by itself what became of a question it answered', () => {
+  const open = () => {
+    const store = new ChatStore()
+    const { id } = getActiveSessionOrThrow(store)
+    const add = (message: Partial<ChatMessage>) =>
+      store.handleUiUpdate({
+        type: 'ADD_MESSAGE',
+        sessionId: id,
+        message: createAssistantMessage(message.id!, message),
+      } as any)
+    add({ id: 'q', type: 'ask', role: 'system', backendMessageId: 'call-1', streaming: false })
+    const rows = () =>
+      [...getActiveSessionOrThrow(store).messagesById.values()].map(
+        ({ type, metadata }) => `${type}:${metadata?.decision ?? '-'}`,
+      ).join()
+    return { store, id, add, rows }
+  }
+  const answered = open()
+  answered.store.settleQuestion('q', answered.id, 'allow')
+  assertEqual(answered.rows(), 'ask:allow', 'the answer is shown without word from the backend')
+  answered.store.settleQuestion('q', answered.id, 'unanswered')
+  assertEqual(answered.rows(), 'ask:allow', 'and stands')
+  answered.add({ id: 'c', type: 'command', backendMessageId: 'call-1' })
+  assertEqual(answered.rows(), 'command:-', 'the row of the command takes its place')
+
+  const started = open()
+  started.add({ id: 'other', type: 'command', backendMessageId: 'call-2' })
+  assertEqual(started.rows(), 'ask:-,command:-', "another command's row leaves the question alone")
+  // a question that came back beside the row of its command
+  const session = getActiveSessionOrThrow(started.store)
+  session.messagesById.set('c', createAssistantMessage('c', { type: 'command', backendMessageId: 'call-1' }))
+  session.messageIds.push('c')
+  started.store.settleQuestion('q', started.id, 'unanswered')
+  assertEqual(started.rows(), 'command:-,command:-', 'never says of a started command that it did not run')
+})
+
 runCase('SESSION_RENAMED updates only an already-open session', () => {
   const store = new ChatStore()
   const session = getActiveSessionOrThrow(store)

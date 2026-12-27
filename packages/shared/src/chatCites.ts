@@ -319,9 +319,10 @@ const CHAT_CITE_TAIL_FRAGMENT_PATTERN = new RegExp(
  * Head and tail of a long message joined into its bounded preview (the rest loads later). Where the cut goes through
  * a cite token, its fragments read `“…”`: a cut token cannot be decoded, and its encoded text is not readable.
  * With the full text (`full`, whose start is `head` and end is `tail`), the cuts move to the token boundaries; without
- * it, the fragments are recognized by their shape.
+ * it, the fragments are recognized by their shape. `gap` stands for what is missing between the two; a cut
+ * cite says it itself.
  */
-export const joinChatPreviewAroundCites = (head: string, tail: string, full?: string): string => {
+export const joinChatPreviewAroundCites = (head: string, tail: string, gap: string, full?: string): string => {
   if (full !== undefined) {
     let headEnd = head.length
     let tailStart = full.length - tail.length
@@ -338,7 +339,7 @@ export const joinChatPreviewAroundCites = (head: string, tail: string, full?: st
         cut = true
       }
     }
-    return `${full.slice(0, headEnd)}${cut ? CHAT_CITE_ELISION : ''}${full.slice(Math.max(headEnd, tailStart))}`
+    return `${full.slice(0, headEnd)}${cut ? CHAT_CITE_ELISION : gap}${full.slice(Math.max(headEnd, tailStart))}`
   }
 
   const bracket = head.lastIndexOf('[')
@@ -356,7 +357,7 @@ export const joinChatPreviewAroundCites = (head: string, tail: string, full?: st
     tailMatch !== null && (headEvident || headInsidePrefix || CHAT_CITE_PAIR_EVIDENCE_PATTERN.test(tailMatch[0]))
   // a short prefix ("[M") is a fragment only when the tail is one too
   const headCut = headEvident || (headInsidePrefix && tailCut)
-  if (!headCut && !tailCut) return `${head}${tail}`
+  if (!headCut && !tailCut) return `${head}${gap}${tail}`
   const keptHead = headCut ? head.slice(0, bracket) : head
   const keptTail = tailCut && tailMatch ? tail.slice(tailMatch[0].length) : tail
   return `${keptHead}${CHAT_CITE_ELISION}${keptTail}`

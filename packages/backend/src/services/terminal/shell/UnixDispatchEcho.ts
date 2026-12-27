@@ -3,7 +3,23 @@ import { MAX_VISIBLE_BUFFER_SIZE } from '../output/TerminalScreenStore'
 import type { TerminalStateOwner } from '../runtime/terminalStateOwner'
 
 const PRIVATE_ECHO_SCAN_SIZE = 4096
+/** Of a script; all of it would push the output before it off the screen. */
+const ECHOED_SCRIPT_MAX_LINES = 20
 const INTERACTIVE_SUBMISSION_BOUNDARY = '\x1b[?2004l'
+
+/**
+ * A word as a line editor echoes it, also where the screen's edge falls into it: Zsh moves on by drawing the next
+ * character twice, with a carriage return in between.
+ */
+const matchWrapped = (word: string): RegExp =>
+  new RegExp(
+    Array.from(word, (character, index) =>
+      index === 0
+        ? character
+        : `(?:\\s|\\x1b\\[[0-9;?]*[@-~]|${character}\\r)*${character}`
+    ).join(''),
+    'g'
+  )
 
 export interface PendingUnixDispatch {
   readonly taskId: string
@@ -11,7 +27,7 @@ export interface PendingUnixDispatch {
   readonly expectedSequence: number
   readonly expectedNonce: string
   readonly privateDispatcherName: string
-  readonly privateEchoEndAnchor: string
+  readonly privateEchoEndAnchor: RegExp
   suppressedTextTail: string
   privateEchoObserved: boolean
   submissionBoundaryObserved: boolean
@@ -54,7 +70,7 @@ export class UnixDispatchEcho implements TerminalStateOwner {
       expectedSequence,
       expectedNonce: taskId.replace(/-/g, ''),
       privateDispatcherName,
-      privateEchoEndAnchor: `${runtimeTokenSuffix}_command_exit`,
+      privateEchoEndAnchor: matchWrapped(`${runtimeTokenSuffix}_command_exit`),
       suppressedTextTail: '',
       privateEchoObserved: false,
       submissionBoundaryObserved: false,
@@ -134,19 +150,16 @@ const stagePostSubmitDisplay = (
 ): void => {
   let postSubmitText: string
   if (!pending.submissionBoundaryObserved) {
-    const anchorIndex = pending.suppressedTextTail.lastIndexOf(
-      pending.privateEchoEndAnchor
-    )
-    if (anchorIndex < 0) {
+    const anchor = [
+      ...pending.suppressedTextTail.matchAll(pending.privateEchoEndAnchor),
+    ].at(-1)
+    if (!anchor) {
       return
     }
     const boundaryIndex = pending.suppressedTextTail.lastIndexOf(
       INTERACTIVE_SUBMISSION_BOUNDARY
     )
-    if (
-      boundaryIndex <
-      anchorIndex + pending.privateEchoEndAnchor.length
-    ) {
+    if (boundaryIndex < anchor.index + anchor[0].length) {
       return
     }
     const lineEnd = pending.suppressedTextTail.indexOf(
@@ -179,9 +192,15 @@ const stagePostSubmitDisplay = (
   pending.postSubmitDisplay += postSubmitText
 }
 
-/** The line shown instead of the dispatcher; control characters are made visible. */
-export const renderReadableCommandEcho = (command: string): string =>
-  `${renderTerminalSafeCommand(command)}\r\n`
+/** What is shown instead of the dispatcher: a script line by line, control characters made visible. */
+export const renderReadableCommandEcho = (command: string): string => {
+  const lines = command.split(/\r\n?|\n/)
+  const shown = lines.slice(0, ECHOED_SCRIPT_MAX_LINES).map(renderTerminalSafeCommand)
+  if (lines.length > shown.length) {
+    shown.push(`… ${lines.length - shown.length} more lines`)
+  }
+  return `${shown.join('\r\n> ')}\r\n`
+}
 
 const renderTerminalSafeCommand = (command: string): string =>
   Array.from(command, (scalar) => {

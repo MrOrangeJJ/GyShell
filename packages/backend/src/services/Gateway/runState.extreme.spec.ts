@@ -1,3 +1,4 @@
+import type { FeedbackWaiter } from "../../command-policy/FileCommandPolicyStore";
 import { GatewayService } from "./GatewayService";
 import type { StartTaskInput, StartTaskMode } from "./types";
 import { UIHistoryService } from "../UIHistoryService";
@@ -165,8 +166,13 @@ class FakeUIHistoryService {
 
 const createGatewayWithUiHistory = (
   uiHistory: FakeUIHistoryService | UIHistoryService,
-): { gateway: GatewayService; agent: FakeAgentRuntime } => {
+): {
+  gateway: GatewayService;
+  agent: FakeAgentRuntime;
+  policy: { waiter?: FeedbackWaiter };
+} => {
   const agent = new FakeAgentRuntime();
+  const policy: { waiter?: FeedbackWaiter } = {};
   const gateway = new GatewayService(
     {
       setRawEventPublisher: () => {},
@@ -175,7 +181,7 @@ const createGatewayWithUiHistory = (
     agent as any,
     uiHistory as any,
     {
-      setFeedbackWaiter: () => {},
+      setFeedbackWaiter: (waiter: FeedbackWaiter) => (policy.waiter = waiter),
     } as any,
     {
       getSettings: () =>
@@ -189,7 +195,7 @@ const createGatewayWithUiHistory = (
       on: () => ({}),
     } as any,
   );
-  return { gateway, agent };
+  return { gateway, agent, policy };
 };
 
 const createGateway = (): {
@@ -202,6 +208,136 @@ const createGateway = (): {
 };
 
 const run = async (): Promise<void> => {
+  await runCase(
+    "only an approval that a run waits for now is pending: not an answered, expired or stopped one",
+    async () => {
+      const messages: any[] = [
+        { role: "user", type: "text", content: "old" },
+        {
+          role: "system",
+          type: "ask",
+          content: "rm old",
+          timestamp: 1,
+          metadata: { approvalId: "old" },
+        },
+        { role: "user", type: "text", content: "new" },
+      ];
+      const uiHistory = new FakeUIHistoryService();
+      Object.assign(uiHistory, {
+        getMessages: () => messages,
+        recordFeedbackDecision: () => null,
+      });
+      const { gateway, agent, policy } = createGatewayWithUiHistory(uiHistory);
+      const waits: Record<string, Promise<unknown>> = {};
+      const ask = (approvalId: string, timeoutMs: number): void => {
+        messages.push({
+          role: "system",
+          type: "ask",
+          content: `run ${approvalId}`,
+          timestamp: 1_000,
+          metadata: {
+            approvalId,
+            command: `run ${approvalId}`,
+            toolName: "exec_command",
+          },
+        });
+        waits[approvalId] = policy.waiter!(approvalId, timeoutMs);
+      };
+      const pending = (): string[] =>
+        gateway.listPendingApprovals().map((approval) => approval.approvalId);
+      let finish = (): void => {};
+      agent.onRun = () => new Promise<void>((resolve) => (finish = resolve));
+      assertEqual(pending().length, 0, "no run, nothing pending");
+      const dispatched = gateway.dispatchTask("session-1", "new");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      ask("answered", 60_000);
+      ask("expired", 20);
+      ask("open", 60_000);
+      assertEqual(
+        pending().join(),
+        "answered,expired,open",
+        "all are waited for",
+      );
+      const [first] = gateway.listPendingApprovals();
+      assertEqual(
+        [
+          first.sessionId,
+          first.command,
+          first.toolName,
+          first.expiresAt - first.askedAt,
+        ].join(),
+        "session-1,run answered,exec_command,120000",
+        "what a client is told of an approval",
+      );
+      assertEqual(gateway.submitFeedback("answered", { decision: "allow" }).ok, true, "an answer that is waited for");
+      // the command runs now, and listens under the same id for "skip wait"
+      const skipped = (gateway as any).waitForFeedback("answered", 60_000);
+      assertEqual(gateway.submitFeedback("answered", { decision: "deny" }).ok, false, "a second answer comes too late");
+      assertEqual(gateway.submitFeedback("answered", { type: "SKIP_WAIT" }).ok, true, "skipping is another matter");
+      assertEqual((await skipped)?.type, "SKIP_WAIT", "and is heard, whatever answers came before it");
+      await waits.answered;
+      assertEqual(
+        pending().join(),
+        "expired,open",
+        "answered: no longer pending, even before the transcript says so",
+      );
+      await waits.expired;
+      assertEqual(pending().join(), "open", "expired: nobody waits for it");
+      assertEqual(gateway.submitFeedback("expired", { decision: "allow" }).ok, false, "nor takes an answer");
+      const stop = new AbortController();
+      const stopped = policy.waiter!("stopped", 60_000, stop.signal);
+      stop.abort();
+      assertEqual(
+        await Promise.race([
+          stopped,
+          new Promise((resolve) => setTimeout(resolve, 200, "still waiting")),
+        ]),
+        null,
+        "a stopped run gives up its question at once",
+      );
+      assertEqual(gateway.submitFeedback("stopped", { decision: "allow" }).ok, false, "and says so to an answer");
+      assertEqual(gateway.submitFeedback("early", { type: "SKIP_WAIT" }).ok, true, "other feedback may come first");
+      assertEqual(gateway.isSessionBusy("session-1"), true, "the run is on");
+      finish();
+      await dispatched;
+      assertEqual(pending().length, 0, "the run ended");
+      assertEqual(
+        gateway.isSessionBusy("session-1"),
+        false,
+        "the session is free",
+      );
+      assertEqual(
+        gateway.isSessionBusy("unknown"),
+        false,
+        "an unknown session is not busy",
+      );
+      gateway.submitFeedback("open", { decision: "deny" });
+    },
+  );
+
+  await runCase("how the last run ended is recorded: finished, failed, stopped, and not yet", async () => {
+    const { gateway, agent } = createGateway();
+    const ended = (): string => JSON.stringify(gateway.getLastRunOutcome("s"));
+    assertEqual(gateway.getLastRunOutcome("s"), undefined, "no run yet");
+    agent.onRun = async () => {};
+    await gateway.dispatchTask("s", "a");
+    assertEqual(ended(), '{"state":"completed"}', "finished");
+    agent.onRun = async () => {
+      throw new Error("no credit");
+    };
+    await gateway.dispatchTask("s", "b").catch(() => undefined);
+    assertEqual(ended(), '{"state":"failed","error":"no credit"}', "failed");
+    // the agent saves what it has and returns when it is stopped, exactly as when it is done
+    agent.onRun = (_context, _input, signal) =>
+      new Promise<void>((resolve) => signal.addEventListener("abort", () => setTimeout(resolve, 20)));
+    const run = gateway.dispatchTask("s", "c");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assertEqual(gateway.getLastRunOutcome("s"), undefined, "a new run has not ended");
+    await gateway.stopTask("s");
+    await run;
+    assertEqual(ended(), '{"state":"stopped"}', "stopped");
+  });
+
   await runCase("run-state listener tracks dispatch completion", async () => {
     const { gateway, agent } = createGateway();
     const activeCounts: number[] = [];

@@ -14,7 +14,8 @@ import {
   readWindowingTabId,
   type LayoutPanelTabBinding,
   type LayoutTree,
-  type PanelKind
+  type PanelKind,
+  type TabRef
 } from '../layout'
 
 export { readWindowingTabId } from '../layout'
@@ -23,6 +24,11 @@ import {
   type FileEditorSnapshot
 } from './fileEditorSnapshot'
 import type { TerminalConnectionRef } from './terminalConnectionModel'
+import {
+  readTerminalCommandRef,
+  type TerminalCommandRef,
+  type TerminalCommandTarget,
+} from './terminalCommandTarget'
 
 export type RendererWindowRole = 'main' | 'detached'
 export type WindowingTabKind = Extract<
@@ -33,7 +39,15 @@ export type WindowingTabKind = Extract<
 export interface WindowingTabTarget {
   kind: WindowingTabKind
   tabId: string
+  /** `false`: the tab is shown without giving it the keyboard. */
+  focus?: boolean
+  /** A command to show in the terminal tab. */
+  command?: TerminalCommandRef
 }
+
+/** A tab asked for from a panel, which may be of a kind that has no windows of its own. */
+export type WindowingTabRequest = TabRef &
+  Pick<WindowingTabTarget, 'focus' | 'command'>
 
 export type WindowingTabOwnership = Partial<Record<WindowingTabKind, string[]>>
 
@@ -87,6 +101,8 @@ export interface DetachedWindowState {
    * the terminal view mounts and creates the real runtime.
    */
   terminalTabs?: WindowingTerminalTabSnapshot[]
+  /** A command the new window shows in one of its terminals once it has started. */
+  terminalCommand?: TerminalCommandTarget
 }
 
 export interface WindowingTerminalTabSnapshot {
@@ -688,6 +704,7 @@ const LOCAL_TERMINAL_CONFIG_KEYS = [
 
 const SSH_TERMINAL_CONFIG_KEYS = [
   ...BASE_TERMINAL_CONFIG_KEYS,
+  'savedConnectionId',
   'host',
   'port',
   'username',
@@ -769,6 +786,7 @@ const parseStrictTerminalConfig = (
       return undefined
     }
     for (const key of [
+      'savedConnectionId',
       'password',
       'privateKey',
       'privateKeyPath',
@@ -921,6 +939,7 @@ export const parseDetachedWindowState = (
       'createdAt',
       'fileEditorSnapshot',
       'terminalTabs',
+      'terminalCommand',
     ]) ||
     !hasWindowingOwnKey(parsedValue, 'sourceClientId') ||
     !hasWindowingOwnKey(parsedValue, 'layoutTree') ||
@@ -981,10 +1000,26 @@ export const parseDetachedWindowState = (
     terminalTabs = normalizedTabs
   }
 
+  let terminalCommand: TerminalCommandTarget | undefined
+  if (hasWindowingOwnKey(parsedValue, 'terminalCommand')) {
+    const candidate = parsedValue.terminalCommand
+    if (
+      !isWindowingRecord(candidate) ||
+      !hasWindowingOnlyKeys(candidate, ['terminalId', 'command'])
+    ) {
+      return null
+    }
+    const terminalId = readWindowingTabId('terminal', candidate.terminalId)
+    const command = readTerminalCommandRef(candidate.command)
+    if (!terminalId || !command || !terminalBindingIds.has(terminalId)) return null
+    terminalCommand = { terminalId, command }
+  }
+
   return {
     sourceClientId,
     layoutTree,
     createdAt: parsedValue.createdAt,
+    ...(terminalCommand ? { terminalCommand } : {}),
     ...(fileEditorSnapshot ? { fileEditorSnapshot } : {}),
     ...(terminalTabs !== undefined ? { terminalTabs } : {}),
   }
@@ -1086,31 +1121,51 @@ export const normalizeWindowingTabTarget = (
 ): WindowingTabTarget | null => {
   if (
     !isWindowingRecord(value) ||
-    !hasWindowingOnlyKeys(value, ['kind', 'tabId']) ||
+    !hasWindowingOnlyKeys(value, ['kind', 'tabId', 'focus', 'command']) ||
     !hasWindowingOwnKeys(value, ['kind', 'tabId']) ||
-    !isTabbedPanelKind(value.kind as PanelKind)
+    !isTabbedPanelKind(value.kind as PanelKind) ||
+    (value.focus !== undefined && typeof value.focus !== 'boolean')
   ) {
     return null
   }
   const kind = value.kind as WindowingTabKind
   const tabId = readWindowingTabId(kind, value.tabId)
-  return tabId ? { kind, tabId } : null
+  const command =
+    value.command === undefined ? undefined : readTerminalCommandRef(value.command)
+  if (!tabId || command === null || (command && kind !== 'terminal')) return null
+  return {
+    kind,
+    tabId,
+    ...(value.focus !== undefined ? { focus: value.focus } : {}),
+    ...(command ? { command } : {}),
+  }
 }
 
 export const openDetachedWindowState = async (
   state: DetachedWindowState,
   options?: OpenDetachedWindowOptions
 ): Promise<boolean> => {
-  const serialized = serializeDetachedWindowState(state)
-  if (!serialized) return false
-  const normalizedState = serialized.state
-  const sourceClientId = normalizedState.sourceClientId
   const focusTarget = options?.focusTarget
     ? normalizeWindowingTabTarget(options.focusTarget)
     : null
   if (options?.focusTarget && !focusTarget) {
     return false
   }
+  // A window that has the tab already is sent the target; a new one finds the command in the state it starts from.
+  const serialized = serializeDetachedWindowState({
+    ...state,
+    ...(focusTarget?.command
+      ? {
+          terminalCommand: {
+            terminalId: focusTarget.tabId,
+            command: focusTarget.command,
+          },
+        }
+      : {}),
+  })
+  if (!serialized) return false
+  const normalizedState = serialized.state
+  const sourceClientId = normalizedState.sourceClientId
   const tabOwnership = collectLayoutTabOwnership(normalizedState.layoutTree)
   if (
     focusTarget &&

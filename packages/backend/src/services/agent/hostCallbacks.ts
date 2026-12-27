@@ -1,3 +1,4 @@
+import type { FeedbackWaiter } from "../../command-policy/FileCommandPolicyStore";
 import type {
   QueuedAgentInsertionAcknowledger,
   QueuedAgentInsertionAvailabilityWaiter,
@@ -10,11 +11,6 @@ import type {
   UnfinishedRunBackgroundExecCommandProvider,
   UnfinishedRunBackgroundFileTransferProvider,
 } from "../AgentHelper/queuedInsertions";
-
-export type FeedbackWaiter = (
-  messageId: string,
-  timeoutMs?: number,
-) => Promise<any | null>;
 
 /**
  * What the host (GatewayService) lends the agent, set through the set* methods of AgentService_v2 and null until then.

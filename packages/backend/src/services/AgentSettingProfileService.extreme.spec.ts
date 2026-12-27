@@ -180,11 +180,14 @@ class MockCommandPolicyService {
     }
     return this.getLists()
   }
+  async matchRules() {
+    return { strictest: 'allow' as const, covered: true }
+  }
   async evaluate(): Promise<'allow'> {
     return 'allow'
   }
-  async requestApproval(): Promise<boolean> {
-    return true
+  async requestApproval(): Promise<'allow'> {
+    return 'allow'
   }
 }
 

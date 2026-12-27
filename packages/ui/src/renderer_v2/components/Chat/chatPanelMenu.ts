@@ -9,7 +9,7 @@ import type { ChatCite } from "@gyshell/shared";
 import type { FloatingContextMenuItem } from "../Common/FloatingContextMenu";
 import { copyTextToClipboard } from "../Common/useCopyFeedback";
 import { formatMenuShortcut } from "../../lib/menuShortcuts";
-import { isRecognizedImageFile } from "../../lib/userInput";
+import { isRecognizedImageFile, normalizePastedText } from "../../lib/userInput";
 
 /** The chat panel's context menu, with what it acts on as it was when it opened. */
 export type PanelContextMenu =
@@ -65,7 +65,7 @@ const readClipboardForPaste = async (): Promise<
     // no rich clipboard access: text only
   }
   const text = await navigator.clipboard.readText().catch(() => "");
-  return { kind: "text", text };
+  return { kind: "text", text: normalizePastedText(text) };
 };
 
 /**

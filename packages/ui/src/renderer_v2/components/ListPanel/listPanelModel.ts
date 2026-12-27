@@ -18,6 +18,23 @@ export interface ListPanelTabSource {
   subtitle: string;
   statusLabel: string;
   updatedAt?: number;
+  /** Also found by the search, and shown in the subtitle's place when only it says why. */
+  preview?: string;
+  /** Also found by the search, never shown: other names of what the row shows. */
+  keywords?: string;
+}
+
+export interface ListPanelTerminalSourceInput {
+  id: string;
+  title: string;
+  /** What it connects to, in the app's language, or the connection type. */
+  connectionLabel: string;
+  connectionType: string;
+  /** user@host of a remote tab. */
+  address: string | null;
+  /** The name the machine gives itself: what its prompt shows. */
+  hostname?: string;
+  runtimeState: string;
 }
 
 export interface ListPanelChatSourceInput {
@@ -27,6 +44,8 @@ export interface ListPanelChatSourceInput {
   totalMessageCount?: number;
   isSessionBusy: boolean;
   updatedAt?: number;
+  /** The beginning of its last message, once the stored chats are loaded. */
+  preview?: string;
 }
 
 export interface ListPanelChatSourceLabels {
@@ -38,31 +57,32 @@ export interface ListPanelChatSourceLabels {
 export interface ListPanelRow extends ListPanelTabSource {
   host: ListPanelHostInfo | null;
   active: boolean;
-  canDrag: boolean;
+  /** Another window has the tab: opening it brings that window up. */
+  inOtherWindow: boolean;
 }
 
-export type ListPanelRowActivation =
-  | {
-      type: "select";
-      panelId: string;
-      tabId: string;
-    }
-  | {
-      type: "open";
-      kind: ListPanelTabKind;
-      tabId: string;
-      hostPanelId: string | null;
+/** Terminals in the order they were opened; the list shows the newest first. */
+export const buildListPanelTerminalSources = (
+  terminals: readonly ListPanelTerminalSourceInput[],
+): ListPanelTabSource[] =>
+  terminals.map((terminal, index) => {
+    // an unnamed connection is titled by its address already
+    const address = terminal.address === terminal.title ? null : terminal.address;
+    return {
+      id: terminal.id,
+      kind: "terminal",
+      title: terminal.title,
+      subtitle: address
+        ? `${terminal.connectionLabel} · ${address}`
+        : terminal.connectionLabel,
+      statusLabel: terminal.runtimeState,
+      updatedAt: index,
+      keywords: terminal.connectionType,
+      ...(terminal.address && terminal.hostname
+        ? { preview: terminal.hostname }
+        : {}),
     };
-
-export type ListPanelCreatedTerminalActivation =
-  | {
-      type: "activate-host";
-      panelId: string;
-      tabId: string;
-    }
-  | {
-      type: "none";
-    };
+  });
 
 export const resolveListPanelChatStatusLabel = (
   isSessionBusy: boolean,
@@ -100,6 +120,7 @@ export const buildListPanelChatSources = (
             : labels.ready,
       statusLabel: resolveListPanelChatStatusLabel(session.isSessionBusy),
       updatedAt: stableUpdatedAt,
+      ...(session.preview ? { preview: session.preview } : {}),
     };
   });
 
@@ -148,16 +169,16 @@ export const resolveListPanelHost = (
 
 export const buildListPanelRows = (input: {
   sources: readonly ListPanelTabSource[];
-  visibleTabIds: readonly string[];
+  /** The tabs that are this window's to show; the others are in another window. */
+  ownedTabIds: readonly string[];
   panelIds: readonly string[];
   getPanelTabIds: (panelId: string) => readonly string[];
   getPanelActiveTabId: (panelId: string) => string | null;
   globalActiveTabId: string | null;
 }): ListPanelRow[] => {
-  const visibleSet = new Set(input.visibleTabIds);
+  const owned = new Set(input.ownedTabIds);
   return input.sources
     .map((source, sourceIndex) => ({ source, sourceIndex }))
-    .filter(({ source }) => visibleSet.has(source.id))
     .sort((left, right) => {
       const leftUpdatedAt = Number(left.source.updatedAt);
       const rightUpdatedAt = Number(right.source.updatedAt);
@@ -185,40 +206,7 @@ export const buildListPanelRows = (input: {
         ...source,
         host,
         active,
-        canDrag: true,
+        inOtherWindow: !owned.has(source.id),
       };
     });
-};
-
-export const resolveListPanelRowActivation = (
-  row: ListPanelRow,
-): ListPanelRowActivation => {
-  if (row.host) {
-    return {
-      type: "select",
-      panelId: row.host.panelId,
-      tabId: row.id,
-    };
-  }
-
-  return {
-    type: "open",
-    kind: row.kind,
-    tabId: row.id,
-    hostPanelId: null,
-  };
-};
-
-export const resolveCreatedTerminalTabActivation = (input: {
-  tabId: string;
-  hostPanelId: string | null;
-}): ListPanelCreatedTerminalActivation => {
-  if (!input.hostPanelId) {
-    return { type: "none" };
-  }
-  return {
-    type: "activate-host",
-    panelId: input.hostPanelId,
-    tabId: input.tabId,
-  };
 };

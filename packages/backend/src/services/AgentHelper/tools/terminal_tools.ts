@@ -1,7 +1,11 @@
-import { describeTerminalConnectionStatus } from '@gyshell/shared'
+import { describeTerminalConnectionStatus, describeTerminalInput } from '@gyshell/shared'
 import { z } from 'zod'
 import type { ToolExecutionContext } from '../types'
-import type { CommandResult } from '../../../types'
+import type {
+  CommandApprovalTarget,
+  CommandPolicyDecision,
+} from '../../../command-policy/FileCommandPolicyStore'
+import type { AgentEvent, CommandResult } from '../../../types'
 import { buildExecCommandNowaitCompletedInsertion } from '../queuedInsertions'
 import {
   formatTerminalStatusHeader,
@@ -12,6 +16,7 @@ import {
   COMMAND_OUTPUT_IDENTIFIER_MAX_UTF8_BYTES,
   type CommandCaptureMetadata,
   type CommandExecutionState,
+  type CommandOutputContractV1,
 } from '@gyshell/shared'
 import {
   DEFAULT_LEGACY_LINE_LIMIT,
@@ -22,6 +27,7 @@ import {
   type CommandOutputSource,
 } from './command_output_contract'
 import { terminalIdSchema } from '../terminalIdContract'
+import { judgeTypedInput, resolveInputSequence } from './typed_input'
 
 // --- Schemas ---
 
@@ -141,28 +147,52 @@ export const reconnectTerminalTabSchema = z.object({
 
 // --- Constants ---
 
-export const C0_NAMES = [
-  'NUL', 'SOH', 'STX', 'ETX', 'EOT', 'ENQ', 'ACK', 'BEL',
-  'BS', 'HT', 'LF', 'VT', 'FF', 'CR', 'SO', 'SI',
-  'DLE', 'DC1', 'DC2', 'DC3', 'DC4', 'NAK', 'SYN', 'ETB',
-  'CAN', 'EM', 'SUB', 'ESC', 'FS', 'GS', 'RS', 'US', 'DEL'
-] as const
-
-export const C0_CHAR_BY_NAME: Record<(typeof C0_NAMES)[number], string> = {
-  NUL: '\x00', SOH: '\x01', STX: '\x02', ETX: '\x03', EOT: '\x04', ENQ: '\x05', ACK: '\x06', BEL: '\x07',
-  BS: '\x08', HT: '\x09', LF: '\x0a', VT: '\x0b', FF: '\x0c', CR: '\x0d', SO: '\x0e', SI: '\x0f',
-  DLE: '\x10', DC1: '\x11', DC2: '\x12', DC3: '\x13', DC4: '\x14', NAK: '\x15', SYN: '\x16', ETB: '\x17',
-  CAN: '\x18', EM: '\x19', SUB: '\x1a', ESC: '\x1b', FS: '\x1c', GS: '\x1d', RS: '\x1e', US: '\x1f', DEL: '\x7f'
-}
-
-export const CONTROL_SEQUENCE_ALIASES = {
-  CTRL_C: '\x03',
-} as const
-
 const RECONNECT_READY_TIMEOUT_MS = 45 * 1000
 const RECONNECT_READY_POLL_MS = 500
 
 // --- Implementations ---
+
+/**
+ * What every event of one exec_command call says about it: its command, the tab it runs in and what the model says it
+ * is for. The chat row shows them, and finds the command in its terminal by them.
+ */
+const describeCommandEvent = (params: {
+  messageId: string
+  command: string
+  terminalId: string
+  terminalName: string
+  intent?: string
+}): Pick<
+  AgentEvent,
+  'messageId' | 'command' | 'commandId' | 'terminalId' | 'tabName' | 'intent'
+> => ({
+  messageId: params.messageId,
+  command: params.command,
+  commandId: params.messageId,
+  terminalId: params.terminalId,
+  tabName: params.terminalName,
+  ...(params.intent ? { intent: params.intent.trim() } : {}),
+})
+
+/** How long an ended command took, by its own record: the tool notices the end later than it happens. */
+const measureCommand = (
+  context: ToolExecutionContext,
+  contract: CommandOutputContractV1,
+): { durationMs?: number } => {
+  if (
+    contract.executionState !== 'finished' &&
+    contract.executionState !== 'aborted'
+  ) {
+    return {}
+  }
+  const task = context.terminalService.getCommandTask(
+    contract.terminalId,
+    contract.historyCommandMatchId,
+  )
+  return task?.endTime === undefined
+    ? {}
+    : { durationMs: Math.max(0, task.endTime - task.startTime) }
+}
 
 type RunCommandOptions = {
   shouldSkipWait?: () => boolean
@@ -269,6 +299,7 @@ function enqueueNowaitCompletionNotification(params: {
   terminalId: string
   terminalName: string
   command: string
+  intent?: string
   historyCommandMatchId: string
   runtimeGuard?: Parameters<
     ToolExecutionContext['terminalService']['getTerminalRuntimeSnapshot']
@@ -302,14 +333,18 @@ function enqueueNowaitCompletionNotification(params: {
     })
   }
   params.context.sendEvent(params.context.sessionId, {
-    messageId: params.context.messageId,
+    ...describeCommandEvent({
+      messageId: params.context.messageId,
+      command: params.command,
+      terminalId: params.terminalId,
+      terminalName: params.terminalName,
+      intent: params.intent,
+    }),
     type: 'command_finished',
-    command: params.command,
-    commandId: params.context.messageId,
-    tabName: params.terminalName,
     exitCode: params.exitCode,
     outputDelta: formatted.text,
     commandOutput: formatted.contract,
+    ...measureCommand(params.context, formatted.contract),
     outputMode: 'replace',
     isNowait: true,
   } as any)
@@ -371,23 +406,24 @@ export async function runCommand(
     )
   }
 
-  const allowed = await checkCommandPolicy(command, 'run_command', context)
+  const commandEvent = describeCommandEvent({
+    messageId,
+    command,
+    terminalId: bestMatch.id,
+    terminalName: bestMatch.title || bestMatch.id,
+    intent,
+  })
+  const allowed = await checkCommandPolicy(command, 'run_command', context, commandEvent)
   if (!allowed.allowed) {
     abortIfNeeded(context.signal)
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_started',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       isNowait: false
     })
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_finished',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       exitCode: -1,
       outputDelta: allowed.message
     })
@@ -395,12 +431,9 @@ export async function runCommand(
   }
 
   abortIfNeeded(context.signal)
-  context.sendEvent(sessionId, { 
-    messageId,
-    type: 'command_started', 
-    command, 
-    commandId: messageId,
-    tabName: bestMatch.title || bestMatch.id,
+  context.sendEvent(sessionId, {
+    ...commandEvent,
+    type: 'command_started',
     isNowait: false
   })
 
@@ -413,6 +446,7 @@ export async function runCommand(
       terminalId: bestMatch.id,
       terminalName: bestMatch.title || bestMatch.id,
       command,
+      intent,
       historyCommandMatchId: finished.history_command_match_id,
       output: finished.stdoutDelta,
       exitCode: finished.exitCode,
@@ -423,16 +457,18 @@ export async function runCommand(
       runtimeGuard: resolved.runtimeGuard,
     })
   }
+  // ends with the wait: what the user says after it is about nothing
+  const skipListener = new AbortController()
   try {
     // Subscribe to skip wait feedback for this message
     let userSkipped = false
-    if (context.waitForFeedback) {
-      context.waitForFeedback(messageId).then((payload: any) => {
+    void context
+      .waitForFeedback?.(messageId, undefined, skipListener.signal)
+      .then((payload: any) => {
         if (payload?.type === 'SKIP_WAIT') {
           userSkipped = true
         }
       })
-    }
 
     const result = await terminalService.runCommandAndWait(bestMatch.id, command, {
       signal: context.signal,
@@ -513,14 +549,12 @@ export async function runCommand(
     })
 
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_finished',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       exitCode: result.exitCode,
       outputDelta: finalResult,
       commandOutput: formatted.contract,
+      ...measureCommand(context, formatted.contract),
       outputMode: 'replace',
       ...(formatted.contract.executionState === 'running'
         ? { isNowait: true }
@@ -580,11 +614,8 @@ export async function runCommand(
             historyCommandMatchId: continuingCommandId,
           })
           context.sendEvent(sessionId, {
-            messageId,
+            ...commandEvent,
             type: 'command_finished',
-            command,
-            commandId: messageId,
-            tabName: bestMatch.title || bestMatch.id,
             exitCode: -3,
             outputDelta: formatted.text,
             commandOutput: formatted.contract,
@@ -602,6 +633,7 @@ export async function runCommand(
             terminalId: bestMatch.id,
             terminalName: bestMatch.title || bestMatch.id,
             command,
+            intent,
             historyCommandMatchId: continuingCommandId,
             exitCode: task.exitCode,
             executionState: task.runtimeBoundary
@@ -631,16 +663,15 @@ export async function runCommand(
       })
     }
 
-    context.sendEvent(sessionId, { 
-      messageId,
-      type: 'command_finished', 
-      command, 
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
+    context.sendEvent(sessionId, {
+      ...commandEvent,
+      type: 'command_finished',
       exitCode: -1,
       outputDelta: errorMessage
     })
     return errorMessage
+  } finally {
+    skipListener.abort()
   }
 }
 
@@ -665,23 +696,24 @@ export async function runCommandNowait(args: z.input<typeof execCommandRuntimeSc
     )
   }
 
-  const allowed = await checkCommandPolicy(command, 'run_command_nowait', context)
+  const commandEvent = describeCommandEvent({
+    messageId,
+    command,
+    terminalId: bestMatch.id,
+    terminalName: bestMatch.title || bestMatch.id,
+    intent,
+  })
+  const allowed = await checkCommandPolicy(command, 'run_command_nowait', context, commandEvent)
   if (!allowed.allowed) {
     abortIfNeeded(context.signal)
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_started',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       isNowait: true
     })
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_finished',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       exitCode: -1,
       outputDelta: allowed.message
     })
@@ -689,12 +721,9 @@ export async function runCommandNowait(args: z.input<typeof execCommandRuntimeSc
   }
 
   abortIfNeeded(context.signal)
-  context.sendEvent(sessionId, { 
-    messageId,
-    type: 'command_started', 
-    command, 
-    commandId: messageId,
-    tabName: bestMatch.title || bestMatch.id,
+  context.sendEvent(sessionId, {
+    ...commandEvent,
+    type: 'command_started',
     isNowait: true
   })
 
@@ -707,6 +736,7 @@ export async function runCommandNowait(args: z.input<typeof execCommandRuntimeSc
         terminalId: bestMatch.id,
         terminalName: bestMatch.title || bestMatch.id,
         command,
+        intent,
         historyCommandMatchId: finished.history_command_match_id,
         output: finished.stdoutDelta,
         exitCode: finished.exitCode,
@@ -758,14 +788,12 @@ export async function runCommandNowait(args: z.input<typeof execCommandRuntimeSc
       historyCommandMatchId,
     })
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_finished',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       exitCode: source.exitCode ?? (source.executionState === 'running' ? -3 : undefined),
       outputDelta: formatted.text,
       commandOutput: formatted.contract,
+      ...measureCommand(context, formatted.contract),
       outputMode: 'replace',
       isNowait: true,
     } as any)
@@ -795,11 +823,8 @@ export async function runCommandNowait(args: z.input<typeof execCommandRuntimeSc
     }
 
     context.sendEvent(sessionId, {
-      messageId,
+      ...commandEvent,
       type: 'command_finished',
-      command,
-      commandId: messageId,
-      tabName: bestMatch.title || bestMatch.id,
       exitCode: -1,
       outputDelta: errorMessage
     })
@@ -1054,8 +1079,29 @@ export async function writeStdin(args: z.infer<typeof writeStdinSchema>, context
     return errorText
   }
 
-  const commandText = (sequence ?? []).join('')
-  const allowed = await checkCommandPolicy(commandText, 'write_stdin', context)
+  const resolvedSequence = resolveInputSequence(sequence ?? [])
+  const typed = resolvedSequence.join('')
+  const { decision, texts } = await judgeTypedInput(
+    context.commandPolicyService,
+    sequence ?? [],
+    context.commandPolicyMode
+  )
+  const allowed = await checkCommandPolicy(
+    typed,
+    'write_stdin',
+    context,
+    {
+      terminalId: bestMatch.id,
+      tabName: bestMatch.title || bestMatch.id,
+    },
+    {
+      decision,
+      described: `${describeTerminalInput(typed)}${
+        // the keys above are not part of what rules are matched with
+        texts.length > 0 ? ` (rules see: ${texts.map((text) => JSON.stringify(text)).join(', ')})` : ''
+      }`
+    }
+  )
   if (!allowed.allowed) {
     abortIfNeeded(context.signal)
     sendEvent(sessionId, {
@@ -1066,17 +1112,6 @@ export async function writeStdin(args: z.infer<typeof writeStdinSchema>, context
       output: allowed.message
     })
     return allowed.message
-  }
-
-  const resolvedSequence: string[] = []
-  for (const item of sequence ?? []) {
-    if (item === 'CTRL_C') {
-      resolvedSequence.push(CONTROL_SEQUENCE_ALIASES.CTRL_C)
-    } else if (C0_NAMES.includes(item as (typeof C0_NAMES)[number])) {
-      resolvedSequence.push(C0_CHAR_BY_NAME[item as (typeof C0_NAMES)[number]])
-    } else {
-      resolvedSequence.push(item)
-    }
   }
 
   await terminalService.writeInputSequence(bestMatch.id, resolvedSequence, {
@@ -1230,32 +1265,51 @@ Reconnect was requested, but the terminal is still initializing after ${Math.flo
 
 // --- Internal Helpers ---
 
+interface PolicyVerdict {
+  decision: CommandPolicyDecision
+  /** What was judged, as messages name it. */
+  described: string
+}
+
+/** Whether something may run, by the stored rules and, where they say so, by the user. */
 async function checkCommandPolicy(
   command: string,
   toolName: string,
-  context: ToolExecutionContext
+  context: ToolExecutionContext,
+  target: CommandApprovalTarget,
+  verdict?: PolicyVerdict
 ): Promise<{ allowed: boolean; message: string }> {
   abortIfNeeded(context.signal)
-  const decision = await context.commandPolicyService.evaluate(command, context.commandPolicyMode)
+  const { decision, described } = verdict ?? {
+    decision: await context.commandPolicyService.evaluate(command, context.commandPolicyMode),
+    described: command
+  }
+  if (decision === 'deny') {
+    return { allowed: false, message: `Command blocked by policy: ${described}` }
+  }
   if (decision === 'allow') {
     return { allowed: true, message: '' }
   }
-  if (decision === 'deny') {
-    return { allowed: false, message: `Command blocked by policy: ${command}` }
-  }
-  const approved = await context.commandPolicyService.requestApproval({
+  const outcome = await context.commandPolicyService.requestApproval({
     sessionId: context.sessionId,
     messageId: context.messageId,
     command,
     toolName,
+    target,
     sendEvent: context.sendEvent,
     signal: context.signal
   })
-
-  if (!approved) {
-    return { allowed: false, message: `User rejected command: ${command}` }
+  switch (outcome) {
+    case 'allow':
+      return { allowed: true, message: '' }
+    case 'deny':
+      return { allowed: false, message: `User rejected command: ${described}` }
+    case 'expired':
+      return {
+        allowed: false,
+        message: `Approval request expired: nobody answered in time, so this was not run: ${described}`
+      }
   }
-  return { allowed: true, message: '' }
 }
 
 function abortIfNeeded(signal?: AbortSignal): void {

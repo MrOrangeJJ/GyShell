@@ -32,10 +32,11 @@ fs.writeFileSync(
     `import * as React from "react";`,
     `import { createRoot } from "react-dom/client";`,
     `import { RichInput } from "./RichInput";`,
+    `import { ChatDraft } from "../../stores/ChatDraft";`,
     `import { readChatCiteSelection } from "../../lib/chatCite";`,
     `import { renderMentionContent } from "../../lib/MentionParser";`,
     `import { encodeChatCiteMentionToken, parseChatCiteMentionToken } from "@gyshell/shared";`,
-    `(globalThis as any).ChatCiteModule = { RichInput, React, createRoot, readChatCiteSelection, renderMentionContent, encodeChatCiteMentionToken, parseChatCiteMentionToken };`,
+    `(globalThis as any).ChatCiteModule = { RichInput, ChatDraft, React, createRoot, readChatCiteSelection, renderMentionContent, encodeChatCiteMentionToken, parseChatCiteMentionToken };`,
   ].join("\n"),
 );
 
@@ -92,7 +93,7 @@ npm ERR! errno 1</pre>
 <script src="./chatCite.js"></script>
 <script>
 const {
-  RichInput, React, createRoot, readChatCiteSelection, renderMentionContent,
+  RichInput, ChatDraft, React, createRoot, readChatCiteSelection, renderMentionContent,
   encodeChatCiteMentionToken, parseChatCiteMentionToken,
 } = ChatCiteModule;
 
@@ -107,12 +108,20 @@ const store = {
 
 let handle = null;
 let disabledHandle = null;
+// what is written, through the draft the composer works on
+const draft = new ChatDraft();
+const withDraft = (h) => h && {
+  ...h,
+  getValue: () => draft.body.text,
+  setValue: (text) => draft.replace({ text }),
+  clear: () => draft.replace({ text: "" }),
+};
 const container = document.getElementById("root");
 createRoot(container).render(
-  React.createElement(RichInput, { ref: (h) => { handle = h; }, store, onSend: () => {}, onInput: () => {} }),
+  React.createElement(RichInput, { ref: (h) => { handle = withDraft(h); }, store, draft, onSend: () => {} }),
 );
 createRoot(document.getElementById("disabled-root")).render(
-  React.createElement(RichInput, { ref: (h) => { disabledHandle = h; }, store, onSend: () => {}, onInput: () => {}, disabled: true }),
+  React.createElement(RichInput, { ref: (h) => { disabledHandle = h; }, store, draft: new ChatDraft(), onSend: () => {}, disabled: true }),
 );
 
 const editor = () => container.querySelector('[contenteditable="true"]');

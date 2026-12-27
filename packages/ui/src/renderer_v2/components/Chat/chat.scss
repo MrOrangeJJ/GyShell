@@ -344,6 +344,11 @@ body.chat-drag-selection-suppressed * {
     }
   }
 
+  // tool calls of one run read as a list
+  &.role-assistant.is-tool-call {
+    padding-bottom: 8px;
+  }
+
   /* Section Divider Line */
   &::before {
     content: "";

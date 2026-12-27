@@ -40,8 +40,13 @@ export const mergeTerminalActivities = (
 export const formatTerminalActivityDuration = (
   activity: TerminalActivitySnapshot,
   now = Date.now(),
-): string => {
-  const elapsed = Math.max(0, (activity.endedAt ?? now) - activity.startedAt);
+): string =>
+  formatElapsedTime(
+    Math.max(0, (activity.endedAt ?? now) - activity.startedAt),
+  );
+
+/** "120ms", "1.4s", "12s", "2m 10s". */
+export const formatElapsedTime = (elapsed: number): string => {
   if (elapsed < 1000) return `${elapsed}ms`;
   if (elapsed < 60_000)
     return `${(elapsed / 1000).toFixed(elapsed < 10_000 ? 1 : 0)}s`;

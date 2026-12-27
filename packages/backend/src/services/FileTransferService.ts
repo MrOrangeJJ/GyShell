@@ -37,6 +37,7 @@ export interface FileTransferTaskSnapshot {
   targetTerminalName: string
   targetMachineIdentity: string | null
   targetDirPath: string
+  targetName?: string
   itemNames: string[]
   conflictStrategy: FileTransferConflictStrategy
   status: FileTransferTaskStatus
@@ -47,6 +48,8 @@ export interface FileTransferTaskSnapshot {
   percent: number
   message: string | null
   errorMessage: string | null
+  /** Links that lead nowhere, or back to a folder around them; a move keeps the folder they are in. */
+  skippedLinks?: string[]
   cancelRequested: boolean
   createdAt: number
   updatedAt: number
@@ -64,6 +67,8 @@ export interface StartFileTransferInput {
   sourcePaths: string[]
   targetTerminalId: string
   targetDirPath: string
+  /** Another name for the one source at the target; without it every source keeps its name. */
+  targetName?: string
   transferId?: string
   conflictStrategy?: FileTransferConflictStrategy
   overwrite?: boolean
@@ -129,6 +134,11 @@ const readOptionalFileTransferSessionId = (
   }
   return sessionId
 }
+
+const describeSkippedLinks = ({ mode, skippedLinks }: TransferEntriesResult): string =>
+  skippedLinks.length === 0
+    ? ''
+    : ` Skipped ${skippedLinks.length === 1 ? 'a link' : `${skippedLinks.length} links`} that ${skippedLinks.length === 1 ? 'leads' : 'lead'} nowhere or in a circle: ${skippedLinks.slice(0, 5).join(', ')}${skippedLinks.length > 5 ? ', ...' : ''}.${mode === 'move' ? ' The folder with them was not deleted.' : ''}`
 
 export class FileTransferService extends EventEmitter {
   private readonly tasks = new Map<string, FileTransferTaskInternal>()
@@ -224,6 +234,7 @@ export class FileTransferService extends EventEmitter {
       targetTerminalName: targetTerminal.title,
       targetMachineIdentity,
       targetDirPath,
+      ...(input.targetName !== undefined ? { targetName: input.targetName } : {}),
       itemNames: sourcePaths.map((sourcePath) =>
         this.basenameFromPath(sourcePath),
       ),
@@ -373,6 +384,7 @@ export class FileTransferService extends EventEmitter {
         {
           mode: task.snapshot.mode,
           conflictStrategy: task.snapshot.conflictStrategy,
+          targetName: task.snapshot.targetName,
           chunkSize: task.chunkSize,
           transferId: task.snapshot.id,
           allowPeerDirect: task.allowPeerDirect,
@@ -421,11 +433,12 @@ export class FileTransferService extends EventEmitter {
         task.controller.signal.aborted ||
         isFileSystemTransferCancelledError(error)
       ) {
+        const { leftBehind } = error as { leftBehind?: string }
         this.updateTask(taskId, {
           status: 'cancelled',
           cancelRequested: true,
-          message: 'Transfer cancelled.',
-          errorMessage: null,
+          message: ['Transfer cancelled.', leftBehind].filter(Boolean).join(' '),
+          errorMessage: leftBehind ?? null,
           completedAt: Date.now(),
         })
       } else {
@@ -456,7 +469,8 @@ export class FileTransferService extends EventEmitter {
       transferredFiles: result.transferredFiles,
       totalFiles: result.totalFiles,
       percent: 100,
-      message: `${verb} ${result.transferredFiles} file${result.transferredFiles === 1 ? '' : 's'}.`,
+      message: `${verb} ${result.transferredFiles} file${result.transferredFiles === 1 ? '' : 's'}.${describeSkippedLinks(result)}`,
+      ...(result.skippedLinks.length > 0 ? { skippedLinks: result.skippedLinks } : {}),
       errorMessage: null,
       completedAt: Date.now(),
     })

@@ -95,6 +95,9 @@ const exchange = (
     socket.write(payload);
   });
 
+/** Lets writes fail, and sees with which modes files are written. */
+const sftpWrites = { failing: 0, modes: new Set<number>() };
+
 const serveSftp = (sftp: any, openHandles: Set<number>): void => {
   const directories = new Map<number, string[]>();
   let nextDirectory = 1_000_000;
@@ -136,6 +139,11 @@ const serveSftp = (sftp: any, openHandles: Set<number>): void => {
     return true;
   });
   on("WRITE", (_id, handle: Buffer, offset: number, data: Buffer) => {
+    if (sftpWrites.failing > 0) {
+      sftpWrites.failing -= 1;
+      throw new Error("Failure");
+    }
+    sftpWrites.modes.add(fs.fstatSync(handle.readUInt32BE()).mode & 0o7777);
     fs.writeSync(handle.readUInt32BE(), data, 0, data.length, offset);
   });
   on("CLOSE", (_id, handle: Buffer) => {
@@ -204,7 +212,11 @@ const serveSftp = (sftp: any, openHandles: Set<number>): void => {
     return true;
   });
   on("REMOVE", (_id, file: string) => fs.unlinkSync(file));
-  on("MKDIR", (_id, directory: string) => void fs.mkdirSync(directory));
+  on(
+    "MKDIR",
+    (_id, directory: string, attrs: any) =>
+      void fs.mkdirSync(directory, { mode: attrs?.mode }),
+  );
   on("RMDIR", (_id, directory: string) => fs.rmdirSync(directory));
   on("RENAME", (_id, from: string, to: string) => fs.renameSync(from, to));
 };
@@ -464,6 +476,30 @@ await runCase("remote files round-trip over real SFTP", async () => {
   );
   assert.equal((await backend.statFile("files", `${root}/gone`)).exists, false);
 
+  // What a replaced file is about to become: private while it is written, then as the old one.
+  const [old, next] = [`${root}/b.txt`, `${root}/next.txt`];
+  const modeOf = (file: string) => (fs.statSync(file).mode & 0o7777).toString(8);
+  fs.chmodSync(old, 0o640);
+  await backend.createFile("files", next, 0o600);
+  await assert.rejects(backend.createFile("files", next, 0o600));
+  await backend.writeFileChunk("files", next, 0, Buffer.from("new"), {
+    truncate: true,
+    close: true,
+  });
+  assert.equal(modeOf(next), "600");
+  await backend.takeOverFileAttributes("files", old, next);
+  assert.equal(modeOf(next), "640");
+  assert.equal(fs.readFileSync(next, "utf8"), "new");
+  assert.equal((await backend.statFile("files", next)).mode, 0o640);
+  await backend.restrictMode("files", next, 0o755);
+  assert.equal(modeOf(next), "640", "rights are only taken away");
+  await backend.restrictMode("files", next, 0o404);
+  assert.equal(modeOf(next), "400");
+  await backend.createDirectory("files", `${root}/private`, 0o700);
+  assert.equal(modeOf(`${root}/private`), "700");
+  await backend.deletePath("files", next);
+  await backend.deletePath("files", `${root}/private`);
+
   const payload = randomBytes(700_000);
   const local = path.join(workDirectory, "local.bin");
   fs.writeFileSync(local, payload);
@@ -474,6 +510,16 @@ await runCase("remote files round-trip over real SFTP", async () => {
     `${local}.back`,
   );
   assert.ok(fs.readFileSync(`${local}.back`).equals(payload));
+
+  // The fast way fails: the slow one must not open the file to others.
+  const secret = `${root}/secret.bin`;
+  await backend.createFile("files", secret, 0o600);
+  sftpWrites.failing = 1;
+  sftpWrites.modes.clear();
+  await backend.uploadFileFromLocalPath("files", local, secret);
+  assert.equal(sftpWrites.failing, 0, "the fast way was tried");
+  assert.ok(fs.readFileSync(secret).equals(payload));
+  assert.deepEqual([...sftpWrites.modes], [0o600]);
 
   const copy = `${root}/chunks.bin`;
   for (let offset = 0; offset < payload.length; ) {

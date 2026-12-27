@@ -140,6 +140,7 @@ const createFileSystemService = (options?: {
         totalBytes: 10,
         transferredFiles: 1,
         totalFiles: 1,
+        skippedLinks: [],
       }
     },
   }) as unknown as FileSystemService
@@ -187,6 +188,7 @@ const createHangingFileSystemService = (options?: {
           totalBytes: 10,
           transferredFiles: 1,
           totalFiles: 1,
+          skippedLinks: [],
         }
       }
       await new Promise(() => undefined)
@@ -479,6 +481,7 @@ const run = async (): Promise<void> => {
             totalBytes: 10,
             transferredFiles: 1,
             totalFiles: 1,
+            skippedLinks: [],
           }
         },
       } as unknown as FileSystemService
@@ -566,6 +569,38 @@ const run = async (): Promise<void> => {
         'queued',
         'first transfer should have been accepted',
       )
+    },
+  )
+
+  await runCase(
+    'a cancelled transfer still tells what it has left behind',
+    async () => {
+      const service = new FileTransferService(
+        {
+          transferEntries: async () => {
+            throw Object.assign(new Error('Transfer cancelled by user.'), {
+              code: 'GYSHELL_FS_TRANSFER_CANCELLED',
+              leftBehind: 'What was at /tmp/a is at /tmp/.old.',
+            })
+          },
+        } as never,
+        createTerminalService({ 'local-a': 'local://default', 'remote-a': 'ssh://remote-a:22' }),
+      )
+      const task = service.startTransfer({
+        origin: 'user',
+        mode: 'copy',
+        sourceTerminalId: 'local-a',
+        sourcePaths: ['/tmp/a'],
+        targetTerminalId: 'remote-a',
+        targetDirPath: '/tmp',
+      })
+      await waitFor(
+        () => service.getTransfer(task.id)?.status === 'cancelled',
+        'transfer should settle cancelled',
+      )
+      const { message, errorMessage } = service.getTransfer(task.id)!
+      assertEqual(message, 'Transfer cancelled. What was at /tmp/a is at /tmp/.old.', 'message')
+      assertEqual(errorMessage, 'What was at /tmp/a is at /tmp/.old.', 'error message')
     },
   )
 

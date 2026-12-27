@@ -7,15 +7,18 @@ import {
 } from "./remotePath";
 import type { SftpChunkWrites } from "./SftpChunkWrites";
 import {
-  isSftpNotFoundError,
   MAX_SFTP_READ_REQUEST_BYTES,
+  isSftpNotFoundError,
   removePathRecursive,
+  sftpChmod,
+  sftpChown,
   sftpClose,
+  sftpCreateFile,
   sftpLstat,
   sftpMkdir,
   sftpOpen,
-  sftpReaddir,
   sftpReadDirect,
+  sftpReaddir,
   sftpRealpath,
   sftpRename,
   sftpRmdir,
@@ -23,6 +26,7 @@ import {
   sftpUnlink,
   sftpWriteFile,
 } from "./sftpOperations";
+import { takeOverFileAttributes } from "../terminal/filesystem/fileAttributes";
 import type { SshSftpAccess } from "./SshSftpChannel";
 
 function formatSftpError(error: unknown): string {
@@ -52,21 +56,36 @@ export class SshRemoteFileSystem {
   async statFile(ptyId: string, filePath: string): Promise<FileStatInfo> {
     const sftp = await this.sftp.shared(ptyId);
     const normalizedPath = normalizeRemotePath(filePath);
+    let isSymbolicLink = false;
     try {
-      const stat = await sftpStat(sftp, normalizedPath);
+      const own = await sftpLstat(sftp, normalizedPath);
+      isSymbolicLink = own.isSymbolicLink();
+      const stat = isSymbolicLink ? await sftpStat(sftp, normalizedPath) : own;
       const isDirectory = stat.isDirectory();
       return {
         exists: true,
         isDirectory,
+        ...(isSymbolicLink ? { isSymbolicLink } : {}),
+        ...(isSymbolicLink && isDirectory
+          ? { realPath: await sftpRealpath(sftp, normalizedPath) }
+          : {}),
+        ...(!isDirectory && !stat.isFile() ? { isSpecial: true } : {}),
         size: isDirectory ? undefined : stat.size,
         // SFTP reports whole seconds
         ...(typeof stat.mtime === "number"
           ? { modifiedAt: stat.mtime * 1000 }
           : {}),
+        ...(typeof stat.mode === "number" ? { mode: stat.mode & 0o777 } : {}),
       };
     } catch (err) {
-      if (isSftpNotFoundError(err)) {
-        return { exists: false, isDirectory: false };
+      // A link that leads in a circle is only a "failure" to SFTP.
+      const isFailure = (err as { code?: unknown } | null)?.code === 4;
+      if (isSftpNotFoundError(err) || (isSymbolicLink && isFailure)) {
+        return {
+          exists: false,
+          isDirectory: false,
+          ...(isSymbolicLink ? { isSymbolicLink } : {}),
+        };
       }
       throw err;
     }
@@ -127,13 +146,21 @@ export class SshRemoteFileSystem {
     });
   }
 
-  async createDirectory(ptyId: string, dirPath: string): Promise<void> {
+  async createDirectory(
+    ptyId: string,
+    dirPath: string,
+    mode?: number,
+  ): Promise<void> {
     const sftp = await this.sftp.shared(ptyId);
     const normalizedPath = normalizeRemotePath(dirPath);
-    await sftpMkdir(sftp, normalizedPath);
+    await sftpMkdir(sftp, normalizedPath, mode);
   }
 
-  async createFile(ptyId: string, filePath: string): Promise<void> {
+  async createFile(
+    ptyId: string,
+    filePath: string,
+    mode?: number,
+  ): Promise<void> {
     const sftp = await this.sftp.shared(ptyId);
     const normalizedPath = normalizeRemotePath(filePath);
     await this.chunkWrites.closeForPath(ptyId, normalizedPath);
@@ -145,7 +172,7 @@ export class SshRemoteFileSystem {
         throw error;
       }
     }
-    await sftpWriteFile(sftp, normalizedPath, Buffer.alloc(0));
+    await sftpCreateFile(sftp, normalizedPath, mode);
   }
 
   async deletePath(
@@ -179,6 +206,36 @@ export class SshRemoteFileSystem {
     await this.chunkWrites.closeForPath(ptyId, normalizedSource);
     await this.chunkWrites.closeForPath(ptyId, normalizedTarget);
     await sftpRename(sftp, normalizedSource, normalizedTarget);
+  }
+
+  async restrictMode(
+    ptyId: string,
+    filePath: string,
+    mode: number,
+  ): Promise<void> {
+    const sftp = await this.sftp.shared(ptyId);
+    const normalizedPath = normalizeRemotePath(filePath);
+    const current = (await sftpStat(sftp, normalizedPath)).mode & 0o7777;
+    if ((current & mode) !== current) {
+      await sftpChmod(sftp, normalizedPath, current & mode);
+    }
+  }
+
+  async takeOverFileAttributes(
+    ptyId: string,
+    fromPath: string,
+    toPath: string,
+  ): Promise<void> {
+    const sftp = await this.sftp.shared(ptyId);
+    await takeOverFileAttributes(
+      {
+        read: (path) => sftpStat(sftp, path),
+        chown: (path, uid, gid) => sftpChown(sftp, path, uid, gid),
+        chmod: (path, mode) => sftpChmod(sftp, path, mode),
+      },
+      normalizeRemotePath(fromPath),
+      normalizeRemotePath(toPath),
+    );
   }
 
   async readFile(ptyId: string, filePath: string): Promise<Buffer> {

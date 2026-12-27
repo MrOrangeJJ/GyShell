@@ -6,7 +6,8 @@ import { FileSystemPanel } from '../FileSystem/FileSystemPanel'
 import { FileEditorPanel } from '../FileSystem/FileEditorPanel'
 import { MonitorPanel } from '../Monitor/MonitorPanel'
 import { ListPanel } from '../ListPanel/ListPanel'
-import type { PanelKind, TabDragPayload } from '../../layout'
+import type { PanelKind } from '../../layout'
+import type { WindowingTabRequest } from '../../lib/windowing'
 
 export interface LayoutPanelRenderProps {
   store: AppStore
@@ -15,8 +16,8 @@ export interface LayoutPanelRenderProps {
   activeTabId: string | null
   onSelectTab: (tabId: string) => void
   onRequestCloseTabs?: (tabIds: string[]) => void
-  onRequestCloseTabsByKind?: (kind: PanelKind, tabIds: string[]) => void
-  onRequestOpenTabInDetachedWindow?: (payload: TabDragPayload) => void
+  onRequestCloseTabsByKind: (kind: PanelKind, tabIds: string[]) => void
+  onRequestOpenTabInDetachedWindow: (tab: WindowingTabRequest) => void
   onLayoutHeaderContextMenu?: (event: React.MouseEvent<HTMLElement>) => void
 }
 
@@ -51,6 +52,7 @@ const ChatPanelRenderer: LayoutPanelRenderer = ({
   activeTabId,
   onSelectTab,
   onRequestCloseTabs,
+  onRequestOpenTabInDetachedWindow,
   onLayoutHeaderContextMenu
 }) => (
   <ChatPanel
@@ -60,6 +62,7 @@ const ChatPanelRenderer: LayoutPanelRenderer = ({
     activeSessionId={activeTabId}
     onSelectSession={onSelectTab}
     onRequestCloseTabs={onRequestCloseTabs}
+    onRequestOpenTabInDetachedWindow={onRequestOpenTabInDetachedWindow}
     onLayoutHeaderContextMenu={onLayoutHeaderContextMenu}
   />
 )

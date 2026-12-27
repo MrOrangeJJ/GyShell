@@ -26,7 +26,12 @@ export type TerminalClosedListener = (terminalId: string) => void
 export interface BoundRuntime {
   ptyId: string
   runtimeGeneration: number
+  /** Left out where GyShell ends the shell itself. */
+  startedAt?: number
 }
+
+/** A local shell that ends sooner would end again, and be started again, without end. */
+const MIN_SHELL_LIFE_MS = 1_000
 
 interface TerminalRuntimeRetirementDependencies {
   terminals: TerminalRegistry
@@ -51,6 +56,11 @@ interface TerminalRuntimeRetirementDependencies {
     outputDrain: Promise<void>
   ) => void
 }
+
+const describeShortLife = (exitCode: number): string =>
+  `\r\n\x1b[33mThe shell ended right after its start, with exit code ${exitCode}, and was not started again.\r\n` +
+  'If you did not end it yourself, look at its startup files, for example ~/.zshrc or ~/.bashrc.\r\n' +
+  'Then close this tab and open a new one.\x1b[0m\r\n'
 
 /**
  * Ends runtimes and tabs.
@@ -96,15 +106,19 @@ export class TerminalRuntimeRetirement {
       outcomeUnknown: true
     })
     completion.settleOnRuntimeExit(terminalId, tab, code)
+    const endsByItself =
+      tab.type === 'local' &&
+      tab.runtimeState !== 'exited' &&
+      !this.stoppingTerminalIds.has(terminalId)
+    const hasLived = Date.now() - (runtime.startedAt ?? 0) >= MIN_SHELL_LIFE_MS
+    if (endsByItself && !hasLived) {
+      output.appendSyntheticDisplayData(terminalId, describeShortLife(code))
+    }
     for (const owner of stateOwners) owner.retireRuntime(terminalId)
 
     // UI lifecycle is user-driven. Do not auto-remove tab metadata on backend exit.
     // We only update runtime state and keep captured output until user closes the tab.
-    if (
-      tab.type === 'local' &&
-      tab.runtimeState !== 'exited' &&
-      !this.stoppingTerminalIds.has(terminalId)
-    ) {
+    if (endsByItself && hasLived) {
       this.deps.restartLocalRuntime(terminalId, code, outputDrain)
       return
     }
@@ -132,6 +146,7 @@ export class TerminalRuntimeRetirement {
   ): void {
     const { backends, output } = this.deps
     if (!output.recordFailure(terminalId, runtime.runtimeGeneration, error)) return
+    runtime.startedAt = undefined
     try {
       backends.get(terminalType).kill(runtime.ptyId)
     } catch (killError) {

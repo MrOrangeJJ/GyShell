@@ -48,11 +48,14 @@ assertEqual(
   "feedback update should carry the decision",
 );
 assertEqual(
-  history
-    .getSession("session-1")
-    ?.messages.some((message) => message.type === "ask"),
+  sessions.get("session-1")?.messages.some((message: any) => message.type === "ask"),
   false,
-  "resolved transient asks should not reappear after history flush",
+  "questions are never stored",
+);
+assertEqual(
+  history.getSession("session-1")?.messages[0]?.metadata?.decision,
+  "allow",
+  "an answered one reads as answered until its command's row takes its place",
 );
 assertEqual(
   history.recordFeedbackDecision("approval-1", "allow"),

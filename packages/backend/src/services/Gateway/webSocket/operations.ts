@@ -1,5 +1,6 @@
 import { filesystemOperations } from "./filesystemOperations";
 import type { WebSocketOperation } from "./operation";
+import { remoteControlOperations } from "./remoteControlOperations";
 import { sessionOperations } from "./sessionOperations";
 import { settingsOperations } from "./settingsOperations";
 import { terminalOperations } from "./terminalOperations";
@@ -12,6 +13,7 @@ export const webSocketOperations = {
   ...filesystemOperations,
   ...settingsOperations,
   ...toolingOperations,
+  ...remoteControlOperations,
 };
 
 export type WebSocketRpcMethod = keyof typeof webSocketOperations;

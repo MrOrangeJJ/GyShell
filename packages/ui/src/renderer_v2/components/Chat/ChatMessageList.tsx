@@ -43,7 +43,10 @@ interface ChatMessageListProps {
     allowed: string;
     denied: string;
   };
-  onAskDecision: (messageId: string, decision: "allow" | "deny") => void;
+  onAskDecision: (
+    messageId: string,
+    decision: "allow" | "deny",
+  ) => Promise<void>;
   onRollback: (message: ChatMessage) => void;
   onBranch: (message: ChatMessage) => void;
   searchQuery?: string;
@@ -263,7 +266,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
       : null;
     const chatDisplayMode = store.chatDisplayMode;
     const lastMessageStreaming = lastMessage?.streaming === true;
-    const expandedSeamlessGroupIds = React.useMemo(() => {
+    const expandedItemIds = React.useMemo(() => {
       const expandedIds = new Set<string>();
       if (!sessionId) return expandedIds;
       Object.entries(bannerUiStateByKey).forEach(([key, state]) => {
@@ -280,7 +283,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
           session,
           isThinking,
           chatDisplayMode,
-          expandedSeamlessGroupIds,
+          expandedItemIds,
         ),
       // messageCount and lastMessageStreaming ensure recomputation when the
       // session content changes even if renderListVersion is not yet bumped
@@ -288,7 +291,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = observer(
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [
         chatDisplayMode,
-        expandedSeamlessGroupIds,
+        expandedItemIds,
         isThinking,
         messageCount,
         lastMessageStreaming,

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  COMMAND_LOOKUP_GRACE_MS,
+  COMMAND_LOOKUP_REPLAY_LIMIT_MS,
   resolveBlockRevealScrollTop,
   resolveTerminalRevealContextRows,
   resolveTerminalRevealTop,
+  resolveCommandLookup,
 } from "./terminalReveal";
+import { findTargetActivity } from "../../lib/terminalCommandTarget";
 import { commandFromPromptLine } from "./block/terminalBlockModel";
 
 // Terminal landing: the command row sits below 1-3 rows of context.
@@ -67,4 +71,44 @@ assert.equal(commandFromPromptLine(undefined), undefined);
 assert.equal(commandFromPromptLine("price$5"), undefined);
 assert.equal(commandFromPromptLine(`host$ ${"x".repeat(301)}`), undefined);
 
-console.log("PASS terminal reveal: landing rows, block scroll anchor, prompt stripping");
+// "Show in terminal": what to do about a command asked for in a chat.
+const lookup = {
+  located: true,
+  running: false,
+  alternateScreen: false,
+  replaying: false,
+  waitedMs: 0,
+  waitedAfterReplayMs: 0,
+};
+assert.equal(resolveCommandLookup(lookup), "show");
+// Another program's screen covers it; the command's own screen is what the user asked to see.
+assert.equal(resolveCommandLookup({ ...lookup, alternateScreen: true }), "covered");
+assert.equal(
+  resolveCommandLookup({ ...lookup, alternateScreen: true, running: true }),
+  "on-screen",
+);
+// A tab opened for the jump is still replaying its history: the note must not come too early, nor never.
+const absent = { ...lookup, located: false };
+assert.equal(resolveCommandLookup({ ...absent, replaying: true, waitedMs: 5_000 }), "wait");
+assert.equal(
+  resolveCommandLookup({ ...absent, replaying: true, waitedMs: COMMAND_LOOKUP_REPLAY_LIMIT_MS }),
+  "missing",
+);
+assert.equal(resolveCommandLookup(absent), "wait");
+assert.equal(
+  resolveCommandLookup({ ...absent, waitedMs: 5_000, waitedAfterReplayMs: COMMAND_LOOKUP_GRACE_MS }),
+  "missing",
+);
+
+// The command is found by its Activity, or while it is new by the tool call that ran it.
+const activities = [
+  { id: "a1", messageId: "call-1" },
+  { id: "a2", messageId: "call-2" },
+  { id: "a3" },
+] as unknown as Parameters<typeof findTargetActivity>[0];
+assert.equal(findTargetActivity(activities, { activityId: "a1" })?.id, "a1");
+assert.equal(findTargetActivity(activities, { messageId: "call-2" })?.id, "a2");
+assert.equal(findTargetActivity(activities, { activityId: "gone", messageId: "call-2" })?.id, "a2");
+assert.equal(findTargetActivity(activities, { activityId: "gone" }), undefined);
+
+console.log("PASS terminal reveal: landing rows, block scroll anchor, prompt stripping, command lookup");

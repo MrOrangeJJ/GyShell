@@ -650,12 +650,7 @@ export function deriveSessionStatus(
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (!message || message.type !== "ask") continue;
-    if (
-      message.metadata?.decision === "allow" ||
-      message.metadata?.decision === "deny"
-    ) {
-      continue;
-    }
+    if (message.metadata?.decision) continue;
     const toolName = message.metadata?.toolName || "";
     return {
       kind: "approval",

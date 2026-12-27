@@ -1,11 +1,13 @@
 import type {
   CommandResult,
   CommandTask,
+  BackendSettings,
   FileStatInfo,
   FileSystemEntry,
   PeerFileTransferOptions,
   PeerFileTransferResult,
   TerminalCommandActivityContext,
+  TerminalCommandShellFamily,
   TerminalConfig,
   TerminalExecOptions,
   TerminalTab,
@@ -36,7 +38,10 @@ import {
   TerminalOutputPipeline,
   type TerminalOutputSnapshot,
 } from './terminal/output/TerminalOutputPipeline'
-import { TerminalScreenStore } from './terminal/output/TerminalScreenStore'
+import {
+  TerminalScreenStore,
+  type TerminalScreenState,
+} from './terminal/output/TerminalScreenStore'
 import { TerminalHistoryRestorer } from './terminal/persistence/TerminalHistoryRestorer'
 import { TerminalPersistenceCoordinator } from './terminal/persistence/TerminalPersistenceCoordinator'
 import { TerminalBackendRegistry } from './terminal/runtime/TerminalBackendRegistry'
@@ -73,6 +78,12 @@ import type {
   TerminalRuntimeSnapshot,
 } from './terminal/runtime/terminalRuntimeTypes'
 import type { TerminalStateOwner } from './terminal/runtime/terminalStateOwner'
+import { findSavedConnectionOfConfig } from './terminal/terminalConnectionSupport'
+import {
+  PromptInputInspector,
+  type PromptInput,
+} from './terminal/shell/PromptInputInspector'
+import { PromptReturnWatch } from './terminal/shell/PromptReturnWatch'
 import { ShellSessionState } from './terminal/shell/ShellSessionState'
 import { ShellStreamProcessor } from './terminal/shell/ShellStreamProcessor'
 import { TerminalActivityTracker } from './terminal/shell/TerminalActivityTracker'
@@ -100,6 +111,7 @@ export {
   type TerminalRuntimeState,
   type TerminalShellInputState,
 } from './terminal/runtime/terminalRuntimeTypes'
+export type { TerminalScreenState } from './terminal/output/TerminalScreenStore'
 
 interface TerminalServiceOptions {
   terminalStateStore?: TerminalStateStore | null
@@ -142,6 +154,7 @@ export class TerminalService {
   private readonly output: TerminalOutputPipeline
   private readonly admission: CommandAdmission
   private readonly input: TerminalInputWriter
+  private readonly promptInput: PromptInputInspector
   private readonly geometry: TerminalGeometry
   private readonly executor: CommandExecutor
   private readonly retirement: TerminalRuntimeRetirement
@@ -196,6 +209,9 @@ export class TerminalService {
     ]
 
     // Behavior on top of that state.
+    const promptReturn = new PromptReturnWatch({
+      terminals, screens, shell, inputState, commandTasks,
+    })
     const admission = new CommandAdmission(
       backends,
       shell,
@@ -204,8 +220,8 @@ export class TerminalService {
       commandStarts
     )
     const input = new TerminalInputWriter({
-      terminals, backends, shell, inputState, activities, windowsPrompts,
-      commandTasks, commandStarts, promptFileIo,
+      terminals, backends, screens, shell, inputState, promptReturn,
+      activities, windowsPrompts, commandTasks, commandStarts, promptFileIo,
     })
     const syntheticDisplay = new SyntheticCommandDisplay(
       backends,
@@ -222,8 +238,8 @@ export class TerminalService {
       commandTasks, completion, timings,
     })
     const shellStream = new ShellStreamProcessor({
-      terminals, backends, metadata, screens, shell, inputState, unixEcho,
-      windowsPrompts, activities, commandTasks, completion,
+      terminals, backends, metadata, screens, shell, inputState, promptReturn,
+      unixEcho, windowsPrompts, activities, commandTasks, completion,
     })
     const ingress = new TerminalDataIngress({
       terminals, backends, events, metadata, screens, output, pseudoconsole,
@@ -257,13 +273,14 @@ export class TerminalService {
     this.output = output
     this.admission = admission
     this.input = input
+    this.promptInput = new PromptInputInspector(screens, inputState, output)
     this.geometry = new TerminalGeometry({
       terminals, backends, screens, output, pseudoconsole, shell,
       commandStarts, commandTasks,
     })
     this.executor = new CommandExecutor({
       terminals, backends, screens, shell, unixEcho, windowsPrompts, activities,
-      input, admission, commandStarts, commandTasks, promptFileIo,
+      output, input, admission, commandStarts, commandTasks, promptFileIo,
       syntheticDisplay, tracking, completion, retirement, timings,
     })
     this.retirement = retirement
@@ -373,6 +390,12 @@ export class TerminalService {
         return { found: matches, bestMatch: matches[0] }
     }
     return { found: matches }
+  }
+
+  getCommandShellFamily(
+    terminalId: string
+  ): TerminalCommandShellFamily | undefined {
+    return this.backends.getCommandShellFamily(this.terminals.get(terminalId))
   }
 
   getTerminalType(
@@ -520,6 +543,10 @@ export class TerminalService {
     return output
   }
 
+  getScreenState(terminalId: string): TerminalScreenState | undefined {
+    return this.screens.getState(terminalId)
+  }
+
   getTerminalSessionBoundaries(terminalId: string): TerminalSessionBoundary[] {
     return this.persistence.listSessionBoundaries(terminalId)
   }
@@ -597,7 +624,8 @@ export class TerminalService {
     onFinished?: (result: CommandResult) => void,
     signal?: AbortSignal,
     runtimeGuard?: TerminalRuntimeGuard,
-    activityContext?: TerminalCommandActivityContext
+    activityContext?: TerminalCommandActivityContext,
+    options?: { isScript?: boolean }
   ): Promise<string> {
     return this.executor.start(terminalId, {
       command,
@@ -606,6 +634,7 @@ export class TerminalService {
       signal,
       runtimeGuard,
       activityContext,
+      isScript: options?.isScript,
     })
   }
 
@@ -647,6 +676,31 @@ export class TerminalService {
     return this.executor.waitForTask(terminalId, taskId, opts)
   }
 
+  /** Resolves when the command ended or `timeoutMs` passed; rejects on abort. */
+  waitForCommandEnd(
+    terminalId: string,
+    commandId: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return this.commandTasks.waitForRunEnd(terminalId, commandId, timeoutMs, signal)
+  }
+
+  /** The terminal a command ran in, also when that tab is closed by now. */
+  findCommandTerminalId(commandId: string): string | undefined {
+    return this.commandTasks.findTerminalId(commandId)
+  }
+
+  /** The running command, without copying its output. */
+  getActiveCommand(terminalId: string): Readonly<CommandTask> | undefined {
+    return this.commandTasks.getActiveTask(terminalId)
+  }
+
+  /** Text stands at the prompt that nobody has sent yet; a command would be appended to it. */
+  readPromptInput(terminalId: string): PromptInput {
+    return this.promptInput.read(terminalId)
+  }
+
   getActiveTaskId(terminalId: string): string | undefined {
     return this.commandTasks.getActiveTaskId(terminalId)
   }
@@ -671,6 +725,22 @@ export class TerminalService {
     commandId: string
   ): CommandOutputSnapshot | undefined {
     return this.commandTasks.getOutputSnapshot(terminalId, commandId)
+  }
+
+  /** Like getCommandOutputSnapshot, with the end of a long output while the command still runs. */
+  getLiveCommandOutput(
+    terminalId: string,
+    commandId: string
+  ): CommandOutputSnapshot | undefined {
+    return this.commandTasks.getLiveOutputSnapshot(terminalId, commandId)
+  }
+
+  readCommandOutputFrom(
+    terminalId: string,
+    commandId: string,
+    position: number
+  ): { text: string; position: number } {
+    return this.commandTasks.readOutputFrom(terminalId, commandId, position)
   }
 
   /**
@@ -737,6 +807,17 @@ export class TerminalService {
     return resolveFileSystemIdentity(
       terminal,
       this.terminals.getConfig(terminalId)
+    )
+  }
+
+  /** The saved connection a tab belongs to, where that can be known. */
+  findSavedConnection(
+    terminalId: string,
+    settings: BackendSettings
+  ): { id: string; name: string } | undefined {
+    return findSavedConnectionOfConfig(
+      this.terminals.getConfig(terminalId),
+      settings
     )
   }
 
@@ -936,17 +1017,19 @@ export class TerminalService {
   createDirectory(
     terminalId: string,
     dirPath: string,
-    guard?: TerminalRuntimeGuard
+    guard?: TerminalRuntimeGuard,
+    mode?: number
   ): Promise<void> {
-    return this.files.createDirectory(terminalId, dirPath, guard)
+    return this.files.createDirectory(terminalId, dirPath, guard, mode)
   }
 
   createFile(
     terminalId: string,
     filePath: string,
-    guard?: TerminalRuntimeGuard
+    guard?: TerminalRuntimeGuard,
+    mode?: number
   ): Promise<void> {
-    return this.files.createFile(terminalId, filePath, guard)
+    return this.files.createFile(terminalId, filePath, guard, mode)
   }
 
   deletePath(
@@ -965,5 +1048,23 @@ export class TerminalService {
     guard?: TerminalRuntimeGuard
   ): Promise<void> {
     return this.files.renamePath(terminalId, sourcePath, targetPath, guard)
+  }
+
+  restrictMode(
+    terminalId: string,
+    filePath: string,
+    mode: number,
+    guard?: TerminalRuntimeGuard
+  ): Promise<void> {
+    return this.files.restrictMode(terminalId, filePath, mode, guard)
+  }
+
+  takeOverFileAttributes(
+    terminalId: string,
+    fromPath: string,
+    toPath: string,
+    guard?: TerminalRuntimeGuard
+  ): Promise<void> {
+    return this.files.takeOverFileAttributes(terminalId, fromPath, toPath, guard)
   }
 }

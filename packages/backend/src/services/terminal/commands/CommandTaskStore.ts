@@ -15,7 +15,9 @@ import type {
   TerminalRuntimeGuard,
 } from '../runtime/terminalRuntimeTypes'
 import type { TerminalStateOwner } from '../runtime/terminalStateOwner'
+import { createTerminalAbortError } from '../runtime/terminalAbort'
 import { truncateUtf8 } from '../utf8Text'
+import { findRecordedGap } from './outputGap'
 
 const TASK_ID_ALLOCATION_MAX_ATTEMPTS = 32
 const UUID_V4_PATTERN =
@@ -44,6 +46,8 @@ export interface CommandRun {
   trackingWatcher?: { cancelled: boolean }
   /** Input held back until this command has settled. */
   deferredWrites: readonly string[]
+  /** Callers waiting for the end; each removes itself when it stops waiting. */
+  readonly endListeners: Set<() => void>
   /** The command ended, but the screen has not parsed its last output yet. */
   pendingFinish?: {
     runtimeGeneration: number | undefined
@@ -121,6 +125,7 @@ export class CommandTaskStore implements TerminalStateOwner {
       onFinished,
       unverifiedCapture: new CommandTranscriptCapture(),
       deferredWrites: [],
+      endListeners: new Set(),
     }
     this.activeRuns.set(terminalId, run)
     return run
@@ -166,7 +171,42 @@ export class CommandTaskStore implements TerminalStateOwner {
     if (!run) return undefined
     this.activeRuns.delete(terminalId)
     if (run.trackingWatcher) run.trackingWatcher.cancelled = true
+    // Waiters resume in a later microtask, after the caller has settled the task.
+    for (const listener of [...run.endListeners]) listener()
     return run
+  }
+
+  /**
+   * Resolves when this command is no longer running, or after `timeoutMs`. An
+   * aborted wait rejects; it never touches the command.
+   */
+  waitForRunEnd(
+    terminalId: string,
+    taskId: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) return Promise.reject(createTerminalAbortError())
+    const run = this.getRun(terminalId, taskId)
+    if (!run) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const stopWaiting = (): void => {
+        clearTimeout(timer)
+        run.endListeners.delete(onEnd)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onEnd = (): void => {
+        stopWaiting()
+        resolve()
+      }
+      const onAbort = (): void => {
+        stopWaiting()
+        reject(createTerminalAbortError())
+      }
+      const timer = setTimeout(onEnd, timeoutMs)
+      run.endListeners.add(onEnd)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
   }
 
   /** A command of the open tab, running or finished. */
@@ -184,6 +224,16 @@ export class CommandTaskStore implements TerminalStateOwner {
       return
     }
     task.capture = capture.getMetadata()
+  }
+
+  /** The terminal a command ran in: open, closed in this process, or restored. */
+  findTerminalId(taskId: string): string | undefined {
+    for (const store of [this.liveTasks, this.detachedTasks]) {
+      for (const [terminalId, tasks] of store) {
+        if (tasks[taskId]) return terminalId
+      }
+    }
+    return this.persistence.findAgentCommandTerminal(taskId)
   }
 
   getTask(terminalId: string, taskId: string): CommandTask | undefined {
@@ -224,6 +274,33 @@ export class CommandTaskStore implements TerminalStateOwner {
     if (!task && !persisted) return undefined
     const resolvedTask = task || toCommandTask(persisted!)
     return this.buildOutputSnapshot(resolvedTask, persisted)
+  }
+
+  /** The record with all output that is kept now: of a long output also the end, while the command still runs. */
+  getLiveOutputSnapshot(
+    terminalId: string,
+    taskId: string
+  ): CommandOutputSnapshot | undefined {
+    const snapshot = this.getOutputSnapshot(terminalId, taskId)
+    const capture = this.captures.get(taskId)
+    if (!snapshot) return undefined
+    const output = capture ? capture.getLiveText() : snapshot.output
+    const gap = capture
+      ? capture.getGap()
+      : findRecordedGap(output, snapshot.capture.observedUtf8Bytes)
+    return { ...snapshot, output, ...(gap ? { gap } : {}) }
+  }
+
+  /** What a command printed after a position of its whole output, for a reader that follows it. */
+  readOutputFrom(
+    terminalId: string,
+    taskId: string,
+    position: number
+  ): { text: string; position: number } {
+    const capture = this.captures.get(taskId)
+    if (capture) return capture.readFrom(position)
+    const output = this.getOutputSnapshot(terminalId, taskId)?.output ?? ''
+    return { text: output.slice(position), position: output.length }
   }
 
   listTasks(terminalId: string): CommandTask[] {
@@ -325,15 +402,6 @@ export class CommandTaskStore implements TerminalStateOwner {
     )
   }
 
-  private findTerminalId(taskId: string): string | undefined {
-    for (const store of [this.liveTasks, this.detachedTasks]) {
-      for (const [terminalId, tasks] of store) {
-        if (tasks[taskId]) return terminalId
-      }
-    }
-    return undefined
-  }
-
   private buildOutputSnapshot(
     task: CommandTask,
     persisted?: PersistedAgentCommandRecord,
@@ -376,6 +444,8 @@ export class CommandTaskStore implements TerminalStateOwner {
       runtimeBoundary: task.runtimeBoundary === true,
       output,
       capture: { ...captureMetadata },
+      overwrittenLines: capture?.getOverwrittenLines() ?? [],
+      lastLineIsOpen: capture?.isLastLineOpen() ?? false,
     }
   }
 

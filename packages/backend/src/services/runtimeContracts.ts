@@ -10,6 +10,12 @@ import type {
   CommandPolicyLists,
   CommandPolicyMode,
 } from "./CommandPolicy/CommandPolicyService";
+import type {
+  CommandApprovalOutcome,
+  CommandApprovalRequest,
+  CommandRuleMatch,
+  FeedbackWaiter,
+} from "../command-policy/FileCommandPolicyStore";
 import type { SkillInfo, CreateSkillResult } from "./SkillService";
 import type { McpServerSummary } from "./McpToolService";
 import type { MemorySnapshot } from "../memory/FileMemoryStore";
@@ -74,9 +80,7 @@ export interface IChatHistoryRuntime {
 }
 
 export interface ICommandPolicyRuntime {
-  setFeedbackWaiter(
-    waiter: (messageId: string, timeoutMs?: number) => Promise<any | null>,
-  ): void;
+  setFeedbackWaiter(waiter: FeedbackWaiter): void;
   getPolicyFilePath(): string;
   getLists(): Promise<CommandPolicyLists>;
   addRule(
@@ -88,18 +92,14 @@ export interface ICommandPolicyRuntime {
     rule: string,
   ): Promise<CommandPolicyLists>;
   setLists?(lists: CommandPolicyLists): Promise<CommandPolicyLists>;
+  matchRules(command: string): Promise<CommandRuleMatch>;
   evaluate(
     command: string,
     mode: CommandPolicyMode,
   ): Promise<"allow" | "deny" | "ask">;
-  requestApproval(params: {
-    sessionId: string;
-    messageId: string;
-    command: string;
-    toolName: string;
-    sendEvent: (sessionId: string, event: any) => void;
-    signal?: AbortSignal;
-  }): Promise<boolean>;
+  requestApproval(
+    params: CommandApprovalRequest,
+  ): Promise<CommandApprovalOutcome>;
   openPolicyFile?(): Promise<void>;
 }
 
@@ -166,9 +166,7 @@ export interface IAgentRuntime {
   setEventPublisher(
     publisher: (sessionId: string, event: AgentEvent) => void,
   ): void;
-  setFeedbackWaiter(
-    waiter: (messageId: string, timeoutMs?: number) => Promise<any | null>,
-  ): void;
+  setFeedbackWaiter(waiter: FeedbackWaiter): void;
   setQueuedInsertionProvider?(provider: QueuedAgentInsertionProvider): void;
   setQueuedInsertionAcknowledger?(
     acknowledger: QueuedAgentInsertionAcknowledger,
@@ -201,6 +199,11 @@ export interface IAgentRuntime {
     signal: AbortSignal,
     startMode?: StartTaskMode,
   ): Promise<void>;
+  /**
+   * Settles once a stop of the session's run would keep the message the run was started with; null when it would
+   * already.
+   */
+  pendingRunInput?(sessionId: string): Promise<void> | null;
   isAbortError(error: unknown): boolean;
   releaseSessionModelBinding(sessionId: string): void;
   listStoredChatSessions(): StoredChatSessionRecord[];

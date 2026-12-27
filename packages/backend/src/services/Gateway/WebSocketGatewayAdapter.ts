@@ -54,15 +54,28 @@ export interface WebSocketGatewayAdapterOptions extends WebSocketGatewayBridges 
 }
 
 /**
+ * A client that only asks and never watches says so with this header, and is not sent the broadcasts: all terminal
+ * output, every chat update. An older GyShell ignores it.
+ */
+export const WEBSOCKET_EVENTS_HEADER = "x-gyshell-events";
+
+interface ClientConnection {
+  transportId: string;
+  isSameMachine: boolean;
+  /** Ends the waits of this client's requests. */
+  requests: AbortController;
+}
+
+/**
  * Websocket adapter for Gateway runtime. It is transport-only and does not own business logic: it holds the client
  * connections and hands each request to its operation (webSocket/operations.ts).
  */
 export class WebSocketGatewayAdapter {
   private server: IWebSocketServerLike | null = null;
-  private transportIdBySocket: Map<IWebSocketConnectionLike, string> =
-    new Map();
-  private isSameMachineBySocket: WeakMap<IWebSocketConnectionLike, boolean> =
-    new WeakMap();
+  private readonly connections = new Map<
+    IWebSocketConnectionLike,
+    ClientConnection
+  >();
   private readonly serverFactory: WebSocketServerFactory;
   private readonly logger: IWebSocketGatewayAdapterLogger;
 
@@ -108,12 +121,11 @@ export class WebSocketGatewayAdapter {
     // A client (a phone, a watching CLI) may stay for good, and quitting the app waits on this: end each signed-in
     // client and tell the gateway it left. The server's close ends every other connection, and a client still
     // signing in is ended when its check returns.
-    for (const socket of [...this.transportIdBySocket.keys()]) {
+    for (const socket of [...this.connections.keys()]) {
       this.cleanupSocket(socket);
       this.endSocket(socket);
     }
     await closed;
-    this.transportIdBySocket.clear();
     this.logger.info("[WebSocketGatewayAdapter] Stopped.");
   }
 
@@ -149,7 +161,8 @@ export class WebSocketGatewayAdapter {
         );
         return;
       }
-      const transportId = this.transportIdBySocket.get(socket) || "unknown";
+      const transportId =
+        this.connections.get(socket)?.transportId || "unknown";
       this.logger.warn(
         `[WebSocketGatewayAdapter] Client socket error (${transportId}).`,
         error,
@@ -200,9 +213,14 @@ export class WebSocketGatewayAdapter {
     }
 
     const transport = new WebSocketClientTransport(socket, this.logger);
-    this.transportIdBySocket.set(socket, transport.id);
-    this.isSameMachineBySocket.set(socket, isLoopbackAddress(String(remote)));
-    this.gateway.registerTransport(transport);
+    this.connections.set(socket, {
+      transportId: transport.id,
+      isSameMachine: isLoopbackAddress(String(remote)),
+      requests: new AbortController(),
+    });
+    if (request?.headers?.[WEBSOCKET_EVENTS_HEADER] !== "none") {
+      this.gateway.registerTransport(transport);
+    }
     state.authorized = true;
     this.logger.info(
       `[WebSocketGatewayAdapter] Client connected: ${remote} (${transport.id})`,
@@ -246,13 +264,13 @@ export class WebSocketGatewayAdapter {
   }
 
   private cleanupSocket(socket: IWebSocketConnectionLike): void {
-    const transportId = this.transportIdBySocket.get(socket);
-    if (!transportId) return;
-    this.isSameMachineBySocket.delete(socket);
-    this.transportIdBySocket.delete(socket);
-    this.gateway.unregisterTransport(transportId);
+    const connection = this.connections.get(socket);
+    if (!connection) return;
+    this.connections.delete(socket);
+    this.gateway.unregisterTransport(connection.transportId);
+    connection.requests.abort();
     this.logger.info(
-      `[WebSocketGatewayAdapter] Client disconnected: ${transportId}`,
+      `[WebSocketGatewayAdapter] Client disconnected: ${connection.transportId}`,
     );
   }
 
@@ -271,7 +289,7 @@ export class WebSocketGatewayAdapter {
     } catch (error) {
       const rpcError = normalizeRpcError(error);
       if (requestId) {
-        this.sendRpcFailure(socket, requestId, rpcError.code, rpcError.message);
+        this.sendRpcFailure(socket, requestId, rpcError);
         return;
       }
       this.logger.warn(
@@ -329,11 +347,13 @@ export class WebSocketGatewayAdapter {
         ),
       );
     }
+    const connection = this.connections.get(socket);
     return operation(request.params ?? {}, {
       method: request.method,
       gateway: this.gateway,
       bridges: this.options,
-      isSameMachine: this.isSameMachineBySocket.get(socket) === true,
+      isSameMachine: connection?.isSameMachine === true,
+      signal: connection?.requests.signal ?? AbortSignal.abort(),
       logger: this.logger,
     });
   }
@@ -354,14 +374,13 @@ export class WebSocketGatewayAdapter {
   private sendRpcFailure(
     socket: IWebSocketConnectionLike,
     id: string,
-    code: string,
-    message: string,
+    { code, message, details }: WebSocketRpcError,
   ): void {
     this.safeSocketSend(socket, {
       type: "gateway:response",
       id,
       ok: false,
-      error: { code, message },
+      error: { code, message, ...(details ? { details } : {}) },
     });
   }
 

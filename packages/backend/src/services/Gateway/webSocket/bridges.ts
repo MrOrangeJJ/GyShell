@@ -1,6 +1,17 @@
 import type {
+  AgentRunReport,
+  CommandHistoryEntry,
+  CommandReport,
+  GatewayInstanceDescription,
   ModelSettingsChange,
+  PendingApprovalDescription,
+  SavedConnectionDescription,
   TerminalActivitySnapshot,
+  TerminalInputReport,
+  TerminalScreenReport,
+  TerminalTabDescription,
+  TextEdit,
+  TextEditReport,
 } from "@gyshell/shared";
 import type { CommandPolicyListName } from "../../CommandPolicy/CommandPolicyService";
 import type { FileTransferConflictStrategy } from "../../FileSystemService";
@@ -10,6 +21,16 @@ import type {
   StartFileTransferInput,
 } from "../../FileTransferService";
 import type { ModelProfileBridge } from "../../settings/modelProfileBridge";
+import type {
+  RemoteCommandText,
+  RemoteCommandWait,
+  RemoteInput,
+  RemoteInputFollow,
+  RemoteOutputRequest,
+} from "../remoteTerminals";
+import type { LinePattern } from "../../terminal/commands/LinePattern";
+import type { OpenTerminalRequest } from "../openSavedTerminal";
+import type { StartTaskInput } from "../types";
 
 /**
  * What the WebSocket operations call. A gateway may leave out a bridge, or an optional method of one: the operations
@@ -27,6 +48,7 @@ export interface WebSocketGatewayBridges {
   settingsBridge?: SettingsBridge;
   commandPolicyBridge?: CommandPolicyBridge;
   toolsBridge?: ToolsBridge;
+  remoteControlBridge?: RemoteControlBridge;
 }
 
 /** Every bridge with every method: what a runtime has to provide. */
@@ -38,11 +60,111 @@ export type CompleteWebSocketGatewayBridges = {
 
 type MaybePromise<T> = T | Promise<T>;
 
+/** For clients that act on their own. A `signal` is the client's connection: it ends a wait, never the work. */
+export interface RemoteControlBridge {
+  describeInstance?: () => GatewayInstanceDescription;
+  describeTabs?: () => {
+    tabs: TerminalTabDescription[];
+    savedConnections: SavedConnectionDescription[];
+  };
+  openTab?: (request: OpenTerminalRequest) => Promise<TerminalTabDescription>;
+  waitForTabReady?: (
+    terminalId: string,
+    waitMs: number,
+    signal: AbortSignal,
+  ) => Promise<TerminalTabDescription>;
+  runCommand?: (
+    terminalId: string,
+    text: RemoteCommandText,
+    wait: RemoteCommandWait & { intent?: string },
+    signal: AbortSignal,
+  ) => Promise<CommandReport>;
+  waitForCommand?: (
+    commandId: string,
+    wait: RemoteCommandWait,
+    signal: AbortSignal,
+  ) => Promise<CommandReport>;
+  readCommandOutput?: (
+    commandId: string,
+    request: RemoteOutputRequest,
+  ) => CommandReport;
+  interruptCommand?: (
+    terminalId: string,
+    commandId: string | undefined,
+    maxBytes: number,
+    signal: AbortSignal,
+  ) => Promise<{
+    interrupted: boolean;
+    tab: TerminalTabDescription;
+    report?: CommandReport;
+  }>;
+  listCommands?: (
+    terminalId: string,
+    limit: number,
+  ) => { commands: CommandHistoryEntry[] };
+  sendInput?: (
+    terminalId: string,
+    input: readonly RemoteInput[],
+    follow: RemoteInputFollow | undefined,
+    signal: AbortSignal,
+  ) => Promise<TerminalInputReport>;
+  readScreen?: (
+    terminalId: string,
+    request: {
+      lines?: number;
+      waitMs: number;
+      until?: LinePattern;
+      idleMs?: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<TerminalScreenReport>;
+  editTextFile?: (
+    terminalId: string,
+    filePath: string,
+    edits: readonly TextEdit[],
+    signal: AbortSignal,
+  ) => Promise<TextEditReport>;
+  readFileChunk?: (
+    terminalId: string,
+    filePath: string,
+    offset: number,
+    length: number,
+  ) => Promise<{
+    contentBase64: string;
+    nextOffset: number;
+    totalSize: number;
+    eof: boolean;
+  }>;
+  writeFileChunk?: (
+    terminalId: string,
+    filePath: string,
+    offset: number,
+    content: Buffer,
+    last: boolean,
+    sourceMode?: number,
+  ) => Promise<{ nextOffset: number }>;
+  runAgentTask?: (
+    request: { sessionId?: string; input: StartTaskInput; waitMs: number },
+    signal: AbortSignal,
+  ) => Promise<AgentRunReport>;
+  waitForAgentRun?: (
+    sessionId: string,
+    waitMs: number,
+    signal: AbortSignal,
+  ) => Promise<AgentRunReport>;
+  listApprovals?: () => { approvals: PendingApprovalDescription[] };
+  answerApproval?: (
+    approvalId: string,
+    decision: "allow" | "deny",
+  ) => PendingApprovalDescription;
+}
+
 export interface AgentBridge {
   exportHistory?: (sessionId: string, mode: "simple" | "detailed") => unknown;
   getAllChatHistory?: () => unknown;
   loadChatSession?: (sessionId: string) => unknown;
   getUiMessages?: (sessionId: string) => unknown;
+  getFullUiMessages?: (sessionId: string, messageIds: string[]) => unknown;
 }
 
 export interface TerminalBridge {
@@ -112,6 +234,9 @@ export interface FilesystemBridge {
     path: string;
     exists: boolean;
     isDirectory: boolean;
+    isSpecial?: boolean;
+    isSymbolicLink?: boolean;
+    mode?: number;
     size?: number;
   }>;
   writeTextFile?: (

@@ -71,6 +71,7 @@ import {
   type WindowingChannel,
   type WindowingDragStartMessage,
   type WindowingPanelDragPayload,
+  type WindowingTabRequest,
   type WindowingTerminalTabSnapshot,
   type WindowingMessage,
 } from "../../lib/windowing";
@@ -288,7 +289,7 @@ const PanelLeaf: React.FC<{
     event: React.MouseEvent<HTMLElement>,
   ) => void;
   onRequestCloseTabsByKind: (kind: PanelKind, tabIds: string[]) => void;
-  onRequestOpenTabInDetachedWindow: (payload: TabDragPayload) => void;
+  onRequestOpenTabInDetachedWindow: (tab: WindowingTabRequest) => void;
 }> = observer(
   ({
     node,
@@ -340,7 +341,7 @@ const SplitNodeView: React.FC<{
     event: React.MouseEvent<HTMLElement>,
   ) => void;
   onRequestCloseTabsByKind: (kind: PanelKind, tabIds: string[]) => void;
-  onRequestOpenTabInDetachedWindow: (payload: TabDragPayload) => void;
+  onRequestOpenTabInDetachedWindow: (tab: WindowingTabRequest) => void;
 }> = observer(
   ({
     node,
@@ -441,7 +442,7 @@ const LayoutNodeView: React.FC<{
     event: React.MouseEvent<HTMLElement>,
   ) => void;
   onRequestCloseTabsByKind: (kind: PanelKind, tabIds: string[]) => void;
-  onRequestOpenTabInDetachedWindow: (payload: TabDragPayload) => void;
+  onRequestOpenTabInDetachedWindow: (tab: WindowingTabRequest) => void;
 }> = ({
   node,
   store,
@@ -936,32 +937,6 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
       store.publishDetachedTabOwnership();
     }, [detachedWindowBootstrapped, store, store.layout.tree]);
 
-    React.useEffect(() => {
-      const onActivateTab = window.gyshell.windowing.onActivateTab;
-      if (typeof onActivateTab !== "function") {
-        return;
-      }
-      return onActivateTab((target) => {
-        const tabId = readWindowingTabId(target.kind, target.tabId);
-        if (!tabId) {
-          return;
-        }
-        const panelId =
-          store.layout
-            .getPanelIdsByKind(target.kind)
-            .find((candidatePanelId) =>
-              store.layout
-                .getPanelTabIds(candidatePanelId)
-                .includes(tabId),
-            ) || null;
-        if (!panelId) {
-          return;
-        }
-        store.layout.setPanelActiveTab(panelId, tabId);
-        store.layout.setFocusedPanel(panelId);
-      });
-    }, [store.layout]);
-
     const syncDetachedWindowSnapshot = React.useCallback(() => {
       if (!store.canPublishDetachedWindowState) {
         return;
@@ -1105,7 +1080,7 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     );
 
     const detachTabToWindow = React.useCallback(
-      async (payload: TabDragPayload) => {
+      async (payload: WindowingTabRequest) => {
         if (!getPanelKindAdapter(payload.kind).supportsTabs) return;
         if (
           payload.kind !== "chat" &&
@@ -1136,6 +1111,8 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
             focusTarget: {
               kind: payload.kind,
               tabId,
+              ...(payload.focus !== undefined ? { focus: payload.focus } : {}),
+              ...(payload.command ? { command: payload.command } : {}),
             },
           },
         );
@@ -1174,12 +1151,15 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
         const terminalTabs = isTerminalBackedPanelKind(kind)
           ? collectWindowingTerminalTabSnapshots(store, ownerTabIds)
           : undefined;
-        await openDetachedWindowState({
+        const opened = await openDetachedWindowState({
           sourceClientId: store.windowClientId,
           layoutTree: buildDetachedLayoutTree(kind, tabBinding),
           createdAt: Date.now(),
           ...(terminalTabs ? { terminalTabs } : {}),
         });
+        if (opened && kind === "chat") {
+          await store.giveChatDraftsAway(ownerTabIds);
+        }
       },
       [store],
     );
@@ -1192,6 +1172,16 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     React.useEffect(() => {
       store.layout.syncPanelBindings({ persist: false });
     }, [chatSignature, store.layout, terminalSignature]);
+
+    React.useEffect(() => {
+      store.publishMainWindowTabs();
+    }, [
+      chatSignature,
+      store,
+      store.isBootstrapped,
+      store.layout.tree,
+      terminalSignature,
+    ]);
 
     React.useEffect(() => {
       const element = canvasRef.current;
@@ -1264,11 +1254,23 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
     );
 
     const requestDetachTabToWindow = React.useCallback(
-      (payload: TabDragPayload) => {
-        void detachTabToWindow(payload);
+      (tab: WindowingTabRequest) => {
+        void detachTabToWindow(tab);
       },
       [detachTabToWindow],
     );
+
+    React.useEffect(() => {
+      const onActivateTab = window.gyshell.windowing.onActivateTab;
+      if (typeof onActivateTab !== "function") {
+        return;
+      }
+      return onActivateTab((target) => {
+        if (store.activateRequestedTab(target) === "no-room") {
+          requestDetachTabToWindow(target);
+        }
+      });
+    }, [requestDetachTabToWindow, store]);
 
     const resolveTabBarReorderHint = React.useCallback(
       (

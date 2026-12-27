@@ -222,6 +222,18 @@ export interface MobileTranslations {
     sshExited: string;
     newItem: string;
   };
+  approval: {
+    whatRuns: string;
+    loading: string;
+    loadFailed: string;
+    retry: string;
+    length: (characters: number) => string;
+    onTab: (tab: string) => string;
+    unanswered: string;
+    key: (name: string) => string;
+    /** Keys that have another name in this language. */
+    keyNames: Record<string, string | undefined>;
+  };
   format: {
     justNow: string;
     minutesAgo: (n: number) => string;
@@ -237,6 +249,7 @@ export interface MobileTranslations {
     alert: string;
     error: string;
     permissionRequired: string;
+    claimedIntent: (intent: string) => string;
     message: string;
     unknownFile: string;
     moreLines: (n: number) => string;

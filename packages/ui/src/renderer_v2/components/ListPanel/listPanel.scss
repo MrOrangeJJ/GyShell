@@ -4,6 +4,16 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+// The modes, the search and the list, below the panel's header.
+.tab-list {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  outline: none; // the search field and its cursor show where the keyboard is
   container-type: inline-size;
 }
 
@@ -48,6 +58,12 @@
   gap: 2px;
   padding: 2px 3px;
   background: color-mix(in srgb, var(--panel-bg) 88%, var(--app-bg));
+}
+
+.list-panel-search {
+  flex: 0 0 auto;
+  padding: 2px 4px 4px;
+  background: color-mix(in srgb, var(--panel-bg) 88%, var(--app-bg));
   border-bottom: 1px solid var(--border);
 }
 
@@ -60,8 +76,7 @@
 }
 
 .list-panel-mode-tab,
-.list-panel-add,
-.list-panel-row-close {
+.list-panel-add {
   border: 1px solid transparent;
   background: transparent;
   color: var(--fg-muted);
@@ -103,7 +118,8 @@
 
 .list-panel-mode-tab:focus-visible,
 .list-panel-add:focus-visible {
-  outline: none;
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .list-panel-mode-tab.is-active {
@@ -158,6 +174,90 @@
   background: var(--panel-bg);
 }
 
+// A group of search results: the app's mono uppercase voice, as the section headings of menus.
+.list-panel-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 4px 9px;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  line-height: 1.2;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+[role="group"] + [role="group"] > .list-panel-group {
+  margin-top: 4px;
+}
+
+.list-panel-group-count {
+  color: var(--fg-faint);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.list-panel-more {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 8px 0 9px;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+
+  &:hover {
+    background: color-mix(in srgb, var(--fg) 5%, transparent);
+    color: var(--fg);
+  }
+}
+
+.list-panel-notice {
+  flex: 0 0 auto;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--border);
+  color: var(--danger);
+  font-size: 11.5px;
+}
+
+.list-panel-loading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+
+  > svg {
+    animation: list-panel-spin 1s linear infinite;
+
+    @media (prefers-reduced-motion: reduce) {
+      animation: none;
+    }
+  }
+}
+
+@keyframes list-panel-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+// Read by screen readers only.
+.list-panel-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .list-panel-row {
   position: relative;
   min-height: 48px;
@@ -170,12 +270,7 @@
   color: var(--fg-muted);
   border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
   cursor: pointer;
-  outline: none;
   user-select: none;
-}
-
-.list-panel-row[draggable="true"] {
-  cursor: pointer;
 }
 
 .list-panel-row:hover {
@@ -194,8 +289,12 @@
   user-select: text;
 }
 
-.list-panel-row:focus-visible {
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 44%, transparent);
+// Where the keyboard is in the list: the search field has the focus and moves this cursor.
+.list-panel-row.is-cursor,
+.list-panel-more.is-cursor {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent);
+  color: var(--fg);
 }
 
 .list-panel-row-accent {
@@ -264,7 +363,7 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
-.list-panel-row-rename-input:disabled {
+.list-panel-row-rename-input:read-only {
   opacity: 0.62;
 }
 
@@ -279,13 +378,19 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  position: relative;
   color: var(--fg-faint);
   font-family: var(--font-mono);
   font-size: 10px;
-  line-height: 1;
+  line-height: 1.1;
 }
 
-.list-panel-row-subtitle > span:last-child {
+.list-panel-row-window {
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+}
+
+.list-panel-row-detail {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -318,7 +423,8 @@
 .list-panel-row-close {
   width: 24px;
   height: 24px;
-  border-radius: 5px;
+  color: var(--fg-muted);
+  cursor: pointer;
   display: inline-grid;
   justify-self: end;
   place-items: center end;
@@ -331,7 +437,6 @@
 }
 
 .list-panel-row-close:hover {
-  background: transparent;
   color: var(--danger);
   opacity: 1;
 }
@@ -374,6 +479,17 @@
   color: var(--fg-faint);
   font-size: 12px;
   text-align: center;
+}
+
+// Next to nothing of a title fits in one line then (TWO_LINE_TITLES_UP_TO_PX in TabList.tsx).
+@container (max-width: 180px) {
+  .list-panel-row-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 @container (max-width: 255px) {

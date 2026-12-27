@@ -1,11 +1,14 @@
-import {
-  extractCommandOutputDisplayText,
-  parseCommandOutputContractV1,
-  type CommandCaptureReason,
-} from '@gyshell/shared'
+import { extractCommandOutputDisplayText } from '@gyshell/shared'
 import type { ChatMessage } from '../../stores/ChatStore'
+import {
+  commandStatusNote,
+  describeCommandResult,
+  describesCommand,
+  getCommandPresentation,
+  type ToolCallLabels,
+  type ToolCallTone,
+} from './commandPresentation'
 
-export type SeamlessStepTone = 'neutral' | 'warning' | 'error'
 export type SeamlessStepDetailKind = 'input' | 'output' | 'diff'
 export type SeamlessDiffLineTone =
   | 'addition'
@@ -15,33 +18,22 @@ export type SeamlessDiffLineTone =
 
 export interface SeamlessStepDetail {
   key: string
-  label: string
+  label: keyof ToolCallLabels['details']
   content: string
   kind: SeamlessStepDetailKind
   truncated: boolean
 }
 
 export interface SeamlessStepPresentation {
-  kindLabel: string
   title: string
   subtitle?: string
   summary: string
   fullSummary: string
   meta?: string
-  tone: SeamlessStepTone
+  /** Everything known about a command's end and its output, shown in the opened step. */
+  result?: string
+  tone: ToolCallTone
   details: SeamlessStepDetail[]
-}
-
-export interface CommandOutputUiPresentation {
-  executionLabel: string
-  captureLabel: string
-  presentationLabel: string
-  meta: string
-  tone: SeamlessStepTone
-  executionTone: SeamlessStepTone
-  captureTone: SeamlessStepTone
-  isRunning: boolean
-  isDone: boolean
 }
 
 export const SEAMLESS_DETAIL_PREVIEW_LIMIT = 12_000
@@ -58,8 +50,10 @@ export const isSeamlessGroupRunning = (
 
 const MAX_SUMMARY_LENGTH = 96
 const MAX_INLINE_VALUE_LENGTH = 44
+/** Room for the word before a file's path ("Edited · "), whatever the language. */
+const MAX_FILE_ACTION_LENGTH = 14
 const TOOL_FAILURE_OUTPUT_PATTERN =
-  /^(?:error(?:\s|:)|parameter validation error\b|command blocked by policy\b|user rejected command\b|failed to\b|this call was blocked\b)/i
+  /^(?:error(?:\s|:)|parameter validation error\b|command blocked by policy\b|user rejected command\b|approval request expired\b|failed to\b|this call was blocked\b)/i
 
 const compactWhitespace = (value: unknown): string =>
   String(value ?? '')
@@ -189,7 +183,7 @@ const formatToolInput = (
 
 const createDetail = (
   key: string,
-  label: string,
+  label: SeamlessStepDetail['label'],
   rawContent: unknown,
   kind: SeamlessStepDetailKind,
 ): SeamlessStepDetail | null => {
@@ -256,149 +250,15 @@ const getDiffSummary = (diff: string): string | undefined => {
 const joinSummary = (...parts: Array<string | undefined>): string =>
   parts.filter((part): part is string => !!part).join(' · ')
 
-const getCaptureReasonLabel = (
-  reason: CommandCaptureReason | undefined,
-): string | undefined => {
-  switch (reason) {
-    case 'retention_limit':
-      return 'retention limit'
-    case 'tracking_lost':
-      return 'tracking lost'
-    case 'runtime_boundary':
-      return 'runtime ended'
-    case 'tracking_unavailable':
-      return 'tracking unavailable'
-    case 'projection_ambiguous':
-      return 'ambiguous terminal control sequence'
-    case 'record_expired':
-      return 'record expired'
-    default:
-      return undefined
-  }
-}
-
-export const getCommandOutputUiPresentation = (
-  message: ChatMessage,
-): CommandOutputUiPresentation | null => {
-  const contract = parseCommandOutputContractV1(
-    message.metadata?.commandOutput,
-  )
-  if (!contract) return null
-
-  const executionLabel = (() => {
-    switch (contract.executionState) {
-      case 'running':
-        return 'Running'
-      case 'finished':
-        return typeof contract.exitCode === 'number'
-          ? `Exit ${contract.exitCode}`
-          : 'Finished'
-      case 'aborted':
-        return 'Aborted'
-      case 'outcome_unknown':
-        return 'Outcome unknown'
-    }
-  })()
-  const captureReason = getCaptureReasonLabel(contract.capture.reason)
-  const captureBaseLabel = (() => {
-    switch (contract.capture.state) {
-      case 'in_progress':
-        return 'Capture in progress'
-      case 'complete':
-        return 'Capture complete'
-      case 'incomplete':
-        return captureReason
-          ? `Capture incomplete (${captureReason})`
-          : 'Capture incomplete'
-      case 'unknown':
-        return captureReason
-          ? `Capture unknown (${captureReason})`
-          : 'Capture unknown'
-    }
-  })()
-  const captureDiagnostics: string[] = []
-  if (
-    contract.capture.observedUtf8Bytes !== contract.capture.retainedUtf8Bytes
-  ) {
-    captureDiagnostics.push(
-      `retained ${contract.capture.retainedUtf8Bytes}/${contract.capture.observedUtf8Bytes} UTF-8 bytes`,
-    )
-  }
-  if (contract.capture.terminalControlsObserved) {
-    captureDiagnostics.push('terminal controls observed')
-  }
-  const captureLabel = `${captureBaseLabel}${
-    captureDiagnostics.length > 0
-      ? `; ${captureDiagnostics.join('; ')}`
-      : ''
-  }`
-  const presentationLabel = (() => {
-    switch (contract.presentation.state) {
-      case 'none':
-        return contract.executionState === 'running'
-          ? 'Result: none yet'
-          : 'Result: no captured output'
-      case 'full':
-        return 'Result: all captured output'
-      case 'excerpt':
-        return 'Result: captured-output excerpt'
-    }
-  })()
-
-  const hasFailedExit =
-    contract.executionState === 'finished' &&
-    typeof contract.exitCode === 'number' &&
-    contract.exitCode !== 0
-  const hasUncertainState =
-    contract.executionState === 'aborted' ||
-    contract.executionState === 'outcome_unknown' ||
-    contract.capture.state === 'incomplete' ||
-    contract.capture.state === 'unknown'
-  const executionTone: SeamlessStepTone = hasFailedExit
-    ? 'error'
-    : contract.executionState === 'aborted' ||
-        contract.executionState === 'outcome_unknown'
-      ? 'warning'
-      : 'neutral'
-  const captureTone: SeamlessStepTone =
-    contract.capture.state === 'incomplete' ||
-    contract.capture.state === 'unknown'
-      ? 'warning'
-      : 'neutral'
-
-  return {
-    executionLabel,
-    captureLabel,
-    presentationLabel,
-    meta: [executionLabel, captureLabel, presentationLabel].join(' · '),
-    tone: hasFailedExit ? 'error' : hasUncertainState ? 'warning' : 'neutral',
-    executionTone,
-    captureTone,
-    isRunning: contract.executionState === 'running',
-    isDone: contract.executionState !== 'running',
-  }
-}
-
 export const getSeamlessStepTone = (
   message: ChatMessage,
-): SeamlessStepTone => {
-  if (message.type === 'command') {
-    const commandOutputPresentation = getCommandOutputUiPresentation(message)
-    if (commandOutputPresentation) return commandOutputPresentation.tone
-    const exitCode = message.metadata?.exitCode
-    const isBackgroundTransition =
-      message.metadata?.isNowait === true && exitCode === -3
-    return typeof exitCode === 'number' &&
-      exitCode !== 0 &&
-      !isBackgroundTransition
-      ? 'error'
-      : 'neutral'
-  }
+): ToolCallTone => {
+  if (message.type === 'command') return getCommandPresentation(message).tone
   if (message.type === 'file_edit') {
     return message.metadata?.action === 'error' ? 'error' : 'neutral'
   }
 
-  let tone: SeamlessStepTone = 'neutral'
+  let tone: ToolCallTone = 'neutral'
   const explicitLevel = message.metadata?.subToolLevel
   if (explicitLevel === 'error') {
     tone = 'error'
@@ -429,190 +289,185 @@ export const getSeamlessStepTone = (
   }
 
   const commandOutputTone =
-    message.type === 'tool_call'
-      ? getCommandOutputUiPresentation(message)?.tone
+    message.type === 'tool_call' && describesCommand(message)
+      ? getCommandPresentation(message).tone
       : undefined
   if (tone === 'error' || commandOutputTone === 'error') return 'error'
   if (tone === 'warning' || commandOutputTone === 'warning') return 'warning'
   return 'neutral'
 }
 
-export const buildSeamlessStepPresentation = (
+/** The step's title and parameters, before they are cut to one line. */
+const describeStep = (
   message: ChatMessage,
-): SeamlessStepPresentation => {
+  labels: ToolCallLabels,
+): { title: string; subtitle?: string; tooltip?: string } => {
+  if (message.type === 'command') {
+    const command = compactWhitespace(message.content) || labels.details.command
+    const intent = compactWhitespace(message.metadata?.intent)
+    const tabName = compactWhitespace(message.metadata?.tabName)
+    // the command itself is one click away; a row without an intent (an older chat) shows it instead
+    return {
+      title: intent || `$ ${command}`,
+      tooltip: joinSummary(
+        intent || undefined,
+        `$ ${command}`,
+        tabName ? labels.onTab(tabName) : undefined,
+      ),
+    }
+  }
+  if (message.type === 'tool_call') {
+    return {
+      title: compactWhitespace(message.metadata?.toolName) || labels.toolCall,
+      subtitle: formatToolInput(String(message.content || '')).inline || undefined,
+    }
+  }
+  if (message.type === 'file_edit') {
+    return {
+      title: labels.fileActions[message.metadata?.action || 'edited'],
+      subtitle:
+        compactWhitespace(message.metadata?.filePath || message.content) ||
+        labels.unknownFile,
+    }
+  }
+  return {
+    title:
+      compactWhitespace(message.metadata?.subToolTitle || message.content) ||
+      labels.activity,
+    subtitle: cleanHint(message.metadata?.subToolHint) || undefined,
+  }
+}
+
+/** What an opened step shows. Independent of the language: a detail names its label. */
+export const buildSeamlessStepDetails = (
+  message: ChatMessage,
+): SeamlessStepDetail[] => {
   const details: SeamlessStepDetail[] = []
 
   if (message.type === 'command') {
     const rawCommand = String(message.content ?? '')
-    const command = compactWhitespace(rawCommand) || 'Command'
-    const title = `$ ${command}`
-    const subtitle = message.metadata?.tabName
-      ? `on ${compactWhitespace(message.metadata.tabName)}`
-      : undefined
-    const exitCode = message.metadata?.exitCode
-    const commandOutputPresentation = getCommandOutputUiPresentation(message)
-    const isBackgroundTransition =
-      message.metadata?.isNowait === true && exitCode === -3
-    const meta = commandOutputPresentation?.meta ??
-      (message.streaming
-        ? 'Running'
-        : isBackgroundTransition
-          ? 'Async'
-          : typeof exitCode === 'number'
-            ? `Exit ${exitCode}`
-            : message.metadata?.isNowait
-              ? 'Async'
-              : undefined)
-    if (
-      rawCommand.trim() &&
-      (rawCommand.trim() !== command || title.length > MAX_SUMMARY_LENGTH)
-    ) {
-      appendDetail(
-        details,
-        createDetail('input', 'Command', rawCommand, 'input'),
-      )
+    const command = compactWhitespace(rawCommand)
+    const isWholeInSummary =
+      !compactWhitespace(message.metadata?.intent) &&
+      rawCommand.trim() === command &&
+      command.length + 2 <= MAX_SUMMARY_LENGTH
+    if (!isWholeInSummary) {
+      appendDetail(details, createDetail('input', 'command', rawCommand, 'input'))
     }
     appendDetail(
       details,
       createDetail(
         'output',
-        'Output',
+        'output',
         extractCommandOutputDisplayText(message.metadata?.output || ''),
         'output',
       ),
-      [command, title],
+      isWholeInSummary ? [command, `$ ${command}`] : [],
     )
-    const fullSummary = joinSummary(title, subtitle)
-    return {
-      kindLabel: 'Run',
-      title,
-      subtitle,
-      summary: truncate(fullSummary, MAX_SUMMARY_LENGTH),
-      fullSummary,
-      meta,
-      tone:
-        commandOutputPresentation?.tone ??
-        (typeof exitCode === 'number' && exitCode !== 0 && !isBackgroundTransition
-          ? 'error'
-          : 'neutral'),
-      details,
-    }
+    return details
   }
 
   if (message.type === 'tool_call') {
-    const title = compactWhitespace(message.metadata?.toolName) || 'Tool call'
+    const title = compactWhitespace(message.metadata?.toolName)
     const input = formatToolInput(String(message.content || ''))
-    const subtitle = input.inline || undefined
-    appendDetail(
-      details,
-      createDetail('input', 'Input', input.detail, 'input'),
-      [title],
-    )
+    appendDetail(details, createDetail('input', 'input', input.detail, 'input'), [
+      title,
+    ])
     appendDetail(
       details,
       createDetail(
         'result',
-        'Result',
+        'result',
         extractCommandOutputDisplayText(message.metadata?.output || ''),
         'output',
       ),
       [title, input.detail],
     )
-    const fullSummary = joinSummary(title, subtitle)
-    const commandOutputPresentation = getCommandOutputUiPresentation(message)
-    const toolTone = getSeamlessStepTone(message)
-    return {
-      kindLabel: 'Tool',
-      title,
-      subtitle,
-      summary: truncate(fullSummary, MAX_SUMMARY_LENGTH),
-      fullSummary,
-      meta: commandOutputPresentation?.meta,
-      tone:
-        toolTone === 'error' || commandOutputPresentation?.tone === 'error'
-          ? 'error'
-          : toolTone === 'warning' ||
-              commandOutputPresentation?.tone === 'warning'
-            ? 'warning'
-            : 'neutral',
-      details,
-    }
+    return details
   }
 
   if (message.type === 'file_edit') {
-    const action = message.metadata?.action || 'edited'
-    const kindLabel =
-      action === 'created' ? 'Create' : action === 'error' ? 'Error' : 'Edit'
-    const title =
-      compactWhitespace(message.metadata?.filePath || message.content) ||
-      'Unknown file'
     const diff = String(message.metadata?.diff || '')
-    const fullSummary = joinSummary(kindLabel, title)
     if (diff.trim()) {
-      appendDetail(details, createDetail('diff', 'Diff', diff, 'diff'))
-    } else {
+      appendDetail(details, createDetail('diff', 'diff', diff, 'diff'))
+      return details
+    }
+    const target = compactWhitespace(message.metadata?.filePath || message.content)
+    const isCut = target.length + MAX_FILE_ACTION_LENGTH > MAX_SUMMARY_LENGTH
+    appendDetail(
+      details,
+      createDetail(
+        'result',
+        'result',
+        message.metadata?.output || message.content,
+        'output',
+      ),
+      isCut ? [] : [target],
+    )
+    if (details.length === 0 && isCut) {
+      const isPath = !!message.metadata?.filePath
       appendDetail(
         details,
         createDetail(
-          'result',
-          'Result',
-          message.metadata?.output || message.content,
-          'output',
+          'path',
+          isPath ? 'path' : 'result',
+          target,
+          isPath ? 'input' : 'output',
         ),
-        fullSummary.length > MAX_SUMMARY_LENGTH ? [] : [title],
       )
-      if (details.length === 0 && fullSummary.length > MAX_SUMMARY_LENGTH) {
-        appendDetail(
-          details,
-          createDetail(
-            'path',
-            message.metadata?.filePath ? 'Path' : 'Result',
-            title,
-            message.metadata?.filePath ? 'input' : 'output',
-          ),
-        )
-      }
     }
-    return {
-      kindLabel,
-      title,
-      summary: truncate(fullSummary, MAX_SUMMARY_LENGTH),
-      fullSummary,
-      meta: getDiffSummary(diff),
-      tone: action === 'error' ? 'error' : 'neutral',
-      details,
-    }
+    return details
   }
 
-  const title =
-    compactWhitespace(message.metadata?.subToolTitle || message.content) ||
-    'Activity'
-  const subtitle = cleanHint(message.metadata?.subToolHint) || undefined
   appendDetail(
     details,
-    createDetail('result', 'Result', message.metadata?.output, 'output'),
-    [title, subtitle || ''],
+    createDetail('result', 'result', message.metadata?.output, 'output'),
+    [
+      compactWhitespace(message.metadata?.subToolTitle || message.content),
+      cleanHint(message.metadata?.subToolHint),
+    ],
   )
-  const fullSummary = joinSummary(title, subtitle)
+  return details
+}
+
+/** Rows below an opened step: one per detail, and a command's result. */
+export const countSeamlessStepRows = (message: ChatMessage): number =>
+  buildSeamlessStepDetails(message).length + (describesCommand(message) ? 1 : 0)
+
+export const buildSeamlessStepPresentation = (
+  message: ChatMessage,
+  labels: ToolCallLabels,
+): SeamlessStepPresentation => {
+  const { title, subtitle, tooltip } = describeStep(message, labels)
+  const summary = joinSummary(title, subtitle)
+  const meta =
+    message.type === 'file_edit'
+      ? getDiffSummary(String(message.metadata?.diff || ''))
+      : describesCommand(message)
+        ? commandStatusNote(getCommandPresentation(message), labels) || undefined
+        : undefined
   return {
-    kindLabel: 'Activity',
     title,
     subtitle,
-    summary: truncate(fullSummary, MAX_SUMMARY_LENGTH),
-    fullSummary,
+    summary: truncate(summary, MAX_SUMMARY_LENGTH),
+    fullSummary: tooltip ?? summary,
+    meta,
+    ...(describesCommand(message)
+      ? { result: describeCommandResult(message, labels) }
+      : {}),
     tone: getSeamlessStepTone(message),
-    details,
+    details: buildSeamlessStepDetails(message),
   }
 }
 
-export const getSeamlessGroupTone = (
-  presentations: readonly SeamlessStepPresentation[],
-): SeamlessStepTone => {
-  if (presentations.some((presentation) => presentation.tone === 'error')) {
-    return 'error'
+/** A group's worst state, and how many of its steps failed. */
+export const summarizeSeamlessGroup = (
+  messages: readonly ChatMessage[],
+): { tone: ToolCallTone; failedCount: number } => {
+  const tones = messages.map(getSeamlessStepTone)
+  const failedCount = tones.filter((tone) => tone === 'error').length
+  return {
+    tone: failedCount > 0 ? 'error' : tones.includes('warning') ? 'warning' : 'neutral',
+    failedCount,
   }
-  if (presentations.some((presentation) => presentation.tone === 'warning')) {
-    return 'warning'
-  }
-  return 'neutral'
 }

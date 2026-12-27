@@ -13,14 +13,14 @@ import type { AppStore, TerminalTabModel } from "../../stores/AppStore";
 import type { TerminalViewMode } from "../../lib/ipcTypes";
 import "./terminal.scss";
 import { PanelFindBar } from "../Common/PanelFindBar";
-import { XTermView } from "./XTermView";
-import type { XTermSearchHandle } from "./terminalSearchHandle";
+import { XTermView, type XTermViewHandle } from "./XTermView";
 import {
   FloatingContextMenu,
   type FloatingContextMenuItem,
 } from "../Common/FloatingContextMenu";
 import { formatMenuShortcut } from "../../lib/menuShortcuts";
 import {
+  describeTerminalAddress,
   getTerminalConnectionIconKind,
   canReconnectTerminalRuntime,
   resolveTerminalRuntimeIndicatorState,
@@ -73,7 +73,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
     const rootRef = React.useRef<HTMLDivElement | null>(null);
     const searchInputRef = React.useRef<HTMLInputElement | null>(null);
     const terminalViewRefs = React.useRef<
-      Record<string, XTermSearchHandle | null>
+      Record<string, XTermViewHandle | null>
     >({});
     const moreMenuButtonRef = React.useRef<HTMLButtonElement | null>(null);
     const t = store.i18n.t;
@@ -120,6 +120,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
     const commandDraftShortcutHint = resolvedCommandDraftShortcut
       ? t.terminal.commandDraftShortcutHint(commandDraftShortcutLabel)
       : t.terminal.commandDraftShortcutDisabledHint;
+    const noteUse = () => store.layout.noteTerminalPanelUse(panelId);
     const terminalViewMode = store.terminalViewMode;
     const setTerminalViewMode = React.useCallback(
       (mode: TerminalViewMode) => store.setTerminalViewMode(mode),
@@ -261,11 +262,28 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
       activeSearchHandle.setSearchQuery(normalizedSearchQuery);
     }, [activeTab?.id, findOpen, normalizedSearchQuery]);
 
+    const commandRequest = store.terminalCommandRequest;
+
+    // A tab opened by name (the Tab List, another window) takes the keyboard once it is the one shown here.
+    const focusRequest = store.tabFocusRequest;
+    React.useEffect(() => {
+      if (
+        focusRequest?.kind !== "terminal" ||
+        focusRequest.tabId !== activeTabId
+      ) {
+        return;
+      }
+      store.consumeTabFocusRequest(focusRequest.nonce);
+      terminalViewRefs.current[focusRequest.tabId]?.focusInput();
+    }, [activeTabId, focusRequest, store]);
+
     return (
       <div
         className={`panel panel-terminal${isLayoutDragSource ? " is-dragging-source" : ""}`}
         ref={rootRef}
         onKeyDownCapture={handlePanelKeyDownCapture}
+        onMouseDownCapture={noteUse}
+        onFocusCapture={noteUse}
       >
         <div
           className="terminal-tabs-container is-draggable"
@@ -295,6 +313,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                 return {
                   value: tab.id,
                   label: tab.title,
+                  detail: describeTerminalAddress(tab) ?? undefined,
                   measureKey: tab.title,
                   leading: (
                     <span className="tab-icon">
@@ -319,7 +338,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                   closeTitle: t.common.close,
                 };
               })}
-              onChange={onSelectTab}
+              onChange={(tabId) => void store.openTab("terminal", tabId)}
+              labels={t.layout.tabSearch}
               leading={
                 activeTab ? (
                   <span className="tab-icon">
@@ -582,6 +602,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                         setSearchResultCount(payload.resultCount);
                         setSearchResultIndex(payload.resultIndex);
                       }}
+                      commandRequest={
+                        commandRequest?.terminalId === tab.id
+                          ? commandRequest
+                          : null
+                      }
+                      onCommandRequestTaken={(nonce) =>
+                        store.consumeTerminalCommandRequest(nonce)
+                      }
+                      revealNoteLabels={t.terminal.revealNotes}
                       terminalViewMode={terminalViewMode}
                       terminalTitle={tab.title}
                       contextMenuLabels={t.terminal.contextMenu}

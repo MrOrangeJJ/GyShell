@@ -119,6 +119,14 @@ const api: GyShellAPI = {
       invoke("windowing:replaceStoredState", detachedStateToken, state),
     updateTabOwnership: (ownership) =>
       invoke("windowing:updateTabOwnership", ownership),
+    showTab: (target) => invoke("windowing:showTab", target),
+    leaveChatDrafts: (parcels) => invoke("windowing:leaveChatDrafts", parcels),
+    leaveChatDraftsForClose: (parcels) =>
+      sendSync("windowing:leaveChatDraftsForClose", parcels),
+    collectChatDrafts: (sessionIds) =>
+      invoke("windowing:collectChatDrafts", sessionIds),
+    onChatDraftsLeft: (callback) =>
+      subscribe("windowing:chatDraftsLeft", callback),
     closeDetachedWindows: () => invoke("windowing:closeDetachedWindows"),
     onActivateTab: (callback) => subscribe("windowing:activateTab", callback),
     onReclaimDetachedTabs: (callback) =>

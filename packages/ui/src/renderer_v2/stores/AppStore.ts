@@ -19,6 +19,8 @@ import {
   normalizeModelRequestParameters,
   readOpaqueNonBlankString,
   resolveModelEndpoint,
+  resolveSshServerIdentity,
+  type SshServerRoute,
   REMOTE_OPEN_MAX_BYTES,
   type DesktopFileOpenErrorCode,
   type ModelRole,
@@ -47,11 +49,14 @@ import type { TerminalConnectionCapabilities } from "@gyshell/shared";
 import {
   createImagePreviewDataUrl,
   readFileAsDataUrl,
+  toInputImages,
   type InputImageAttachment,
   type UserInputPayload,
 } from "../lib/userInput";
 import { I18nStore } from "./I18nStore";
 import { ChatStore } from "./ChatStore";
+import { ChatDraftError } from "./ChatDraft";
+import { ChatHistoryStore } from "./ChatHistoryStore";
 import { LayoutStore } from "./LayoutStore";
 import { FileEditorStore, type OpenFileEditorOptions } from "./FileEditorStore";
 import { ChatMediaStore } from "./ChatMediaStore";
@@ -82,8 +87,13 @@ import {
   readDetachedWindowState,
   type DetachedWindowState,
   type WindowingTabOwnership,
+  type WindowingTabTarget,
   type WindowingTerminalTabSnapshot,
 } from "../lib/windowing";
+import type {
+  TerminalCommandRef,
+  TerminalCommandTarget,
+} from "../lib/terminalCommandTarget";
 import {
   isRevealLine,
   type FileEditorSnapshot,
@@ -151,6 +161,29 @@ export interface FileSystemRevealRequest {
   nonce: number;
 }
 
+/** What became of showing a tab (openTab). */
+export type OpenTabOutcome =
+  /** This window shows it: its panel has it active already. */
+  | "here"
+  /** Another window has it, and came to the front with it. */
+  | "other-window"
+  /** No panel of this window can show it, and the layout has no room for one. */
+  | "no-room"
+  /** There is no such tab. */
+  | "gone";
+
+/** A command a terminal tab of this window shows as soon as it can, set by openTab. */
+export interface TerminalCommandRequest extends TerminalCommandTarget {
+  nonce: number;
+}
+
+/** The tab whose content takes the keyboard once its panel shows it, set by openTab. */
+export interface TabFocusRequest {
+  kind: "terminal" | "chat";
+  tabId: string;
+  nonce: number;
+}
+
 const normalizeTerminalTitle = (value: unknown, fallback: string): string => {
   const title = String(value || "").trim();
   return title || fallback;
@@ -214,31 +247,14 @@ const MONITOR_HISTORY_LIMIT = 64;
 const MONITOR_POLL_INTERVAL_MS = 3500;
 const LOCAL_MONITOR_SOURCE_KEY = "local://default";
 
-const normalizeMonitorIdentityPart = (value: unknown): string =>
-  String(value || "")
-    .trim()
-    .toLowerCase();
-
+/** As the backend names it (resolveMonitorIdentity), before it has. */
 const deriveMonitorIdentityFromConfig = (
   config: Pick<TerminalConfig, "type"> | TerminalConfig,
 ): string | null => {
-  if (config.type === "local") {
-    return LOCAL_MONITOR_SOURCE_KEY;
-  }
-  if (config.type !== "ssh") {
-    return null;
-  }
-
-  const host = normalizeMonitorIdentityPart((config as any).host);
-  if (!host) {
-    return null;
-  }
-
-  const rawPort = Number((config as any).port);
-  const port =
-    Number.isFinite(rawPort) && rawPort > 0 ? Math.floor(rawPort) : 22;
-  const username = normalizeMonitorIdentityPart((config as any).username);
-  return `ssh://${username}@${host}:${port}`;
+  if (config.type === "local") return LOCAL_MONITOR_SOURCE_KEY;
+  return config.type === "ssh"
+    ? resolveSshServerIdentity(config as SshServerRoute)
+    : null;
 };
 
 const shouldInitializeLocalTerminalSilently = (): boolean => {
@@ -547,6 +563,12 @@ export class AppStore {
   fileTransferTasks: Record<string, FileTransferTaskSnapshot> = {};
   fileSystemRevealRequest: FileSystemRevealRequest | null = null;
   private fileSystemRevealNonce = 0;
+  tabFocusRequest: TabFocusRequest | null = null;
+  private tabFocusNonce = 0;
+  terminalCommandRequest: TerminalCommandRequest | null = null;
+  private terminalCommandNonce = 0;
+  /** The tabs last reported by publishMainWindowTabs, serialized. */
+  private reportedMainWindowTabs = "";
   /**
    * The open chat image lightbox. Held here, not in the image's chat row, so
    * it stays open while the chat scrolls the row away (virtualization unmounts it).
@@ -558,6 +580,7 @@ export class AppStore {
   customThemes: TerminalColorScheme[] = [];
   i18n = new I18nStore();
   chat = new ChatStore();
+  readonly chatHistory = new ChatHistoryStore(this.chat);
   fileEditor = new FileEditorStore(this);
   layout = new LayoutStore(this);
   /** Blob URLs of images shown in chat replies (not observable: a cache). */
@@ -635,6 +658,8 @@ export class AppStore {
       fileSystemClipboard: observable.ref,
       fileTransferTasks: observable,
       fileSystemRevealRequest: observable.ref,
+      tabFocusRequest: observable.ref,
+      terminalCommandRequest: observable.ref,
       chatImageLightbox: observable.ref,
       openChatImageLightbox: action,
       closeChatImageLightbox: action,
@@ -761,11 +786,20 @@ export class AppStore {
       deleteAgentSetting: action,
       clearAgentSettingWarnings: action,
       sendChatMessage: action,
+      sendChatDraft: action,
+      giveChatDraftsAway: action,
+      leaveChatDraftsForClose: action,
       materializeTransferredTabs: action,
       ensureTabInventoryEntry: action,
       hydrateTransferredTabs: action,
       hydrateTransferredTabEntry: action,
       openChatSessionFromHistory: action,
+      openTab: action,
+      activateRequestedTab: action,
+      consumeTabFocusRequest: action,
+      focusShownTab: action,
+      showCommandInTerminal: action,
+      consumeTerminalCommandRequest: action,
       openFileEditorFromFileSystem: action,
       openFileTarget: action,
       revealInFileSystemPanel: action,
@@ -784,6 +818,9 @@ export class AppStore {
     });
     this.chat.setQueueRunner((sessionId, input) =>
       this.sendChatMessage(sessionId, input, { mode: "queue" }),
+    );
+    this.chat.setNextSessionResolver((closedId, isOpen) =>
+      this.layout.getTabShownAfterClosing("chat", closedId, isOpen),
     );
     this.chat.setSessionsChangedListener((sessionIds) =>
       this.handleChatSessionsChanged(sessionIds),
@@ -828,6 +865,12 @@ export class AppStore {
     const derivedIdentity = deriveMonitorIdentityFromConfig(tab.config);
     if (derivedIdentity) return derivedIdentity;
     return tab.connectionRef?.entryId || tab.id;
+  }
+
+  /** Tabs with the same key are on one server, with one account; null for a tab that is gone. */
+  getTerminalServerKey(terminalId: string): string | null {
+    const tab = this.getTerminalTabById(terminalId);
+    return tab && this.resolveMonitorSourceKey(tab);
   }
 
   isMonitorSourceEnabled(terminalId: string): boolean {
@@ -1123,6 +1166,14 @@ export class AppStore {
     this.unsuppressTabs("terminal", tabs.terminal || []);
     this.unsuppressTabs("filesystem", tabs.filesystem || []);
     this.unsuppressTabs("monitor", tabs.monitor || []);
+    // the tab worked in last comes back to the front
+    if (this.activeTerminalId && tabs.terminal?.includes(this.activeTerminalId)) {
+      this.layout.bringTabToFront("terminal", this.activeTerminalId);
+    }
+    const { activeSessionId } = this.chat;
+    if (activeSessionId && chatTabIds.includes(activeSessionId)) {
+      this.layout.bringTabToFront("chat", activeSessionId);
+    }
   }
 
   /**
@@ -1154,6 +1205,25 @@ export class AppStore {
     } catch {
       // Unreported: the main process returns the tabs it last knew of.
     }
+  }
+
+  /**
+   * Reports the terminals and chats that are this main window's to show, in a panel or not, so that a detached window
+   * asked for one of them brings this window up (showTabInOtherWindow). The layout changes with every resize as well:
+   * only a changed report is sent.
+   */
+  publishMainWindowTabs(): void {
+    if (this.windowRole !== "main" || !this.isBootstrapped) return;
+    const tabs: WindowingTabOwnership = {
+      chat: this.getOwnedTabIds("chat"),
+      terminal: this.getOwnedTabIds("terminal"),
+    };
+    const serialized = JSON.stringify(tabs);
+    if (serialized === this.reportedMainWindowTabs) return;
+    this.reportedMainWindowTabs = serialized;
+    window.gyshell.windowing.updateTabOwnership(tabs).catch(() => {
+      this.reportedMainWindowTabs = "";
+    });
   }
 
   shouldPersistLayout(): boolean {
@@ -1505,6 +1575,7 @@ export class AppStore {
         this.chat.unregisterSessionOwnership(tabId),
       );
     }
+    if (kind === "chat") void this.giveChatDraftsAway(normalizedIds);
     if (changed && shouldSyncLayout) {
       this.layout.syncPanelBindings();
     }
@@ -1542,11 +1613,78 @@ export class AppStore {
         this.chat.registerSessionOwnership(tabId),
       );
     }
+    if (kind === "chat") void this.collectChatDrafts(normalizedIds);
     if (changed && shouldSyncLayout) {
       this.layout.syncPanelBindings();
     }
     if (changed) {
       this.syncMonitorSessions();
+    }
+  }
+
+  /**
+   * The drafts of chats that are shown in another window from now on go there: the text at once, images that are still
+   * being read once they are.
+   */
+  async giveChatDraftsAway(sessionIds: readonly string[]): Promise<void> {
+    await Promise.all(
+      sessionIds.map(async (sessionId) => {
+        const draft = this.chat.getSessionById(sessionId)?.draft;
+        if (!draft) return;
+        const leave = async () => {
+          const parcel = draft.handOver(sessionId);
+          if (!parcel) return;
+          try {
+            await window.gyshell.windowing.leaveChatDrafts([parcel]);
+          } catch (error) {
+            console.error("[AppStore] A draft could not be handed over:", error);
+            draft.receive(parcel);
+          }
+        };
+        const isOwned = () => this.getOwnedTabIds("chat").includes(sessionId);
+        const wasOwned = isOwned();
+        await leave();
+        if (draft.images.length === 0) return;
+        await draft.whenImagesAreRead();
+        // unless the chat came back meanwhile
+        if (wasOwned || !isOwned()) await leave();
+      }),
+    );
+  }
+
+  /** Takes over the drafts that were left for chats this window shows. */
+  private async collectChatDrafts(
+    sessionIds: readonly string[],
+  ): Promise<void> {
+    if (sessionIds.length === 0) return;
+    try {
+      const parcels = await window.gyshell.windowing.collectChatDrafts([
+        ...sessionIds,
+      ]);
+      parcels.forEach((parcel) =>
+        this.chat.getSessionById(parcel.sessionId)?.draft.receive(parcel),
+      );
+      // a chat that went on to another window while the answer was on its way
+      const owned = new Set(this.getOwnedTabIds("chat"));
+      await this.giveChatDraftsAway(
+        parcels
+          .map((parcel) => parcel.sessionId)
+          .filter((sessionId) => !owned.has(sessionId)),
+      );
+    } catch (error) {
+      // They stay where they are left, for the next time.
+      console.error("[AppStore] Drafts could not be taken over:", error);
+    }
+  }
+
+  /** This window is unloaded: its drafts, and messages that have not left it yet, are kept in the main process. */
+  leaveChatDraftsForClose(): void {
+    const parcels = this.chat.sessions.flatMap((session) => {
+      session.draft.recall();
+      return session.draft.handOver(session.id, { last: true }) ?? [];
+    });
+    if (parcels.length > 0) {
+      window.gyshell.windowing.leaveChatDraftsForClose(parcels);
     }
   }
 
@@ -1590,6 +1728,8 @@ export class AppStore {
           "chat",
           result.tabsByKind?.chat || [],
         );
+        // with their drafts, also those of chats made in such a window, which were never hidden here
+        this.unsuppressTabs("chat", chatTabIds, { syncLayout: false });
         this.hydrateTransferredTabs("chat", chatTabIds);
         shouldRefreshTerminalInventory = [
           ...(result.tabsByKind?.terminal || []),
@@ -1910,8 +2050,14 @@ export class AppStore {
     });
 
     let nextActive = this.activeTerminalId;
-    if (!nextActive || !nextTabs.some((tab) => tab.id === nextActive)) {
-      nextActive = nextTabs[0]?.id || null;
+    const isOpen = (id: string): boolean =>
+      nextTabs.some((tab) => tab.id === id);
+    if (!nextActive || !isOpen(nextActive)) {
+      // closed by another client, or the first list after a start: the layout is restored by then
+      nextActive =
+        this.layout.getTabShownAfterClosing("terminal", nextActive, isOpen) ??
+        nextTabs[0]?.id ??
+        null;
     }
 
     this.terminalTabs = nextTabs;
@@ -3109,6 +3255,13 @@ export class AppStore {
         }
       });
 
+      window.gyshell.windowing.onChatDraftsLeft?.(({ sessionIds }) => {
+        const owned = new Set(this.getOwnedTabIds("chat"));
+        void this.collectChatDrafts(
+          sessionIds.filter((sessionId) => owned.has(sessionId)),
+        );
+      });
+
       // Listen to the backend's settings from the moment they are shown, before any edit can be made: a broadcast
       // while the chats load below is not dropped, and the broadcast of each model settings change of this window is
       // received before the change's answer (settleModelSettingsChange).
@@ -3144,9 +3297,12 @@ export class AppStore {
       window.gyshell.agent.onUiUpdate((action) => {
         runInAction(() => {
           this.chat.handleUiUpdate(action);
+          this.chatHistory.noteUiUpdate(action);
         });
       });
 
+      // before the chats are checked against the stored ones: one with a draft is kept even when it was never sent to
+      await this.collectChatDrafts(this.getOwnedTabIds("chat"));
       if (persistedChatInventoryState.tabIds.length > 0) {
         await this.chat.hydrateSessionsFromBackend(
           persistedChatInventoryState.tabIds,
@@ -3235,8 +3391,13 @@ export class AppStore {
                 detachedWindowState.layoutTree,
               );
             this.layout.syncPanelBindings();
+            this.activeTerminalId =
+              this.layout.shownTerminalIds[0] ?? this.activeTerminalId;
           }
         });
+        if (detachedWindowState?.terminalCommand) {
+          this.requestTerminalCommand(detachedWindowState.terminalCommand);
+        }
       } else {
         runInAction(() => {
           this.terminalTabs = [];
@@ -3406,7 +3567,7 @@ export class AppStore {
     const tab: TerminalTabModel = {
       id,
       title,
-      config: cfg,
+      config: { ...cfg, savedConnectionId: entryId },
       capabilities: resolveTerminalConnectionCapabilities(cfg),
       connectionRef: { type: "ssh", entryId },
       runtimeState: "initializing",
@@ -3758,7 +3919,13 @@ export class AppStore {
 
     let nextActive: string | null = this.activeTerminalId;
     if (wasActive) {
-      nextActive = nextTabs[idx]?.id ?? nextTabs[idx - 1]?.id ?? null;
+      nextActive =
+        this.layout.getTabShownAfterClosing("terminal", tabId, (id) =>
+          nextTabs.some((tab) => tab.id === id),
+        ) ??
+        nextTabs[idx]?.id ??
+        nextTabs[idx - 1]?.id ??
+        null;
     }
 
     runInAction(() => {
@@ -3999,26 +4166,164 @@ export class AppStore {
     this.releaseChatImageLightboxMedia = null;
   }
 
+  /**
+   * Shows a terminal or chat tab wherever it is: in the panel that has it, in a panel opened for it when none has, or
+   * in the window it was moved to. `focus` (default) also gives its terminal or composer the keyboard; `command` is
+   * shown in the terminal. A tab of this window is shown before the call returns.
+   */
+  async openTab(
+    kind: "terminal" | "chat",
+    tabId: string,
+    options?: { focus?: boolean; command?: TerminalCommandRef },
+  ): Promise<OpenTabOutcome> {
+    const id = readWindowingTabId(kind, tabId);
+    const isKnown =
+      kind === "chat"
+        ? !!this.chat.getSessionById(id ?? null)
+        : this.terminalTabs.some((tab) => tab.id === id);
+    if (!id || !isKnown) return "gone";
+    const target: WindowingTabTarget & { kind: typeof kind } = {
+      kind,
+      tabId: id,
+      focus: options?.focus !== false,
+      ...(options?.command ? { command: options.command } : {}),
+    };
+    if (!this.getOwnedTabIds(kind).includes(id)) {
+      if (await this.showTabInOtherWindow(target)) {
+        return "other-window";
+      }
+      // the window it was moved to closed the tab without this one hearing of it: it is shown here again
+      this.unsuppressTabs(kind, [id]);
+    }
+    return this.showOwnedTab(target);
+  }
+
+  /** Another window asked for a tab this one has (windowing:activateTab); it brought this window to the front. */
+  activateRequestedTab(target: WindowingTabTarget): OpenTabOutcome {
+    const tabId = readWindowingTabId(target.kind, target.tabId);
+    if (!tabId) return "gone";
+    if (target.kind === "terminal" || target.kind === "chat") {
+      return this.showOwnedTab({ ...target, kind: target.kind, tabId });
+    }
+    const panelId = this.findPanelOfTab(target.kind, tabId);
+    if (!panelId) return "gone";
+    this.layout.setPanelActiveTab(panelId, tabId);
+    return "here";
+  }
+
+  private findPanelOfTab(kind: PanelKind, tabId: string): string | undefined {
+    return this.layout
+      .getPanelIdsByKind(kind)
+      .find((panelId) => this.layout.getPanelTabIds(panelId).includes(tabId));
+  }
+
+  private async showTabInOtherWindow(
+    target: WindowingTabTarget,
+  ): Promise<boolean> {
+    try {
+      return (await window.gyshell.windowing.showTab(target)).ok;
+    } catch {
+      // The main process could not say: the tab is shown here instead.
+      return false;
+    }
+  }
+
+  private showOwnedTab({
+    kind,
+    tabId,
+    focus = true,
+    command,
+  }: WindowingTabTarget & { kind: "terminal" | "chat" }): OpenTabOutcome {
+    const holdingPanelId = this.findPanelOfTab(kind, tabId);
+    const panelId =
+      holdingPanelId ?? this.layout.ensurePrimaryPanelForKind(kind);
+    if (!panelId) return "no-room";
+    // attaching moves a tab to the end: only a tab no panel holds is attached
+    if (!this.layout.getPanelTabIds(panelId).includes(tabId)) {
+      this.layout.attachTabToPanel(kind, tabId, panelId);
+    }
+    this.layout.setPanelActiveTab(panelId, tabId);
+    // Settings and Connections cover the workspace
+    this.closeOverlay();
+    if (focus) {
+      runInAction(() => {
+        this.tabFocusRequest = { kind, tabId, nonce: ++this.tabFocusNonce };
+      });
+    }
+    if (command) this.requestTerminalCommand({ terminalId: tabId, command });
+    return "here";
+  }
+
+  /**
+   * Shows a command of a chat in the terminal that ran it: its tab comes up, in whichever window it is, and scrolls to
+   * the command in the view that is on. The keyboard stays where it is: the user asked to see the command, and what
+   * they type next must not go to a program that may still run there.
+   */
+  showCommandInTerminal({
+    terminalId,
+    command,
+  }: TerminalCommandTarget): Promise<OpenTabOutcome> {
+    return this.openTab("terminal", terminalId, { focus: false, command });
+  }
+
+  private requestTerminalCommand(target: TerminalCommandTarget): void {
+    runInAction(() => {
+      this.terminalCommandRequest = {
+        ...target,
+        nonce: ++this.terminalCommandNonce,
+      };
+    });
+  }
+
+  consumeTerminalCommandRequest(nonce: number): void {
+    if (this.terminalCommandRequest?.nonce === nonce) {
+      this.terminalCommandRequest = null;
+    }
+  }
+
+  consumeTabFocusRequest(nonce: number): void {
+    if (this.tabFocusRequest?.nonce === nonce) {
+      this.tabFocusRequest = null;
+    }
+  }
+
+  /** Gives the keyboard to the tab this window shows, for a place that had it and has nowhere to give it back to. */
+  focusShownTab(): void {
+    for (const kind of ["terminal", "chat"] as const) {
+      const panelId = this.layout.getPrimaryPanelId(kind);
+      const tabId = panelId && this.layout.getPanelActiveTabId(panelId);
+      if (tabId) {
+        this.tabFocusRequest = { kind, tabId, nonce: ++this.tabFocusNonce };
+        return;
+      }
+    }
+  }
+
+  /**
+   * Opens a stored chat: the tab that has it open, in this window or another, or a new tab. `title` names the new tab
+   * while its messages load.
+   */
   async openChatSessionFromHistory(
     sessionId: string,
-    options?: {
-      loadAgentContext?: boolean;
-    },
-  ): Promise<void> {
-    const normalizedSessionId = readWindowingTabId("chat", sessionId);
-    if (!normalizedSessionId) {
-      return;
+    options?: { title?: string },
+  ): Promise<OpenTabOutcome> {
+    const id = readWindowingTabId("chat", sessionId);
+    if (!id) return "gone";
+    const opened = await this.openTab("chat", id);
+    if (opened !== "gone") return opened;
+    if (await this.showTabInOtherWindow({ kind: "chat", tabId: id })) {
+      return "other-window";
     }
+    // deleted since the caller listed it: it must not come back as an empty chat
+    if (!(await this.chat.isStoredSession(id))) return "gone";
 
-    this.chat.ensureSession(normalizedSessionId);
-    if (!this.layout.getPrimaryPanelId("chat")) {
-      this.layout.ensurePrimaryPanelForKind("chat");
-    }
-    this.unsuppressTabs("chat", [normalizedSessionId]);
-    await this.chat.loadChatHistory(normalizedSessionId, {
-      activate: true,
-      loadAgentContext: options?.loadAgentContext !== false,
-    });
+    this.chat.ensureSession(id, options?.title);
+    this.unsuppressTabs("chat", [id]);
+    // started first, so that showing the tab does not start a second load
+    const loading = this.chat.loadChatHistory(id);
+    const outcome = this.showOwnedTab({ kind: "chat", tabId: id });
+    await loading;
+    return outcome;
   }
 
   async openDetachedFileEditorForPath(
@@ -4105,25 +4410,32 @@ export class AppStore {
 
       const localFile = (image as any).localFile;
       if (localFile instanceof File) {
-        const dataBase64 = await readFileAsDataUrl(localFile);
-        const previewDataUrl =
-          String(image.previewDataUrl || "").trim() ||
-          (await createImagePreviewDataUrl(localFile).catch(() => ""));
-        const saved = await window.gyshell.system.saveImageAttachment({
-          dataBase64,
-          fileName: image.fileName || localFile.name || undefined,
-          mimeType: image.mimeType || localFile.type || undefined,
-          ...(previewDataUrl ? { previewDataUrl } : {}),
-        });
-        resolved.push(
-          this.sanitizeImageAttachmentForSend({
-            ...saved,
-            fileName: image.fileName || saved.fileName,
-            mimeType: image.mimeType || saved.mimeType,
-            sizeBytes: image.sizeBytes || saved.sizeBytes,
-            previewDataUrl: previewDataUrl || saved.previewDataUrl,
-          }),
-        );
+        try {
+          const previewDataUrl =
+            String(image.previewDataUrl || "").trim() ||
+            (await createImagePreviewDataUrl(localFile).catch(() => ""));
+          const saved = await window.gyshell.system.saveImageAttachment({
+            dataBase64: await readFileAsDataUrl(localFile),
+            fileName: image.fileName || localFile.name || undefined,
+            mimeType: image.mimeType || localFile.type || undefined,
+            ...(previewDataUrl ? { previewDataUrl } : {}),
+          });
+          resolved.push(
+            this.sanitizeImageAttachmentForSend({
+              ...saved,
+              fileName: image.fileName || saved.fileName,
+              mimeType: image.mimeType || saved.mimeType,
+              sizeBytes: image.sizeBytes || saved.sizeBytes,
+              previewDataUrl: previewDataUrl || saved.previewDataUrl,
+            }),
+          );
+        } catch (error) {
+          throw new ChatDraftError({
+            kind: "notStored",
+            fileName: image.fileName || localFile.name,
+            reason: toErrorText(error),
+          });
+        }
         continue;
       }
     }
@@ -4171,21 +4483,70 @@ export class AppStore {
       return false;
     }
 
-    this.chat.setThinking(true, targetSessionId);
-    this.chat.setSessionBusy(true, targetSessionId);
+    void this.startChatTask(
+      targetSessionId,
+      resolvedContent,
+      wasBusy && mode === "normal" ? "inserted" : "normal",
+      wasBusy,
+    );
+    return true;
+  }
+
+  /**
+   * Sends the message written in a chat, or adds it to the chat's queue. Whatever keeps it from leaving, it is in the
+   * draft again, which says why; when the chat went to another window meanwhile, in the one there.
+   */
+  async sendChatDraft(
+    sessionId: string,
+    options: { toQueue: boolean },
+  ): Promise<void> {
+    const draft = this.chat.getSessionById(sessionId)?.draft;
+    if (!draft) return;
+    await draft.send(async ({ body, images }, claim) => {
+      if (options.toQueue) {
+        if (claim()) {
+          this.chat.addQueueItem(sessionId, body.text, toInputImages(images));
+        }
+        return;
+      }
+      const stored = await this.resolveInputImagesForSend(
+        toInputImages(images),
+      );
+      if (!claim()) return;
+      const isBusy = !!this.chat.getSessionById(sessionId)?.isSessionBusy;
+      // the next message of this draft waits for this one: right behind it, it would stop a run that has no input yet
+      await this.startChatTask(
+        sessionId,
+        {
+          text: body.text,
+          ...(stored.length > 0 ? { images: stored } : {}),
+        },
+        isBusy ? "inserted" : "normal",
+        isBusy,
+      );
+    });
+    if (!this.getOwnedTabIds("chat").includes(sessionId)) {
+      await this.giveChatDraftsAway([sessionId]);
+    }
+  }
+
+  /** Settles once the backend has taken the message: it is in the chat, or its task is over. */
+  private async startChatTask(
+    sessionId: string,
+    content: string | UserInputPayload,
+    startMode: "normal" | "inserted",
+    wasBusy: boolean,
+  ): Promise<void> {
+    this.chat.setThinking(true, sessionId);
+    this.chat.setSessionBusy(true, sessionId);
     if (!wasBusy) {
       const activeProfileId = this.settings?.models.activeProfileId || "";
-      this.chat.setSessionLockedProfile(
-        targetSessionId,
-        activeProfileId || null,
-      );
+      this.chat.setSessionLockedProfile(sessionId, activeProfileId || null);
     }
-
-    const startMode = wasBusy && mode === "normal" ? "inserted" : "normal";
-    window.gyshell.agent.startTask(targetSessionId, resolvedContent, {
-      startMode,
-    });
-    return true;
+    await this.chat.untilUserMessage(
+      sessionId,
+      window.gyshell.agent.startTask(sessionId, content, { startMode }),
+    );
   }
 
   /** Used by the terminal footer switch and Settings → General → Terminal. */

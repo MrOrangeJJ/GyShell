@@ -2,7 +2,7 @@ import React from "react";
 import { ChevronLeft } from "lucide-react";
 import { useMobileI18n } from "../../i18n/provider";
 import type { AgentTimelineItem } from "../../lib/chat-timeline";
-import type { ChatMessage } from "../../types";
+import type { ApprovalActions } from "./ApprovalQuestion";
 import { DetailMessageCard } from "./DetailMessageCard";
 
 const detailAutoScrollThresholdPx = 48;
@@ -13,11 +13,10 @@ function isDetailListNearBottom(element: HTMLElement): boolean {
   return remainingDistance <= detailAutoScrollThresholdPx;
 }
 
-interface MessageDetailSheetProps {
+interface MessageDetailSheetProps extends ApprovalActions {
   open: boolean;
   turn: AgentTimelineItem | null;
   onClose: () => void;
-  onAskDecision: (message: ChatMessage, decision: "allow" | "deny") => void;
 }
 
 export const MessageDetailSheet: React.FC<MessageDetailSheetProps> = ({
@@ -25,6 +24,7 @@ export const MessageDetailSheet: React.FC<MessageDetailSheetProps> = ({
   turn,
   onClose,
   onAskDecision,
+  onLoadWhole,
 }) => {
   const { t } = useMobileI18n();
   const messages = turn?.detailMessages || [];
@@ -124,6 +124,7 @@ export const MessageDetailSheet: React.FC<MessageDetailSheetProps> = ({
               key={message.id}
               message={message}
               onAskDecision={onAskDecision}
+              onLoadWhole={onLoadWhole}
             />
           ))
         )}

@@ -161,7 +161,14 @@ class CountingFilesystemBackend implements TerminalBackend {
     const callbacks = [...session.exitCallbacks]
     this.sessions.delete(ptyId)
     this.initializationStateByPtyId.delete(ptyId)
-    for (const callback of callbacks) callback(code)
+    // A shell that ends right after its start is not started again: this one has lived for a while.
+    const realNow = Date.now
+    Date.now = () => realNow() + 10_000
+    try {
+      for (const callback of callbacks) callback(code)
+    } finally {
+      Date.now = realNow
+    }
   }
 
   captureExitCallbacks(terminalId: string): Array<(code: number) => void> {
@@ -960,8 +967,11 @@ const run = async (): Promise<void> => {
   )
 
   console.log('PASS terminalFilesystemRuntime.extreme.spec: all 8 cases passed')
+  process.exitCode = 0
 }
 
+// A promise that never settles would end the process as if all cases had passed.
+process.exitCode = 1
 void run().catch((error) => {
   if (error instanceof TerminalRuntimeChangedError) {
     console.error(error.message)

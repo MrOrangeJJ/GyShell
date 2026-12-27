@@ -11,6 +11,7 @@ import {
   replayIntoHeadlessTerminal,
   type HeadlessTerminal,
 } from './headlessTerminal'
+import { FOREIGN_ROWS_END } from './PromptTracker'
 import type { TerminalScreenStore } from './TerminalScreenStore'
 
 const TERMINAL_OUTPUT_RETIRE_TIMEOUT_MS = 10_000
@@ -215,7 +216,8 @@ export class TerminalOutputPipeline implements TerminalStateOwner {
     const runtimeGeneration = terminals.getRuntimeGeneration(terminalId)
     this.deliver(terminalId, {
       visibleData: data,
-      screenData: writeSequence > 0 ? data : '',
+      screenData:
+        writeSequence > 0 ? `${data}${FOREIGN_ROWS_END}` : '',
       writeSequence,
       sourceCost: data.length,
       isCurrentRuntime: () =>

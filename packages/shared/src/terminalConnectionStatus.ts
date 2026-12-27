@@ -32,12 +32,14 @@ export interface TerminalConnectionStatus {
 export const describeTerminalConnectionStatus = (
   status: TerminalConnectionStatus | undefined,
 ): string | undefined => {
-  if (!status || status.phase === 'notice' || status.lines.length === 0) return undefined
-  const relevant =
+  if (!status || status.phase === 'notice') return undefined
+  const lines = status.lines.filter((line) => !line.userOnly)
+  if (lines.length === 0) return undefined
+  const errors =
     status.phase === 'failed'
-      ? status.lines.filter((line) => line.level === 'error' && !line.userOnly)
-      : status.lines.slice(-1)
-  const text = (relevant.length ? relevant : status.lines.slice(-1))
+      ? lines.filter((line) => line.level === 'error')
+      : []
+  const text = (errors.length ? errors : lines.slice(-1))
     .map((line) => line.text)
     .join('; ')
   if (status.phase !== 'failed') return `Connecting: ${text}`

@@ -36,8 +36,9 @@ fs.writeFileSync(
     `import * as React from "react";`,
     `import { createRoot } from "react-dom/client";`,
     `import { SeamlessToolGroupBanner } from "./ChatBanner";`,
+    `import { en } from "../../translations/en";`,
     `import "./chatBanner.scss";`,
-    `(globalThis as any).SeamlessHarness = { React, createRoot, SeamlessToolGroupBanner };`,
+    `(globalThis as any).SeamlessHarness = { React, createRoot, SeamlessToolGroupBanner, labels: en.chat.toolCalls };`,
   ].join("\n"),
 );
 
@@ -81,7 +82,7 @@ const harnessHtml = String.raw`<!doctype html>
   <div class="panel-body"><div id="root"></div></div>
   <script src="./seamless.js"></script>
   <script>
-    const { React, createRoot, SeamlessToolGroupBanner } = SeamlessHarness;
+    const { React, createRoot, SeamlessToolGroupBanner, labels } = SeamlessHarness;
     const longTasks = [];
     if (typeof PerformanceObserver !== "undefined") {
       try {
@@ -112,6 +113,7 @@ const harnessHtml = String.raw`<!doctype html>
     createRoot(document.getElementById("root")).render(
       React.createElement(SeamlessToolGroupBanner, {
         messages,
+        labels,
         expanded: true,
         onRequestFullMessages: async (messageIds) => {
           fullPayloadRequests.push([...messageIds]);

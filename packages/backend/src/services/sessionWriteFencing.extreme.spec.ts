@@ -168,6 +168,8 @@ class GatedModel {
   calls = 0;
   /** when true, calls complete without waiting for release() */
   autoRelease = false;
+  /** the user messages of each request, as the model got them */
+  readonly requests: string[][] = [];
   private blocked: Array<{ call: number; release: () => void }> = [];
 
   get modelName(): string {
@@ -185,8 +187,11 @@ class GatedModel {
   bindTools() {
     const self = this;
     return {
-      stream: async function* (_messages: BaseMessage[], options?: any) {
+      stream: async function* (messages: BaseMessage[], options?: any) {
         self.calls += 1;
+        self.requests.push(
+          messages.filter((message) => message.getType() === "human").map((message) => JSON.stringify(message.content)),
+        );
         const call = self.calls;
         yield new AIMessageChunk({ content: `Answer ${call} begins. ` });
         if (!self.autoRelease) await self.gate(call, options?.signal);
@@ -284,6 +289,8 @@ interface AgentStack {
   uiHistory: UIHistoryService;
   agent: AgentService_v2;
   model: GatedModel;
+  /** the memory file as the runs read it (memory is off until a case turns it on) */
+  memory: { getMemorySnapshot: () => Promise<{ enabled: boolean; filePath: string; content: string }> };
   events: any[];
   sessionId: string;
   run: (input: string, signal?: AbortSignal) => Promise<void>;
@@ -303,6 +310,9 @@ const createAgentStack = (): AgentStack => {
   stackStores.push(store);
   const chatHistory = new ChatHistoryService({ store });
   const uiHistory = new UIHistoryService({ store });
+  const memory: AgentStack["memory"] = {
+    getMemorySnapshot: async () => ({ enabled: false, filePath: "", content: "" }),
+  };
   const agent = new AgentService_v2(
     {
       setRawEventPublisher: () => {},
@@ -318,9 +328,7 @@ const createAgentStack = (): AgentStack => {
         throw new Error("skill lookup should not run");
       },
     } as any,
-    {
-      getMemorySnapshot: async () => ({ enabled: false, filePath: "", content: "" }),
-    } as any,
+    memory as any,
     uiHistory,
     chatHistory,
   );
@@ -375,6 +383,7 @@ const createAgentStack = (): AgentStack => {
     uiHistory,
     agent,
     model,
+    memory,
     events,
     sessionId,
     run: async (input, signal = new AbortController().signal) => {
@@ -2442,6 +2451,110 @@ const run = async (): Promise<void> => {
       assert.match(text, /question C[\s\S]*Answer \d ends\./);
       assert.doesNotMatch(text, /question A[\s\S]*Answer 1 ends\./);
       assert.deepEqual(warnedSince(mark, /Dropped/), []);
+    },
+  );
+
+  const messagesIn = (request: string[] | undefined, ...names: string[]): string =>
+    (request ?? []).flatMap((message) => names.filter((name) => message.includes(name))).join(" ");
+  const shownMessages = (events: any[]): string =>
+    events
+      .filter((event) => event?.payload?.type === "user_input")
+      .map((event) => event.payload.content)
+      .join(" ");
+
+  await runCase(
+    "messages that follow each other within milliseconds all reach the model, in order, however they are sent",
+    async () => {
+      for (const startMode of ["inserted", "normal"] as const) {
+        for (const gapMs of [null, 0, 1, 2, 5]) {
+          const what = `${startMode}, ${gapMs === null ? "in one step" : `${gapMs} ms apart`}`;
+          const g = createGatewayStack();
+          (g.gateway as any).settingsService = quickSettings();
+          const sent: Promise<void>[] = [];
+          for (const name of ["first-message", "second-message", "third-message"]) {
+            sent.push(g.gateway.dispatchTask(g.sessionId, name, { startMode: sent.length > 0 ? startMode : "normal" }));
+            if (gapMs !== null) await sleep(gapMs);
+          }
+          await waitFor(
+            () => messagesIn(g.model.requests.at(-1), "third-message") !== "",
+            `the request with the last message (${what})`,
+          );
+          g.model.autoRelease = true;
+          g.model.blockedCalls().forEach((call) => g.model.release(call));
+          await Promise.all(sent);
+          const all = "first-message second-message third-message";
+          assert.equal(messagesIn(g.model.requests.at(-1), ...all.split(" ")), all, `${what}: what the model is sent`);
+          assert.equal(shownMessages(g.events), all, `${what}: what the chat shows`);
+          assert.equal(messagesIn(g.rows().map((row) => row.text), ...all.split(" ")), all, `${what}: what is stored`);
+          assert.equal(g.maxConcurrentRuns(), 1, what);
+        }
+      }
+    },
+  );
+
+  await runCase(
+    "a message sent as soon as the one before it is shown does not take it away from the model",
+    async () => {
+      const g = createGatewayStack();
+      (g.gateway as any).settingsService = quickSettings();
+      (g.agent as any).core.settings.current.memory.enabled = true;
+      // the memory is read between showing a message and recording it
+      g.memory.getMemorySnapshot = async () => {
+        await sleep(20);
+        return { enabled: true, filePath: "/memory.md", content: "remember" };
+      };
+      g.model.autoRelease = true;
+      const first = g.gateway.dispatchTask(g.sessionId, "first-message");
+      await waitFor(() => shownMessages(g.events) === "first-message", "the first message to be shown", 3000);
+      await Promise.all([first, g.gateway.dispatchTask(g.sessionId, "second-message", { startMode: "inserted" })]);
+      assert.equal(
+        messagesIn(g.model.requests.at(-1), "first-message", "second-message"),
+        "first-message second-message",
+      );
+    },
+  );
+
+  await runCase(
+    "a dispatch that waits for a message to be recorded goes on when its run is stopped, and is refused when the chat is deleted",
+    async () => {
+      for (const end of ["stop", "delete"] as const) {
+        const g = createGatewayStack();
+        (g.gateway as any).settingsService = quickSettings();
+        (g.agent as any).core.settings.current.memory.enabled = true;
+        let reads = 0;
+        // the first read never ends
+        g.memory.getMemorySnapshot = () => {
+          reads += 1;
+          return reads === 1
+            ? new Promise(() => {})
+            : Promise.resolve({ enabled: true, filePath: "/memory.md", content: "remember" });
+        };
+        g.model.autoRelease = true;
+        const first = g.gateway.dispatchTask(g.sessionId, "first-message");
+        await waitFor(() => reads === 1, "the first message to wait for the memory");
+        const second = g.gateway.dispatchTask(g.sessionId, "second-message", { startMode: "inserted" });
+        let runsWhenRefused = -1;
+        const settled = second.then(
+          () => "ran",
+          (error: Error) => {
+            runsWhenRefused = g.activeRuns() + ((g.gateway as any).sessions.get(g.sessionId)?.metadata.runCompletion ? 1 : 0);
+            return error.message;
+          },
+        );
+        await sleep(10);
+        assert.equal(g.runCalls(), 1, `${end}: it waits`);
+        await (end === "stop" ? g.gateway.stopTask(g.sessionId) : g.gateway.deleteChatSession(g.sessionId));
+        await first;
+        if (end === "stop") {
+          assert.equal(await settled, "ran");
+          assert.equal(messagesIn(g.model.requests.at(-1), "second-message"), "second-message");
+        } else {
+          assert.match(await settled, /Session has been deleted/);
+          assert.equal(runsWhenRefused, 0, "refused once the stopped run is over, as it gives back that run's lock");
+          assert.equal(g.model.calls, 0);
+        }
+        assert.equal(g.maxConcurrentRuns(), 1);
+      }
     },
   );
 

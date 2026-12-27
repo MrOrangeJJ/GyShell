@@ -14,16 +14,17 @@ import {
 import type { ChatMessage } from "../../types";
 import { MarkdownContent } from "../common/MarkdownContent";
 import { MentionContent } from "../common/MentionContent";
+import { ApprovalQuestion, type ApprovalActions } from "./ApprovalQuestion";
 import { CommandOutputStatus } from "./CommandOutputStatus";
 
-interface DetailMessageCardProps {
+interface DetailMessageCardProps extends ApprovalActions {
   message: ChatMessage;
-  onAskDecision: (message: ChatMessage, decision: "allow" | "deny") => void;
 }
 
 export const DetailMessageCard: React.FC<DetailMessageCardProps> = ({
   message,
   onAskDecision,
+  onLoadWhole,
 }) => {
   const { t } = useMobileI18n();
   const toolPreviewLines = 8;
@@ -116,10 +117,6 @@ export const DetailMessageCard: React.FC<DetailMessageCardProps> = ({
         )
       : detail;
 
-  const decision = message.metadata?.decision;
-  const showDecisionButtons =
-    message.type === "ask" && decision !== "allow" && decision !== "deny";
-
   return (
     <article
       className={`event-card detail-card ${isToolLikeMessage ? "tool-like" : message.type}`}
@@ -138,7 +135,14 @@ export const DetailMessageCard: React.FC<DetailMessageCardProps> = ({
         <CommandOutputStatus message={message} />
       ) : null}
 
-      {detailToRender ? (
+      {message.type === "ask" ? (
+        <ApprovalQuestion
+          key={message.id}
+          message={message}
+          onAskDecision={onAskDecision}
+          onLoadWhole={onLoadWhole}
+        />
+      ) : detailToRender ? (
         <pre
           className={
             isToolLikeMessage
@@ -164,28 +168,6 @@ export const DetailMessageCard: React.FC<DetailMessageCardProps> = ({
         <pre>{message.metadata.details}</pre>
       ) : null}
 
-      {showDecisionButtons ? (
-        <div className="decision-actions">
-          <button
-            type="button"
-            className="accent-btn"
-            onClick={() => onAskDecision(message, "allow")}
-          >
-            {t.common.allow}
-          </button>
-          <button
-            type="button"
-            className="danger-btn"
-            onClick={() => onAskDecision(message, "deny")}
-          >
-            {t.common.deny}
-          </button>
-        </div>
-      ) : null}
-
-      {message.type === "ask" && decision ? (
-        <p className="decision-result">{t.common.decision(decision)}</p>
-      ) : null}
     </article>
   );
 };

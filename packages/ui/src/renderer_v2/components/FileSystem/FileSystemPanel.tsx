@@ -51,7 +51,10 @@ import {
   type FloatingContextMenuItem,
 } from "../Common/FloatingContextMenu";
 import { PanelFindBar } from "../Common/PanelFindBar";
+import { describeTerminalAddress } from "../../lib/terminalConnectionModel";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
+import { PanelTabSyncButton } from "../Layout/PanelTabSyncButton";
+import { useShownTabInView } from "../Layout/useShownTabInView";
 import {
   resolveFilesystemToolbarMode,
   resolvePanelTabBarMode,
@@ -523,6 +526,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const activeTab =
       tabs.find((tab) => tab.id === activeTabId) || tabs[0] || null;
     const activeTerminalId = activeTab?.id || null;
+    const tabBarRef = useShownTabInView(activeTerminalId);
     const isActiveTerminalLocal = activeTab?.config?.type === "local";
     const activeState = activeTerminalId
       ? stateByTabId[activeTerminalId] || createInitialTabState()
@@ -2118,6 +2122,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
               options={tabs.map((tab) => ({
                 value: tab.id,
                 label: tab.title,
+                detail: describeTerminalAddress(tab) ?? undefined,
                 leading: (
                   <span className="filesystem-tab-icon">
                     <Folder size={14} strokeWidth={2} />
@@ -2130,6 +2135,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
                   />
                 ),
               }))}
+              labels={t.layout.tabSearch}
               onChange={onSelectTab}
               leading={
                 <span className="filesystem-tab-icon">
@@ -2147,6 +2153,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
             />
           ) : (
             <div
+              ref={tabBarRef}
               className="filesystem-tabs-bar"
               data-layout-tab-bar="true"
               data-layout-tab-panel-id={panelId}
@@ -2187,6 +2194,11 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
             </div>
           )}
           <div className="filesystem-tabs-actions">
+            <PanelTabSyncButton
+              store={store}
+              kind="filesystem"
+              panelId={panelId}
+            />
             <button
               ref={moreMenuButtonRef}
               className="filesystem-tab-more-btn"

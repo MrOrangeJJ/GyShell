@@ -1,8 +1,13 @@
 import {
   buildCommandProtocolMarkerPrefix,
   buildInitializationReadyMarker,
+  buildBashDebugTrapRecovery,
   buildUnixCommandDispatcherScript,
 } from "../terminal/CommandStreamProtocol";
+import {
+  BASH_PROMPT_MARKS,
+  ZSH_PROMPT_MARKS,
+} from "../terminal/shell/promptMarks";
 import { sftpChmod, sftpUnlink, sftpWriteFile } from "./sftpOperations";
 import { quotePosixShellLiteral, type SshExec } from "./sshExec";
 import type { SshSftpChannel } from "./SshSftpChannel";
@@ -20,6 +25,7 @@ export function buildUnixShellIntegrationScript(runtimeToken: string): string {
   const commandSequenceName = `${privateIdentifierPrefix}_command_seq`;
   const commandNonceName = `${privateIdentifierPrefix}_command_nonce`;
   const dispatchActiveName = `${privateIdentifierPrefix}_dispatch_active`;
+  const dispatchInterruptedName = `${privateIdentifierPrefix}_dispatch_interrupted`;
   const dispatchCompletionReadyName = `${privateIdentifierPrefix}_dispatch_completion_ready`;
   const debugPriorName = `${privateIdentifierPrefix}_debug_prior`;
   const dispatcherName = `${privateIdentifierPrefix}_dispatch`;
@@ -41,13 +47,13 @@ if [ -n "$ZSH_VERSION" ]; then
   typeset -gi ${dispatchCompletionReadyName}=0
   typeset -g ${savedPromptEolName}=
   typeset -gi ${savedExitName}=0
-  ${preexecHookName}() { if [[ "\${1-}" == ${dispatcherName}\\ * ]]; then return 0; fi; (( ${commandSequenceName} += 1 )); ${inCommandName}=1; ${savedPromptEolName}=\${PROMPT_EOL_MARK-}; builtin printf -v ${commandNonceName} "%04x%04x%04x%04x%04x%04x%04x%04x" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"; PROMPT_EOL_MARK="$(builtin printf "\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}")$${savedPromptEolName}"; builtin printf "\\033]1337;${commandMarkerPrefix}preexec;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"; }
-  ${precmdBeginHookName}() { local prior=$?; if [ "\${${dispatchCompletionReadyName}-0}" != 1 ]; then ${savedExitName}=$prior; fi; builtin printf "\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"; }
-  ${precmdHookName}() { local ec=$${savedExitName} cwd_b64 home_b64; cwd_b64=$(printf "%s" "$PWD" | base64 | tr -d "\\n"); home_b64=$(printf "%s" "$HOME" | base64 | tr -d "\\n"); builtin printf "\\033]1337;${commandMarkerPrefix}precmd;seq=%s;nonce=%s;ec=%s;cwd_b64=%s;home_b64=%s\\007" "$${commandSequenceName}" "$${commandNonceName}" "$ec" "$cwd_b64" "$home_b64"; PROMPT_EOL_MARK=$${savedPromptEolName}; ${dispatchCompletionReadyName}=0; ${inCommandName}=0; ${dispatchActiveName}=0; return "$ec"; }
+  ${preexecHookName}() { ${ZSH_PROMPT_MARKS.unmark}; if [[ "\${1-}" == ${dispatcherName}\\ * ]]; then return 0; fi; (( ${commandSequenceName} += 1 )); ${inCommandName}=1; ${savedPromptEolName}=\${PROMPT_EOL_MARK-}; builtin printf -v ${commandNonceName} "%04x%04x%04x%04x%04x%04x%04x%04x" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"; PROMPT_EOL_MARK="$(builtin printf "\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}")$${savedPromptEolName}"; builtin printf "\\033]1337;${commandMarkerPrefix}preexec;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"; }
+  ${precmdBeginHookName}() { local prior=$?; setopt local_options no_err_exit no_err_return; if [ "\${${dispatchCompletionReadyName}-0}" != 1 ]; then if [ "\${${dispatchInterruptedName}-0}" = 1 ]; then prior=130; fi; ${savedExitName}=$prior; fi; builtin printf "\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"; }
+  ${precmdHookName}() { local ec=$${savedExitName} cwd_b64 home_b64; setopt local_options no_err_exit no_err_return; cwd_b64=$(printf "%s" "$PWD" | base64 | tr -d "\\n"); home_b64=$(printf "%s" "$HOME" | base64 | tr -d "\\n"); ${ZSH_PROMPT_MARKS.mark}; builtin printf "\\033]1337;${commandMarkerPrefix}precmd;seq=%s;nonce=%s;ec=%s;cwd_b64=%s;home_b64=%s\\007" "$${commandSequenceName}" "$${commandNonceName}" "$ec" "$cwd_b64" "$home_b64"; PROMPT_EOL_MARK=$${savedPromptEolName}; ${dispatchCompletionReadyName}=0; ${inCommandName}=0; ${dispatchActiveName}=0; return "$ec"; }
   ${buildUnixCommandDispatcherScript(runtimeToken)}
   autoload -Uz add-zsh-hook 2>/dev/null || true
   add-zsh-hook preexec ${preexecHookName}
-  precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})
+  typeset -ga precmd_functions; precmd_functions=(${precmdBeginHookName} \${precmd_functions:#${precmdBeginHookName}})
   precmd_functions=(\${precmd_functions:#${precmdHookName}} ${precmdHookName})
 elif [ -n "$BASH_VERSION" ]; then
   ${protocolName}=verified
@@ -64,22 +70,24 @@ elif [ -n "$BASH_VERSION" ]; then
       return 0
     fi
     case "$BASH_COMMAND" in
-      ${dispatcherName}*|${completionName}*|${precmdBeginHookName}*|${precmdHookName}*|${preexecHookName}* ) return "$${debugPriorName}" ;;
+      ${dispatcherName}*|${completionName}*|${precmdBeginHookName}*|${precmdHookName}*|${preexecHookName}* ) return 0 ;;
     esac
-    case "\${FUNCNAME[1]-}" in ${dispatcherName}|${completionName}) return "$${debugPriorName}" ;; esac
+    case "\${FUNCNAME[1]-}" in ${dispatcherName}|${completionName}) return 0 ;; esac
     if [ "$${inCommandName}" = "0" ]; then
       ${inCommandName}=1
+      ${BASH_PROMPT_MARKS.unmark}
       ${commandSequenceName}=$(($${commandSequenceName} + 1))
       printf -v ${commandNonceName} "%04x%04x%04x%04x%04x%04x%04x%04x" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
       builtin printf "\\033]1337;${commandMarkerPrefix}preexec;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"
     fi
-    return "$${debugPriorName}"
+    return 0
   }
   ${buildUnixCommandDispatcherScript(runtimeToken)}
   if ! shopt -q extdebug; then trap '${preexecHookName}' DEBUG; fi
   ${precmdBeginHookName}() {
     local ${debugPriorName}=$?
     if [ "\${${dispatchCompletionReadyName}-0}" != 1 ]; then ${savedExitName}="$${debugPriorName}"; fi
+    ${buildBashDebugTrapRecovery(privateIdentifierPrefix)}
     ${inCommandName}=1
     builtin printf "\\033]1337;${commandMarkerPrefix}preend;seq=%s;nonce=%s\\007" "$${commandSequenceName}" "$${commandNonceName}"
   }
@@ -88,6 +96,7 @@ elif [ -n "$BASH_VERSION" ]; then
     local cwd_b64 home_b64
     cwd_b64=$(printf "%s" "$PWD" | base64 | tr -d "\\n")
     home_b64=$(printf "%s" "$HOME" | base64 | tr -d "\\n")
+    ${BASH_PROMPT_MARKS.mark}
     builtin printf "\\033]1337;${commandMarkerPrefix}precmd;seq=%s;nonce=%s;ec=%s;cwd_b64=%s;home_b64=%s\\007" "$${commandSequenceName}" "$${commandNonceName}" "$ec" "$cwd_b64" "$home_b64"
     ${dispatchCompletionReadyName}=0
     ${inCommandName}=0

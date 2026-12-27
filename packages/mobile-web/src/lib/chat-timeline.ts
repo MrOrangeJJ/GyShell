@@ -55,6 +55,10 @@ function hasMessagePayload(message: ChatMessage): boolean {
   return false
 }
 
+function isOpenQuestion(message: ChatMessage): boolean {
+  return message.type === 'ask' && !message.metadata?.decision
+}
+
 function isUnsettledCommand(message: ChatMessage): boolean {
   if (message.type !== 'command') return false
   const commandOutput = parseCommandOutputContractV1(
@@ -110,8 +114,13 @@ export function buildChatTimeline(messages: ChatMessage[]): ChatTimelineItem[] {
     }
 
     currentAgent.detailMessages.push(message)
-    currentAgent.latestMessage = message
-    currentAgent.streaming = !!message.streaming
+    // a question waits for the user: rows of calls that go on beside it do not cover it
+    currentAgent.latestMessage =
+      [...currentAgent.detailMessages].reverse().find(isOpenQuestion) ?? message
+    // calls of one step run side by side: a later row that has ended does not end the turn
+    currentAgent.streaming = currentAgent.detailMessages.some(
+      (entry) => entry.streaming === true,
+    )
   }
 
   return timeline

@@ -3,6 +3,7 @@ import type {
   TerminalService
 } from '../TerminalService'
 import type { FileTransferService } from '../FileTransferService'
+import type { FeedbackWaiter } from '../../command-policy/FileCommandPolicyStore'
 import type { CommandPolicyMode } from '../CommandPolicy/CommandPolicyService'
 import type { ICommandPolicyRuntime } from '../runtimeContracts'
 import type {
@@ -22,7 +23,7 @@ export interface ToolExecutionContext {
   ) => Promise<TerminalTab | TerminalCreationRuntime | null>
   fileTransferService?: FileTransferService
   sendEvent: (sessionId: string, event: any) => void
-  waitForFeedback?: (messageId: string, timeoutMs?: number) => Promise<any | null>
+  waitForFeedback?: FeedbackWaiter
   commandPolicyService: ICommandPolicyRuntime
   commandPolicyMode: CommandPolicyMode
   agentRunId?: string

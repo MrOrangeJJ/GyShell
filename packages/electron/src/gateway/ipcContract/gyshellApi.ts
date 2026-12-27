@@ -1,3 +1,4 @@
+import type { ChatDraftParcel } from "./desktopIpc";
 import type { IpcEvents, IpcMessages, IpcRequests } from "./index";
 import type { AgentEvent, SessionMetadata, SessionSnapshot } from "./agentIpc";
 import type { Acknowledgement, AssertNone } from "./ipcShape";
@@ -116,6 +117,10 @@ export interface GyShellAPI extends ChannelSections {
   settings: ChannelSections["settings"] & {
     /** Waits for the stored layout (settings:setSync) and throws when it could not be stored. */
     setSync: (settings: SyncSettingsPatch) => void;
+  };
+  windowing: ChannelSections["windowing"] & {
+    /** Waits until the main process has them (windowing:leaveChatDraftsForClose). */
+    leaveChatDraftsForClose: (parcels: ChatDraftParcel[]) => void;
   };
   historyMigration: ChannelSections["historyMigration"] & {
     onStateChanged: Subscribe<"historyMigration:state">;

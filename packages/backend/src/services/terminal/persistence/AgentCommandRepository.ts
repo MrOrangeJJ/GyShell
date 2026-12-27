@@ -220,6 +220,18 @@ export class AgentCommandRepository {
     )
   }
 
+  /** The terminal of a command id, which names one command everywhere. */
+  findTerminalId(commandId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT terminal_id FROM terminal_agent_commands
+          WHERE command_id = ?
+          LIMIT 1`,
+      )
+      .get(commandId) as { terminal_id: string } | undefined
+    return row?.terminal_id
+  }
+
   /** Metadata of the newest command; captured output is not read. */
   getLatestSummary(terminalId: string): AgentCommandSummary | undefined {
     const row = this.db

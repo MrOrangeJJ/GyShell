@@ -30,9 +30,13 @@ export const App: React.FC = observer(() => {
       store.layout.flushPendingSaveSync();
     };
 
+    // only a page that really goes: a navigation that is refused asks beforeunload as well
+    const leaveChatDrafts = () => store.leaveChatDraftsForClose();
+    window.addEventListener("pagehide", leaveChatDrafts);
     window.addEventListener("beforeunload", flushLayoutBeforeUnload);
     window.addEventListener("pagehide", flushLayoutBeforeUnload);
     return () => {
+      window.removeEventListener("pagehide", leaveChatDrafts);
       window.removeEventListener("beforeunload", flushLayoutBeforeUnload);
       window.removeEventListener("pagehide", flushLayoutBeforeUnload);
     };

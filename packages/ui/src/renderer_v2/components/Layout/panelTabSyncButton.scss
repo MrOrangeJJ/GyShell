@@ -1,0 +1,41 @@
+.panel-tab-sync {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+  margin-left: 6px;
+}
+
+.panel-tab-sync-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font: 11px/1 var(--font-ui);
+  cursor: pointer;
+
+  > span {
+    max-width: 140px;
+    color: var(--fg);
+    overflow: hidden;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  &:hover,
+  &[aria-expanded="true"] {
+    background: color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+  &:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 1px;
+  }
+  &.is-menu {
+    padding: 0 2px;
+  }
+}

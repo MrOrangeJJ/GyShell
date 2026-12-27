@@ -191,6 +191,13 @@ export const buildWindowsPowerShellDispatchRequest = (options: {
   ).toString('base64')}`
 }
 
+/** One input line that runs a script of several lines in the scope of the prompt. */
+export const buildWindowsPowerShellScriptLine = (script: string): string =>
+  `. ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(
+    script,
+    'utf8'
+  ).toString('base64')}'))))`
+
 export const buildWindowsPowerShellBootstrapScript = (options: {
   readySequence: string
   readyOutputTransport?: WindowsPowerShellInitializationReadyTransport

@@ -263,27 +263,30 @@ runCase("readable exports render cites as separate Markdown block quotes", () =>
   assert.ok(quoted.endsWith("ok [MENTION_SKILL:#mine#]"), "the user's own mentions stay live");
 });
 
+/** Stands for what callers put where text is missing. */
+const GAP = "|";
+
 runCase("bounded previews never show the fragments of a cut cite token", () => {
   const encoded = token({ source: "assistant", text: "中文".repeat(200) });
   const content = `intro ${encoded} outro`;
   const head = content.slice(0, 100);
   const tail = content.slice(-100);
-  assert.equal(joinChatPreviewAroundCites(head, tail), "intro “…” outro");
+  assert.equal(joinChatPreviewAroundCites(head, tail, GAP), "intro “…” outro");
   // the cut falls before the token: only the tail is a fragment
   const longIntro = `${"i".repeat(200)} ${encoded} outro`;
-  assert.equal(joinChatPreviewAroundCites(longIntro.slice(0, 50), longIntro.slice(-60)), `${"i".repeat(50)}“…” outro`);
+  assert.equal(joinChatPreviewAroundCites(longIntro.slice(0, 50), longIntro.slice(-60), GAP), `${"i".repeat(50)}“…” outro`);
   // the head stops inside the token's prefix: the tail confirms the fragment
-  assert.equal(joinChatPreviewAroundCites("see [MENTION_CI", tail), "see “…” outro");
-  // nothing cut through a cite: joined as they are
-  assert.equal(joinChatPreviewAroundCites("see [link", "] text"), "see [link] text");
-  assert.equal(joinChatPreviewAroundCites("plain head ", "C#](url) and more"), "plain head C#](url) and more");
-  assert.equal(joinChatPreviewAroundCites("ends in [M", " plain tail"), "ends in [M plain tail");
+  assert.equal(joinChatPreviewAroundCites("see [MENTION_CI", tail, GAP), "see “…” outro");
+  // nothing cut through a cite: only the gap stands between them
+  assert.equal(joinChatPreviewAroundCites("see [link", "] text", GAP), "see [link|] text");
+  assert.equal(joinChatPreviewAroundCites("plain head ", "C#](url) and more", GAP), "plain head |C#](url) and more");
+  assert.equal(joinChatPreviewAroundCites("ends in [M", " plain tail", GAP), "ends in [M| plain tail");
   assert.equal(
-    joinChatPreviewAroundCites("see [MENTION_FILE:#/a/b", "c/file.ts#] done"),
-    "see [MENTION_FILE:#/a/bc/file.ts#] done",
+    joinChatPreviewAroundCites("see [MENTION_FILE:#/a/b", "c/file.ts#] done", GAP),
+    "see [MENTION_FILE:#/a/b|c/file.ts#] done",
     "other mention kinds are not cites",
   );
-  assert.equal(joinChatPreviewAroundCites(`a ${encoded} b`, " c"), `a ${encoded} b c`);
+  assert.equal(joinChatPreviewAroundCites(`a ${encoded} b`, " c", GAP), `a ${encoded} b| c`);
 });
 
 runCase("no cut point of a preview leaks encoded token text (full text and head/tail only)", () => {
@@ -304,9 +307,9 @@ runCase("no cut point of a preview leaks encoded token text (full text and head/
     for (let tailStart = headEnd + 1; tailStart <= content.length; tailStart += 1) {
       const head = content.slice(0, headEnd);
       const tail = content.slice(tailStart);
-      const withFull = joinChatPreviewAroundCites(head, tail, content);
+      const withFull = joinChatPreviewAroundCites(head, tail, GAP, content);
       assert.equal(leaks(withFull), false, `full text, cut at ${headEnd}/${tailStart}: ${withFull}`);
-      const shaped = joinChatPreviewAroundCites(head, tail);
+      const shaped = joinChatPreviewAroundCites(head, tail, GAP);
       assert.equal(leaksEncoded(shaped), false, `head/tail only, cut at ${headEnd}/${tailStart}: ${shaped}`);
       checked += 1;
     }

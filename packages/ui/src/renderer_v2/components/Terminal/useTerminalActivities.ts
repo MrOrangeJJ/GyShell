@@ -24,14 +24,21 @@ export interface TerminalActivitiesRuntime extends TerminalActivityRuntime {
   activityMarkerLayoutListener?: () => void;
 }
 
+/** A block to open and scroll to. `takesKeyboard`: its header gets the focus as well. */
+export interface BlockFocusRequest {
+  activityId: string;
+  revision: number;
+  takesKeyboard: boolean;
+}
+
 export interface TerminalActivitiesState {
   activities: TerminalActivitySnapshot[];
   sessionBoundaries: readonly TerminalSessionBoundary[];
-  blockFocusRequest?: { activityId: string; revision: number };
+  blockFocusRequest?: BlockFocusRequest;
   selectedCommandId?: string;
   activityLayoutRevision: number;
   setBlockFocusRequest: React.Dispatch<
-    React.SetStateAction<{ activityId: string; revision: number } | undefined>
+    React.SetStateAction<BlockFocusRequest | undefined>
   >;
   setSelectedCommandId: React.Dispatch<React.SetStateAction<string | undefined>>;
 }
@@ -48,10 +55,8 @@ export const useTerminalActivities = (
   const [sessionBoundaries, setSessionBoundaries] = React.useState<
     readonly TerminalSessionBoundary[]
   >([]);
-  const [blockFocusRequest, setBlockFocusRequest] = React.useState<{
-    activityId: string;
-    revision: number;
-  }>();
+  const [blockFocusRequest, setBlockFocusRequest] =
+    React.useState<BlockFocusRequest>();
   const [selectedCommandId, setSelectedCommandId] = React.useState<string>();
   const [activityLayoutRevision, setActivityLayoutRevision] = React.useState(0);
 

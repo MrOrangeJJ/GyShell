@@ -115,6 +115,14 @@ runCase("deriveSessionStatus: pending approval survives later inserted user mess
   );
 });
 
+runCase("deriveSessionStatus: a question whose run ended waits for nobody", () => {
+  const session = createSessionState("s1", "Stopped");
+  session.messages.push(
+    makeMessage({ type: "ask", metadata: { decision: "unanswered" } }),
+  );
+  assertEqual(deriveSessionStatus(session).kind, "done", "unanswered ask -> done");
+});
+
 runCase("deriveSessionStatus: answered ask no longer counts as pending approval", () => {
   const session = createSessionState("s1", "Answered");
   session.messages.push(

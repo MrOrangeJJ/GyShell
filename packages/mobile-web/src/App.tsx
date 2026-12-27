@@ -311,6 +311,15 @@ export const App: React.FC = () => {
     }
   }, [actions, rollbackTarget, state.activeSessionId]);
 
+  const { loadFullMessage } = actions;
+  const { activeSessionId } = state;
+  const loadWholeMessage = React.useCallback(
+    async (message: ChatMessage): Promise<boolean> =>
+      activeSessionId !== null &&
+      (await loadFullMessage(activeSessionId, message)) !== null,
+    [activeSessionId, loadFullMessage],
+  );
+
   const handleBranch = React.useCallback(
     async (message: ChatMessage) => {
       if (
@@ -507,6 +516,7 @@ export const App: React.FC = () => {
               <MessageList
                 items={state.chatTimeline}
                 onAskDecision={actions.replyAsk}
+                onLoadWhole={loadWholeMessage}
                 onOpenDetail={setDetailTurnId}
                 onRollback={setRollbackTarget}
                 onBranch={handleBranch}
@@ -694,6 +704,7 @@ export const App: React.FC = () => {
           turn={activeDetailTurn}
           onClose={() => setDetailTurnId(null)}
           onAskDecision={actions.replyAsk}
+          onLoadWhole={loadWholeMessage}
         />
 
         <ToastViewport toasts={toasts} onDismiss={dismissToast} />

@@ -7,8 +7,13 @@ import {
   ObservableMap,
 } from "mobx";
 import { v4 as uuidv4 } from "uuid";
+import { ChatDraft } from "./ChatDraft";
 import { ChatQueueStore, type QueueItem } from "./ChatQueueStore";
-import type { InputImageAttachment, UserInputPayload } from "../lib/userInput";
+import type {
+  InputImageAttachment,
+  UnsentImage,
+  UserInputPayload,
+} from "../lib/userInput";
 import { WINDOW_CONTEXT } from "../lib/windowing";
 import {
   buildAutoSessionTitle,
@@ -18,11 +23,14 @@ import {
   type ChatSearchResult,
   encodeOpaqueStringPair,
   extractCommandOutputDisplayText,
+  hasRowOfItsCall,
   isChatSessionActivityUpdate,
   joinChatPreviewAroundCites,
   parseCommandOutputContractV1,
   resolveChatSessionActivityTime,
   readOpaqueNonBlankWellFormedString,
+  CUT_TEXT_GAP,
+  type ApprovalState,
   type ChatMessageGeometry,
   type CommandOutputContractV1,
   type UiMessageGeometryIndex,
@@ -44,6 +52,8 @@ const CHAT_GEOMETRY_OUTPUT_MESSAGE_TYPES: ReadonlySet<MessageType> = new Set([
 ]);
 const CHAT_STRUCTURAL_METADATA_STRING_FIELDS = [
   "tabName",
+  "intent",
+  "terminalId",
   "commandId",
   "filePath",
   "toolName",
@@ -110,6 +120,12 @@ export interface ChatMessage {
   metadata?: {
     tabName?: string;
     commandId?: string;
+    /** What the model says the command is for (messages stored by earlier versions have none). */
+    intent?: string;
+    /** The tab the command runs in. */
+    terminalId?: string;
+    /** How long the command took, from its start to its known end. */
+    durationMs?: number;
     exitCode?: number;
     output?: string;
     diff?: string;
@@ -123,7 +139,7 @@ export interface ChatMessage {
     subToolHint?: string;
     subToolLevel?: "info" | "warning" | "error";
     approvalId?: string;
-    decision?: "allow" | "deny";
+    decision?: ApprovalState;
     command?: string;
     modelName?: string;
     totalTokens?: number;
@@ -170,6 +186,8 @@ export interface ChatSession {
   geometryLoaded?: boolean;
   loadedPayloadPositions?: Set<number>;
   messagePositionById?: Map<string, number>;
+  /** The message being written in this window. */
+  readonly draft: ChatDraft;
 }
 
 interface SessionMetadataPayload {
@@ -292,9 +310,16 @@ export class ChatStore {
     input: UserInputPayload,
   ) => Promise<boolean>;
   private sessionsChangedListener?: (sessionIds: string[]) => void;
+  /** Which chat is looked at once one is closed; the layout knows. */
+  private resolveNextSession?: (
+    closedId: string | null,
+    isOpen: (sessionId: string) => boolean,
+  ) => string | null;
   private ownedBackendSessionIds = new Set<string>();
   private sessionOwnershipVersions = new Map<string, number>();
   private sessionRegistrationPromises = new Map<string, Promise<void>>();
+  /** Called with the chat of every message of a user that arrives. */
+  private userMessageListeners = new Set<(sessionId: string) => void>();
   private pendingUiUpdatesBySession = new Map<
     string,
     Array<{ sequence: number; update: any }>
@@ -358,7 +383,6 @@ export class ChatStore {
       loadMessageRange: action,
       loadFullMessages: action,
       searchMessages: action,
-      deleteChatSession: action,
       deleteChatSessions: action,
       renameChatSession: action,
       branchFromMessage: action,
@@ -412,6 +436,7 @@ export class ChatStore {
       geometryLoaded: false,
       loadedPayloadPositions: new Set<number>(),
       messagePositionById: new Map<string, number>(),
+      draft: new ChatDraft(),
     };
   }
 
@@ -608,6 +633,10 @@ export class ChatStore {
     );
   }
 
+  setNextSessionResolver(resolver: typeof this.resolveNextSession): void {
+    this.resolveNextSession = resolver;
+  }
+
   setSessionsChangedListener(listener?: (sessionIds: string[]) => void): void {
     this.sessionsChangedListener = listener;
   }
@@ -730,8 +759,9 @@ export class ChatStore {
     if (normalized.length <= CHAT_GEOMETRY_PREVIEW_LIMIT) {
       return { value: normalized, deferred: false };
     }
-    const headLength = Math.ceil(CHAT_GEOMETRY_PREVIEW_LIMIT / 2);
-    const tailLength = Math.floor(CHAT_GEOMETRY_PREVIEW_LIMIT / 2);
+    const room = CHAT_GEOMETRY_PREVIEW_LIMIT - CUT_TEXT_GAP.length;
+    const headLength = Math.ceil(room / 2);
+    const tailLength = Math.floor(room / 2);
     let headEnd = headLength;
     if (
       headEnd > 0 &&
@@ -755,8 +785,8 @@ export class ChatStore {
     return {
       value:
         role === "user"
-          ? joinChatPreviewAroundCites(head, tail, normalized)
-          : `${head}${tail}`,
+          ? joinChatPreviewAroundCites(head, tail, CUT_TEXT_GAP, normalized)
+          : `${head}${CUT_TEXT_GAP}${tail}`,
       deferred: true,
     };
   }
@@ -809,6 +839,7 @@ export class ChatStore {
     }
     for (const field of [
       "exitCode",
+      "durationMs",
       "action",
       "collapsed",
       "isNowait",
@@ -1885,7 +1916,12 @@ export class ChatStore {
       }
     }
 
-    let validIds = candidateIds.filter((id) => summaryById.has(id));
+    // A chat that was never sent to is known to this window only, and is worth keeping when something is written in it.
+    const hasDraft = (id: string) =>
+      this.getSessionById(id)?.draft.isEmpty === false;
+    let validIds = candidateIds.filter(
+      (id) => summaryById.has(id) || hasDraft(id),
+    );
     // Older transports do not expose summaries or metadata. Resolve their
     // inventory through the legacy snapshot contract as a compatibility path.
     if (validIds.length === 0 && candidateIds.length > 0) {
@@ -1921,6 +1957,10 @@ export class ChatStore {
       validIds.includes(normalizedPreferredActiveId)
         ? normalizedPreferredActiveId
         : existingActiveId) ||
+      // a chat that was never sent to is gone after a restart: the one its panel shows instead
+      this.resolveNextSession?.(normalizedPreferredActiveId, (id) =>
+        validIds.includes(id),
+      ) ||
       validIds[0] ||
       null;
 
@@ -1933,6 +1973,7 @@ export class ChatStore {
           existingById.get(id) ||
           this.createEmptySession(id, "New Chat", { loaded: false });
         this.applySessionMetadata(session, summaryById.get(id) || null);
+        if (!summaryById.has(id)) this.markEmptySessionLoaded(session);
         return session;
       });
       if (resolvedSessions.length === 0) {
@@ -2007,22 +2048,24 @@ export class ChatStore {
     const exactId = readChatSessionId(id);
     if (exactId === undefined) return;
     this.activeSessionId = exactId;
-    const session = this.getSessionById(exactId);
+    this.loadShownSession(exactId);
+  }
+
+  /** Loads the messages of a chat that is shown, unless they are there: at the start only the active one has them. */
+  loadShownSession(sessionId: string): void {
+    const session = this.getSessionById(sessionId);
     if (
       !session ||
       session.hasLoadedMessagePage ||
-      this.sessionLoadPromises.has(exactId)
+      this.sessionLoadPromises.has(sessionId)
     ) {
       return;
     }
-    void this.hydrateSessionFromBackend(exactId, {
+    void this.hydrateSessionFromBackend(sessionId, {
       activate: false,
       loadAgentContext: true,
     }).catch((error) => {
-      console.warn(
-        `Failed to hydrate active chat session ${exactId}:`,
-        error,
-      );
+      console.warn(`Failed to load the shown chat ${sessionId}:`, error);
     });
   }
 
@@ -2036,7 +2079,13 @@ export class ChatStore {
     let nextActiveId = this.activeSessionId;
 
     if (this.activeSessionId === id) {
-      nextActiveId = nextSessions[idx - 1]?.id || nextSessions[0]?.id || null;
+      nextActiveId =
+        this.resolveNextSession?.(id, (sessionId) =>
+          nextSessions.some((session) => session.id === sessionId),
+        ) ??
+        nextSessions[idx - 1]?.id ??
+        nextSessions[0]?.id ??
+        null;
     }
 
     runInAction(() => {
@@ -2145,6 +2194,31 @@ export class ChatStore {
     }
   }
 
+  /**
+   * What this window knows of a question after it was answered here: the answer, or that nothing waited for one. The
+   * backend tells every client the same; this window does not depend on hearing it.
+   */
+  settleQuestion(
+    messageId: string,
+    sessionId: string,
+    decision: ApprovalState,
+  ): void {
+    const session = this.getSessionById(sessionId);
+    const question = session?.messagesById.get(messageId);
+    if (!session || !question || question.metadata?.decision) return;
+    if (hasRowOfItsCall(question, session.messagesById.values())) {
+      this.removeMessage(messageId, session.id);
+      return;
+    }
+    runInAction(() => {
+      session.messagesById.set(messageId, {
+        ...question,
+        metadata: { ...question.metadata, decision },
+      });
+      this.bumpSessionRenderListVersion(session);
+    });
+  }
+
   removeMessage(id: string, sessionId: string) {
     const session = this.sessions.find((s) => s.id === sessionId);
     if (!session) return;
@@ -2243,9 +2317,31 @@ export class ChatStore {
     }
   }
 
+  /** Settles when the next message of a user arrives in the chat, or when `task` is over before. */
+  async untilUserMessage(
+    sessionId: string,
+    task: Promise<unknown>,
+  ): Promise<void> {
+    let listener: (arrivedIn: string) => void = () => {};
+    const arrived = new Promise<void>((resolve) => {
+      listener = (arrivedIn) => {
+        if (arrivedIn === sessionId) resolve();
+      };
+    });
+    this.userMessageListeners.add(listener);
+    try {
+      await Promise.race([arrived, task]);
+    } finally {
+      this.userMessageListeners.delete(listener);
+    }
+  }
+
   handleUiUpdate(update: any): void {
     const sessionId = readChatSessionId(update?.sessionId);
     if (sessionId === undefined) return;
+    if (update.type === "ADD_MESSAGE" && update.message?.role === "user") {
+      this.userMessageListeners.forEach((listener) => listener(sessionId));
+    }
     const session = this.sessions.find(
       (candidate) => candidate.id === sessionId,
     );
@@ -2311,6 +2407,13 @@ export class ChatStore {
             : normalizedMessage;
           session.messagesById.set(messageId, nextMessage);
           if (!existed) {
+            // the row of a call takes the place of the question about it
+            [...session.messagesById.values()]
+              .filter(
+                (entry) =>
+                  entry.type === "ask" && hasRowOfItsCall(entry, [nextMessage]),
+              )
+              .forEach((entry) => this.removeMessage(entry.id, session.id));
             const previousTotal = Math.max(
               session.totalMessageCount || 0,
               session.messageIds.length,
@@ -2613,6 +2716,9 @@ export class ChatStore {
     if (!payload.exists) {
       throw new Error(`Session not found: ${sessionId}`);
     }
+
+    // closed while its messages were on the way: it stays closed
+    if (existing && !this.getSessionById(sessionId)) return;
 
     let hydrationBaselineRevision = payload.uiRevision;
     runInAction(() => {
@@ -3344,8 +3450,18 @@ export class ChatStore {
     }
   }
 
-  async deleteChatSession(sessionId: string): Promise<void> {
-    await this.deleteChatSessions([sessionId]);
+  /** Whether the backend has the chat: one deleted by any window or remote client is gone from it. */
+  async isStoredSession(sessionId: string): Promise<boolean> {
+    const getMetadata = window.gyshell.agent.getSessionMetadata;
+    // Older preload clients cannot say: loading the chat answers then.
+    if (typeof getMetadata !== "function") return true;
+    try {
+      await getMetadata(sessionId);
+      return true;
+    } catch (error) {
+      if (/Session not found/.test(String(error))) return false;
+      throw error;
+    }
   }
 
   async deleteChatSessions(sessionIds: string[]): Promise<void> {
@@ -3369,10 +3485,12 @@ export class ChatStore {
           (session) => !deletedIds.has(session.id),
         );
 
-        if (wasActive) {
-          if (this.sessions.length > 0) {
-            this.activeSessionId = this.sessions[0].id;
-          }
+        if (wasActive && this.sessions.length > 0) {
+          this.activeSessionId =
+            this.resolveNextSession?.(
+              this.activeSessionId,
+              (sessionId) => this.getSessionById(sessionId) !== null,
+            ) ?? this.sessions[0].id;
         }
       });
       ids.forEach((id) => {
@@ -3500,18 +3618,18 @@ export class ChatStore {
   addQueueItem(
     sessionId: string,
     content: string,
-    images?: InputImageAttachment[],
+    images?: UnsentImage[],
   ): QueueItem | null {
-    const trimmed = String(content || "").trim();
+    const text = String(content || "");
     const normalizedImages = Array.isArray(images)
       ? images.filter((item) => {
           const hasAttachmentId = !!String(item?.attachmentId || "").trim();
-          const hasLocalFile = (item as any)?.localFile instanceof File;
+          const hasLocalFile = item?.localFile instanceof File;
           return hasAttachmentId || hasLocalFile;
         })
       : [];
-    if (!trimmed && normalizedImages.length === 0) return null;
-    return this.queue.addItem(sessionId, trimmed, normalizedImages);
+    if (!text.trim() && normalizedImages.length === 0) return null;
+    return this.queue.addItem(sessionId, text, normalizedImages);
   }
 
   removeQueueItem(sessionId: string, itemId: string): void {

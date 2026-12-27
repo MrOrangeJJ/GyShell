@@ -326,6 +326,35 @@ const run = async (): Promise<void> => {
     )
   })
 
+  await runCase('a panel keeps the tab it shows until that tab is gone', async () => {
+    const store = createStore({ terminalIds: ['term-a', 'term-b', 'term-c'], terminalInventoryHydrated: true })
+    store.bootstrap()
+    const panelId = store.getPrimaryPanelId('terminal')!
+    store.setPanelActiveTab(panelId, 'term-b')
+    const appStore = (store as any).appStore
+    // a tab of another kind of panel was chosen meanwhile
+    appStore.activeTerminalId = 'term-c'
+    store.syncPanelBindings()
+    assertEqual(store.getPanelActiveTabId(panelId), 'term-b', 'the choice of the user stays')
+    appStore.terminalTabs = appStore.terminalTabs.filter((tab: { id: string }) => tab.id !== 'term-b')
+    store.syncPanelBindings()
+    assertEqual(store.getPanelActiveTabId(panelId), 'term-c', 'then its neighbor is shown')
+    appStore.activeTerminalId = 'term-a'
+    appStore.terminalTabs = ['term-a', 'term-c', 'term-d'].map((id) => ({ id, title: id }))
+    store.syncPanelBindings()
+    appStore.terminalTabs = appStore.terminalTabs.filter((tab: { id: string }) => tab.id !== 'term-c')
+    store.syncPanelBindings()
+    assertEqual(store.getPanelActiveTabId(panelId), 'term-d', 'the next one, whichever tab was used last')
+
+    store.splitTabToDirection({ kind: 'terminal', tabId: 'term-a', sourcePanelId: panelId }, panelId, 'right')
+    const [firstId, secondId] = store.getPanelIdsByKind('terminal')
+    store.setFocusedPanel(secondId)
+    store.lastUsedTerminalPanelId = null // as after a restart
+    assertEqual(store.terminalPanelIdsByUse[0], secondId, 'the panel the saved layout has in focus was used last')
+    store.noteTerminalPanelUse(firstId)
+    assertEqual(store.terminalPanelIdsByUse[0], firstId, 'until another one is used')
+  })
+
   await runCase('splitPanel keeps newly created empty panel instead of pruning immediately', async () => {
     const store = createStore({
       terminalIds: ['term-a'],

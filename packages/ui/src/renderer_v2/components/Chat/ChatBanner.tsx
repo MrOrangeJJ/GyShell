@@ -3,49 +3,59 @@ import { createPortal } from 'react-dom'
 import { observer } from 'mobx-react-lite'
 import {
   Loader2,
-  CheckCircle2,
-  AlertCircle,
+  Check,
+  CircleHelp,
+  CircleStop,
   Terminal,
-  FileText,
+  FastForward,
+  FilePen,
+  FilePlus,
+  FileX,
+  Ban,
   ChevronRight,
   ChevronDown,
   ShieldAlert,
   AlertTriangle,
+  X,
   XCircle,
-  FastForward,
 } from 'lucide-react'
 import type { ChatMessage } from '../../stores/ChatStore'
-import { extractCommandOutputDisplayText } from '@gyshell/shared'
+import {
+  describeTerminalInput,
+  extractCommandOutputDisplayText,
+  revealHiddenCharacters,
+} from '@gyshell/shared'
+import {
+  commandDurationNote,
+  commandStateLabel,
+  commandStatusNote,
+  describeCommandResult,
+  describesCommand,
+  getCommandPresentation,
+  getExcerptedLineCount,
+  type CommandPresentation,
+  type ToolCallLabels,
+  type ToolCallTone,
+} from './commandPresentation'
 import {
   buildSeamlessStepPresentation,
-  getCommandOutputUiPresentation,
   getSeamlessStepTone,
   isSeamlessGroupRunning,
   sliceFromStartAtUnicodeBoundary,
+  summarizeSeamlessGroup,
   type SeamlessStepDetail,
   type SeamlessStepPresentation,
 } from './seamlessToolPresentation'
+import { formatElapsedTime } from '../Terminal/terminalActivityModel'
+import {
+  ShowInTerminalButton,
+  ToolCard,
+  ToolCardDetails,
+  ToolCardExcerpt,
+  useBannerSelection,
+} from './ToolCard'
+import { TerminalInputText } from './TerminalInputText'
 import './chatBanner.scss'
-
-const useBannerSelection = <T extends HTMLElement>() => {
-  const ref = React.useRef<T | null>(null)
-  const [isSelected, setSelected] = React.useState(false)
-
-  React.useEffect(() => {
-    if (!isSelected) return
-    const handleMouseDown = (event: MouseEvent) => {
-      const target = event.target as Node | null
-      if (!target) return
-      if (!ref.current?.contains(target)) {
-        setSelected(false)
-      }
-    }
-    window.addEventListener('mousedown', handleMouseDown)
-    return () => window.removeEventListener('mousedown', handleMouseDown)
-  }, [isSelected])
-
-  return { ref, isSelected, setSelected }
-}
 
 const useControllableBoolean = (
   controlledValue: boolean | undefined,
@@ -100,33 +110,76 @@ const parseDiff = (diff: string) => {
   return { items, added, removed }
 }
 
+const CommandStateIcon: React.FC<{ presentation: CommandPresentation }> = ({
+  presentation: { state, isRunning, tone },
+}) => {
+  if (isRunning) return <Loader2 size={13} className="spin" />
+  switch (state) {
+    case 'background':
+      return <FastForward size={13} />
+    case 'failed':
+      return <X size={13} strokeWidth={2.6} />
+    case 'blocked':
+    case 'denied':
+    case 'expired':
+    case 'not-run':
+      return <Ban size={13} />
+    case 'stopped':
+      return <CircleStop size={13} />
+    case 'unknown':
+      return <CircleHelp size={13} />
+    default:
+      return tone === 'warning' ? (
+        <AlertTriangle size={13} />
+      ) : (
+        <Check size={13} strokeWidth={2.6} />
+      )
+  }
+}
+
+/** Running commands say for how long once they take a while. */
+const RUNNING_TIME_SHOWN_AFTER_MS = 10_000
+
+const RunningTime: React.FC<{ since: number }> = ({ since }) => {
+  const [now, setNow] = React.useState(() => Date.now())
+  React.useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const elapsed = now - since
+  return elapsed >= RUNNING_TIME_SHOWN_AFTER_MS ? (
+    <> · {formatElapsedTime(elapsed)}</>
+  ) : null
+}
+
+const useDisplayOutput = (msg: ChatMessage): string =>
+  React.useMemo(
+    () => extractCommandOutputDisplayText(msg.metadata?.output || ''),
+    [msg.metadata?.output],
+  )
+
 export const CommandBanner = observer(({
   msg,
+  labels,
   expanded: expandedProp,
   onExpandedChange,
   isSkipping: isSkippingProp,
   onSkippingChange,
 }: {
   msg: ChatMessage
+  labels: ToolCallLabels
   expanded?: boolean
   onExpandedChange?: (nextValue: boolean) => void
   isSkipping?: boolean
   onSkippingChange?: (nextValue: boolean) => void
 }) => {
-  const commandOutputPresentation = getCommandOutputUiPresentation(msg)
-  const displayOutput = extractCommandOutputDisplayText(
-    msg.metadata?.output || '',
-  )
-  const isDone =
-    commandOutputPresentation?.isDone ?? msg.metadata?.exitCode !== undefined
-  const isError =
-    commandOutputPresentation?.tone === 'error' ||
-    (!commandOutputPresentation && msg.metadata?.exitCode !== 0 && isDone)
-  const isWarning = commandOutputPresentation?.tone === 'warning'
-  const isNowait = msg.metadata?.isNowait || false
-  const [expanded, setExpanded] = useControllableBoolean(
+  const presentation = getCommandPresentation(msg)
+  const isWaited = presentation.state === 'running'
+  const output = useDisplayOutput(msg)
+  const intent = msg.metadata?.intent?.trim()
+  const [open, setOpen] = useControllableBoolean(
     expandedProp,
-    true,
+    false,
     onExpandedChange,
   )
   const [isSkipping, setIsSkipping] = useControllableBoolean(
@@ -134,17 +187,14 @@ export const CommandBanner = observer(({
     false,
     onSkippingChange,
   )
-  const { ref, isSelected, setSelected } = useBannerSelection<HTMLDivElement>()
 
   React.useEffect(() => {
-    if (isSkipping && (isDone || isNowait)) {
-      setIsSkipping(false)
-    }
-  }, [isDone, isNowait, isSkipping, setIsSkipping])
+    if (isSkipping && !isWaited) setIsSkipping(false)
+  }, [isSkipping, isWaited, setIsSkipping])
 
   const handleSkipWait = async (e: React.MouseEvent) => {
     e.stopPropagation()
-    if (isSkipping || isDone) return
+    if (isSkipping || !isWaited) return
     setIsSkipping(true)
     const feedbackId = msg.backendMessageId || msg.id
     try {
@@ -155,227 +205,219 @@ export const CommandBanner = observer(({
     }
   }
 
+  const status = commandStatusNote(presentation, labels)
+  const duration = commandDurationNote(msg)
   return (
-    <div
-      ref={ref}
-      className={`message-banner command ${isNowait ? 'nowait' : ''} ${isError ? 'error' : ''} ${isWarning ? 'warning' : ''} ${isSelected ? 'is-scroll-active' : ''}`}
-      onClick={() => setSelected(true)}
-    >
-      <div
-        className="banner-header"
-        onClick={() => {
-          setSelected(true)
-          setExpanded(!expanded)
-        }}
-      >
-        <div className="banner-icon">
-          {isDone ? (
-            isError ? (
-              <AlertCircle size={14} />
-            ) : isWarning ? (
-              <AlertTriangle size={14} />
-            ) : (
-              <CheckCircle2 size={14} />
-            )
-          ) : (
-            <Loader2 size={14} className={isNowait ? '' : 'spin'} />
-          )}
-        </div>
-        <div className="banner-title">
-          <span className="banner-type">{isNowait ? 'RUN ASYNC' : 'RUN'}</span>
-          <span className="banner-target">{msg.metadata?.tabName ? `on ${msg.metadata.tabName}` : ''}</span>
-          {commandOutputPresentation ? (
-            <span
-              className="command-output-status-chips"
-              aria-label={commandOutputPresentation.meta}
-            >
-              <span
-                className={`command-output-status-chip execution ${commandOutputPresentation.executionTone}`}
-              >
-                {commandOutputPresentation.executionLabel}
-              </span>
-              <span
-                className={`command-output-status-chip capture ${commandOutputPresentation.captureTone}`}
-                title={commandOutputPresentation.captureLabel}
-              >
-                {commandOutputPresentation.captureLabel}
-              </span>
-              <span className="command-output-status-chip presentation">
-                {commandOutputPresentation.presentationLabel}
-              </span>
-            </span>
-          ) : null}
-        </div>
-        <div className="banner-actions">
-          {!isDone && !isNowait && (
-            <button 
-              className={`banner-action-btn skip-wait ${isSkipping ? 'loading' : ''}`}
+    <ToolCard
+      kind="command"
+      tone={presentation.tone}
+      icon={<CommandStateIcon presentation={presentation} />}
+      title={
+        intent ? (
+          <span className="tool-card-intent">{intent}</span>
+        ) : (
+          <code>$ {msg.content}</code>
+        )
+      }
+      label={`${intent || msg.content} (${status || commandStateLabel(presentation, labels)})`}
+      note={
+        status || duration ? (
+          <>
+            {status ? <strong>{status}</strong> : null}
+            {presentation.isRunning ? <RunningTime since={msg.timestamp} /> : null}
+            {status && duration ? ' · ' : ''}
+            {duration}
+          </>
+        ) : null
+      }
+      actions={
+        <>
+          {isWaited ? (
+            <button
+              type="button"
+              className="tool-card-action"
               onClick={handleSkipWait}
-              title="Skip waiting and run in background"
+              title={labels.skipWaitHint}
+              aria-label={labels.skipWait}
               disabled={isSkipping}
             >
-              <FastForward size={14} />
-              <span>Skip Wait</span>
+              <FastForward size={12} aria-hidden="true" />
+              <span>{labels.skipWait}</span>
             </button>
-          )}
-        </div>
-        <div className="banner-chevron">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        </div>
-      </div>
-      {expanded && (
-        <div className="banner-content">
-          <div className="cmd-line">$ {msg.content}</div>
-          {displayOutput ? (
-            <pre className="cmd-output">{displayOutput}</pre>
           ) : null}
-        </div>
+          <ShowInTerminalButton message={msg} labels={labels} />
+        </>
+      }
+      open={open}
+      onOpenChange={setOpen}
+      labels={labels}
+    >
+      {open ? (
+        <ToolCardDetails
+          prompt="$ "
+          input={msg.content}
+          inputCopyLabel={labels.copyCommand}
+          result={describeCommandResult(msg, labels)}
+          output={output}
+          labels={labels}
+        />
+      ) : (
+        <ToolCardExcerpt
+          prompt="$ "
+          input={intent ? msg.content : ''}
+          output={output}
+          totalLineCount={getExcerptedLineCount(msg)}
+          labels={labels}
+        />
       )}
-    </div>
+    </ToolCard>
   )
 })
 
 export const ToolCallBanner = observer(({
   msg,
+  labels,
   expanded: expandedProp,
   onExpandedChange,
 }: {
   msg: ChatMessage
+  labels: ToolCallLabels
   expanded?: boolean
   onExpandedChange?: (nextValue: boolean) => void
 }) => {
-  const [expanded, setExpanded] = useControllableBoolean(
-    expandedProp,
-    true,
-    onExpandedChange,
-  )
-  const toolName = msg.metadata?.toolName || 'Tool Call'
-  const commandOutputPresentation = getCommandOutputUiPresentation(msg)
-  const displayOutput = extractCommandOutputDisplayText(
-    msg.metadata?.output || '',
-  )
-  const { ref, isSelected, setSelected } = useBannerSelection<HTMLDivElement>()
-  return (
-    <div
-      ref={ref}
-      className={`message-banner command ${isSelected ? 'is-scroll-active' : ''}`}
-      onClick={() => setSelected(true)}
-    >
-      <div
-        className="banner-header"
-        onClick={() => {
-          setSelected(true)
-          setExpanded(!expanded)
-        }}
-      >
-        <div className="banner-icon">
-          <Terminal size={14} />
-        </div>
-        <div className="banner-title">
-          <span className="banner-type">Tool Call</span>
-          <span className="banner-target">{toolName}</span>
-          {commandOutputPresentation ? (
-            <span
-              className="command-output-status-chips"
-              aria-label={commandOutputPresentation.meta}
-            >
-              <span
-                className={`command-output-status-chip execution ${commandOutputPresentation.executionTone}`}
-              >
-                {commandOutputPresentation.executionLabel}
-              </span>
-              <span
-                className={`command-output-status-chip capture ${commandOutputPresentation.captureTone}`}
-                title={commandOutputPresentation.captureLabel}
-              >
-                {commandOutputPresentation.captureLabel}
-              </span>
-              <span className="command-output-status-chip presentation">
-                {commandOutputPresentation.presentationLabel}
-              </span>
-            </span>
-          ) : null}
-        </div>
-        <div className="banner-chevron">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        </div>
-      </div>
-      {expanded && (
-        <div className="banner-content">
-          <div className="cmd-line">$ {msg.content}</div>
-          {displayOutput ? <pre className="cmd-output">{displayOutput}</pre> : null}
-        </div>
-      )}
-    </div>
-  )
-})
-
-export const FileEditBanner = observer(({
-  msg,
-  expanded: expandedProp,
-  onExpandedChange,
-}: {
-  msg: ChatMessage
-  expanded?: boolean
-  onExpandedChange?: (nextValue: boolean) => void
-}) => {
-  const [expanded, setExpanded] = useControllableBoolean(
+  const [open, setOpen] = useControllableBoolean(
     expandedProp,
     false,
     onExpandedChange,
   )
-  const { ref, isSelected, setSelected } = useBannerSelection<HTMLDivElement>()
-  const diff = msg.metadata?.diff || ''
-  const { items, added, removed } = parseDiff(diff)
-  const action = msg.metadata?.action || 'edited'
-  const actionLabel =
-    action === 'created' ? 'CREATE' : action === 'error' ? 'ERROR' : 'EDIT'
-  const target = msg.metadata?.filePath || ''
-
+  const toolName = msg.metadata?.toolName || labels.toolCall
+  const output = useDisplayOutput(msg)
+  const tone = getSeamlessStepTone(msg)
+  const readsCommand = describesCommand(msg)
+  const status = readsCommand
+    ? commandStatusNote(getCommandPresentation(msg), labels)
+    : tone === 'error'
+      ? labels.states.failed
+      : ''
   return (
-    <div
-      ref={ref}
-      className={`message-banner file-edit ${action === 'error' ? 'error' : ''} ${isSelected ? 'is-scroll-active' : ''}`}
-      onClick={() => setSelected(true)}
+    <ToolCard
+      kind="tool-call"
+      tone={tone}
+      icon={<ToolIcon tone={tone} />}
+      title={<code>{toolName}</code>}
+      label={status ? `${toolName} (${status})` : toolName}
+      note={status ? <strong>{status}</strong> : null}
+      actions={
+        readsCommand ? <ShowInTerminalButton message={msg} labels={labels} /> : null
+      }
+      open={open}
+      onOpenChange={setOpen}
+      labels={labels}
     >
-      <div
-        className="banner-header"
-        onClick={() => {
-          setSelected(true)
-          setExpanded(!expanded)
-        }}
-      >
-        <div className="banner-icon">
-          <FileText size={14} />
-        </div>
-        <div className="banner-title">
-          <span className="banner-type">{actionLabel}</span>
-          <span className="banner-target">{target}</span>
-        </div>
-        <div className="banner-info diff-summary">
-          <span className="diff-count add">+{added}</span>
-          <span className="diff-count del">-{removed}</span>
-        </div>
-        <div className="banner-chevron">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        </div>
-      </div>
-      {expanded && (
-        <div className="banner-content">
-          {diff ? (
-            <div className="diff-view">
-              {items.map((item, idx) => (
-                <div key={`${idx}-${item.kind}`} className={`diff-line ${item.kind}`}>
-                  {item.text}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="diff-empty">{msg.metadata?.output || msg.content || ''}</div>
-          )}
-        </div>
+      {open ? (
+        <ToolCardDetails
+          input={msg.content}
+          inputCopyLabel={labels.copyInput}
+          result={readsCommand ? describeCommandResult(msg, labels) : undefined}
+          output={output}
+          labels={labels}
+        />
+      ) : (
+        <ToolCardExcerpt
+          input={msg.content}
+          output={output}
+          totalLineCount={getExcerptedLineCount(msg)}
+          labels={labels}
+        />
       )}
-    </div>
+    </ToolCard>
+  )
+})
+
+const ToolIcon: React.FC<{ tone: ToolCallTone }> = ({ tone }) =>
+  tone === 'error' ? (
+    <X size={13} strokeWidth={2.6} />
+  ) : tone === 'warning' ? (
+    <AlertTriangle size={13} />
+  ) : (
+    <Terminal size={13} />
+  )
+
+const FILE_ACTION_ICONS = { created: FilePlus, edited: FilePen, error: FileX }
+
+export const FileEditBanner = observer(({
+  msg,
+  labels,
+  expanded: expandedProp,
+  onExpandedChange,
+}: {
+  msg: ChatMessage
+  labels: ToolCallLabels
+  expanded?: boolean
+  onExpandedChange?: (nextValue: boolean) => void
+}) => {
+  const [open, setOpen] = useControllableBoolean(
+    expandedProp,
+    false,
+    onExpandedChange,
+  )
+  const diff = msg.metadata?.diff || ''
+  const { items, added, removed } = React.useMemo(() => parseDiff(diff), [diff])
+  const action = msg.metadata?.action || 'edited'
+  const path = msg.metadata?.filePath || ''
+  const message = msg.metadata?.output || msg.content || ''
+  // the name stays readable however long the path is: only the folder is cut
+  const nameStart = path.replace(/[\\/]+$/, '').search(/[^\\/]*$/)
+  const Icon = FILE_ACTION_ICONS[action]
+  const actionLabel = labels.fileActions[action]
+  return (
+    <ToolCard
+      kind="file-edit"
+      tone={action === 'error' ? 'error' : 'neutral'}
+      icon={<Icon size={13} />}
+      title={
+        <>
+          <span className="tool-card-verb">{actionLabel}</span>
+          <span className="tool-card-path">
+            <span>{path.slice(0, nameStart)}</span>
+            <span>{path.slice(nameStart) || labels.unknownFile}</span>
+          </span>
+        </>
+      }
+      label={`${actionLabel} ${path}`}
+      note={
+        diff ? (
+          <>
+            <span className="diff-count add">+{added}</span>{' '}
+            <span className="diff-count del">−{removed}</span>
+          </>
+        ) : null
+      }
+      open={open}
+      onOpenChange={setOpen}
+      labels={labels}
+    >
+      {open ? (
+        diff ? (
+          <div className="tool-card-output diff-view">
+            {items.map((item, idx) => (
+              <div key={`${idx}-${item.kind}`} className={`diff-line ${item.kind}`}>
+                {item.text}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <ToolCardDetails
+            input=""
+            inputCopyLabel={labels.copyInput}
+            output={message}
+            labels={labels}
+          />
+        )
+      ) : action === 'error' ? (
+        <ToolCardExcerpt input="" output={message} labels={labels} />
+      ) : null}
+    </ToolCard>
   )
 })
 
@@ -454,9 +496,11 @@ export const SubToolBanner = observer(({
       onClick={() => setSelected(true)}
       title={fullTitle.length > 30 ? fullTitle : undefined}
     >
-      <div
+      <button
+        type="button"
         className="banner-header subtool-header"
         onClick={handleHeaderClick}
+        aria-expanded={disableExpand ? undefined : expanded}
       >
         <div className="banner-title subtool-title">
           <span className="banner-type" data-sweep-text={shouldSweepTitle ? title : undefined}>
@@ -469,7 +513,7 @@ export const SubToolBanner = observer(({
             {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           </div>
         ) : null}
-      </div>
+      </button>
       {!hideContent && expanded && (
         <div className="banner-content subtool-content">
           <pre className="cmd-output">{msg.metadata?.output || ''}</pre>
@@ -514,83 +558,176 @@ export const CompactionBanner = observer(({ msg }: { msg: ChatMessage }) => {
   )
 })
 
+/** Whether the element has more text than it shows. */
+const useIsCut = <T extends HTMLElement>(text: string) => {
+  const ref = React.useRef<T | null>(null)
+  const [isCut, setIsCut] = React.useState(false)
+  React.useLayoutEffect(() => {
+    const element = ref.current
+    if (!element) return
+    const measure = () => setIsCut(element.scrollHeight > element.clientHeight + 1)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [text])
+  return { ref, isCut }
+}
+
+/**
+ * A command waiting for the user's decision. What will run is always shown in full before it can be allowed: the
+ * intent below it is the model's own claim, named as such, and never takes the command's place.
+ */
 export const AskBanner = observer(
   ({
     msg,
+    labels,
     expanded: expandedProp,
     onExpandedChange,
     onDecision,
-    labels
+    onRequestFullMessage,
+    decisionLabels,
   }: {
     msg: ChatMessage
+    labels: ToolCallLabels
     expanded?: boolean
     onExpandedChange?: (nextValue: boolean) => void
-    onDecision: (messageId: string, decision: 'allow' | 'deny') => void
-    labels: { allow: string; deny: string; allowed: string; denied: string }
+    onDecision: (messageId: string, decision: 'allow' | 'deny') => Promise<void>
+    onRequestFullMessage: () => Promise<readonly unknown[]>
+    decisionLabels: { allow: string; deny: string; allowed: string; denied: string }
   }) => {
-    const [expanded, setExpanded] = useControllableBoolean(
+    const { decision, tabName, toolName, intent } = msg.metadata || {}
+    const isInput = toolName === 'write_stdin'
+    const command = isInput
+      ? describeTerminalInput(msg.content)
+      : revealHiddenCharacters(msg.content)
+    // a very long command arrives cut (its middle is missing) and is loaded whole here
+    const isIncomplete = msg.deferredPayload?.fields.includes('content') === true
+    const [loadFailed, setLoadFailed] = React.useState(false)
+    const [isAnswering, setIsAnswering] = React.useState(false)
+    const { ref: commandRef, isCut } = useIsCut<HTMLPreElement>(command)
+    const [open, setOpen] = useControllableBoolean(
       expandedProp,
-      true,
+      false,
       onExpandedChange,
     )
-    const decision = msg.metadata?.decision
-    const toolName = msg.metadata?.toolName || 'Command'
-    const { ref, isSelected, setSelected } = useBannerSelection<HTMLDivElement>()
+
+    const loadWhole = async () => {
+      setLoadFailed(false)
+      try {
+        const loaded = await onRequestFullMessage()
+        // nothing came, and nothing says why
+        if (loaded.length === 0) setLoadFailed(true)
+      } catch (error) {
+        console.warn('Failed to load the whole command:', error)
+        setLoadFailed(true)
+      }
+    }
+    const answer = async (decision: 'allow' | 'deny') => {
+      setIsAnswering(true)
+      await onDecision(msg.id, decision)
+      setIsAnswering(false)
+    }
+
+    React.useEffect(() => {
+      if (isIncomplete && !decision) void loadWhole()
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- once per message, not per render of its parent
+    }, [isIncomplete, msg.id])
+
+    if (decision) {
+      const status = {
+        allow: decisionLabels.allowed,
+        deny: decisionLabels.denied,
+        unanswered: labels.approval.unanswered,
+      }[decision]
+      return (
+        <ToolCard
+          kind="ask"
+          tone={decision === 'allow' ? 'neutral' : decision === 'deny' ? 'error' : 'warning'}
+          icon={
+            decision === 'allow' ? <Check size={13} strokeWidth={2.6} /> : <Ban size={13} />
+          }
+          title={
+            <code>
+              {isInput ? <TerminalInputText input={msg.content} labels={labels} /> : command}
+            </code>
+          }
+          label={`${status}: ${command}`}
+          note={<strong>{status}</strong>}
+          open={open}
+          onOpenChange={setOpen}
+          labels={labels}
+        >
+          {open ? (
+            <ToolCardDetails
+              input={command}
+              inputCopyLabel={labels.copyCommand}
+              output=""
+              labels={labels}
+            />
+          ) : null}
+        </ToolCard>
+      )
+    }
 
     return (
-      <div
-        ref={ref}
-        className={`message-banner ask ${isSelected ? 'is-scroll-active' : ''}`}
-        onClick={() => setSelected(true)}
-      >
-        <div
-          className="banner-header"
-          onClick={() => {
-            setSelected(true)
-            setExpanded(!expanded)
-          }}
-        >
-          <div className="banner-icon">
-            <ShieldAlert size={14} />
-          </div>
-          <div className="banner-title">
-            <span className="banner-type">ASK</span>
-            <span className="banner-target">{toolName}</span>
-          </div>
-          <div className="banner-chevron">
-            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          </div>
+      <div className="approval-card" role="group" aria-label={labels.approval.title}>
+        <div className="approval-card-header">
+          <ShieldAlert size={14} aria-hidden="true" />
+          <span>
+            {isInput ? labels.approval.inputTitle : labels.approval.title}
+          </span>
+          {tabName ? (
+            <span className="tool-card-tab" title={tabName}>
+              {tabName}
+            </span>
+          ) : null}
         </div>
-        {expanded && (
-          <div className="banner-content">
-            <div className="cmd-line">$ {msg.content}</div>
-            <div className="ask-actions">
-              <button
-                className="btn-secondary"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDecision(msg.id, 'deny');
-                }}
-                disabled={!!decision}
-              >
-                {labels.deny}
+        <pre
+          ref={commandRef}
+          className="approval-card-command"
+          tabIndex={0}
+          role="region"
+          aria-label={isInput ? labels.details.input : labels.details.command}
+        >
+          {isInput ? <TerminalInputText input={msg.content} labels={labels} /> : command}
+        </pre>
+        {isIncomplete || isCut ? (
+          <div className="approval-card-hint" role="status">
+            {!isIncomplete
+              ? labels.approval.length(command.length, command.split('\n').length)
+              : loadFailed
+                ? labels.approval.loadFailed
+                : labels.approval.loading}
+            {isIncomplete && loadFailed ? (
+              <button type="button" onClick={() => void loadWhole()}>
+                {labels.approval.retry}
               </button>
-              <button
-                className="btn-primary"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDecision(msg.id, 'allow');
-                }}
-                disabled={!!decision}
-              >
-                {labels.allow}
-              </button>
-              {decision ? (
-                <span className="ask-status">{decision === 'allow' ? labels.allowed : labels.denied}</span>
-              ) : null}
-            </div>
+            ) : null}
           </div>
-        )}
+        ) : null}
+        {intent ? (
+          <div className="approval-card-intent">
+            {labels.approval.intent} <bdi>{revealHiddenCharacters(intent)}</bdi>
+          </div>
+        ) : null}
+        <div className="approval-card-actions">
+          <button
+            type="button"
+            onClick={() => void answer('deny')}
+            disabled={isAnswering}
+          >
+            {decisionLabels.deny}
+          </button>
+          <button
+            type="button"
+            className="is-allow"
+            onClick={() => void answer('allow')}
+            disabled={isIncomplete || isAnswering}
+          >
+            {decisionLabels.allow}
+          </button>
+        </div>
       </div>
     )
   }
@@ -669,7 +806,7 @@ export const AlertBanner = observer(({
 // ─── Seamless mode components ────────────────────────────────────────────────
 
 const getSeamlessStateMark = (
-  tone: SeamlessStepPresentation['tone'] | undefined,
+  tone: ToolCallTone,
   isStreaming: boolean,
 ): string => {
   if (isStreaming) return '…'
@@ -737,16 +874,20 @@ const clearExpandedDetailScope = (
 const SeamlessStepDetails = ({
   scopeId,
   details,
+  result,
+  labels,
   expandedDetailIds,
   onToggleDetail,
 }: {
   scopeId: string
   details: readonly SeamlessStepDetail[]
+  result: string | undefined
+  labels: ToolCallLabels
   expandedDetailIds: ReadonlySet<string>
   onToggleDetail: (detailId: string) => void
 }) => {
   const contentIdPrefix = React.useId()
-  if (details.length === 0) return null
+  if (details.length === 0 && !result) return null
 
   return (
     <div className="stg-detail-list">
@@ -754,6 +895,7 @@ const SeamlessStepDetails = ({
         const detailId = `${scopeId}:${detail.key}`
         const isExpanded = expandedDetailIds.has(detailId)
         const contentId = `${contentIdPrefix}-${index}`
+        const label = labels.details[detail.label]
         return (
           <div key={detail.key} className="stg-detail">
             <button
@@ -762,17 +904,17 @@ const SeamlessStepDetails = ({
               onClick={() => onToggleDetail(detailId)}
               aria-expanded={isExpanded}
               aria-controls={contentId}
-              title={detail.label}
+              title={label}
             >
               <span className="stg-tree-mark" aria-hidden="true">
-                {index === details.length - 1 ? '└' : '├'}
+                {index === details.length - 1 && !result ? '└' : '├'}
               </span>
-              <span className="stg-detail-label">{detail.label}</span>
+              <span className="stg-detail-label">{label}</span>
               <span className="stg-detail-preview">
                 {getCompactDetailPreview(detail.content)}
               </span>
               {detail.truncated ? (
-                <span className="stg-detail-preview-label">preview</span>
+                <span className="stg-detail-preview-label">{labels.preview}</span>
               ) : null}
               <span className="stg-disclosure" aria-hidden="true">
                 {isExpanded ? '▾' : '▸'}
@@ -786,26 +928,39 @@ const SeamlessStepDetails = ({
           </div>
         )
       })}
+      {result ? (
+        <div className="stg-detail stg-detail-result">
+          <span className="stg-tree-mark" aria-hidden="true">
+            └
+          </span>
+          <span className="stg-detail-label">{labels.details.result}</span>
+          <span>{result}</span>
+        </div>
+      ) : null}
     </div>
   )
 }
 
-const getSeamlessStepState = (
+/** What a step says besides its title; a command's own state is part of its presentation. */
+const getSeamlessStepNote = (
   message: ChatMessage,
-  presentation: SeamlessStepPresentation,
-): string | undefined => {
-  if (message.metadata?.commandOutput) {
-    return undefined
-  }
-  if (message.streaming) return 'running'
-  if (presentation.tone === 'error' && !presentation.meta) return 'error'
-  if (presentation.tone === 'warning') return 'warning'
-  return undefined
+  { meta, tone }: SeamlessStepPresentation,
+  labels: ToolCallLabels,
+): string => {
+  if (describesCommand(message)) return meta || ''
+  const state = message.streaming
+    ? labels.states.running
+    : tone === 'error' && !meta
+      ? labels.states.failed
+      : tone === 'warning'
+        ? labels.warning
+        : ''
+  return [meta, state].filter(Boolean).join(' · ')
 }
 
 const SeamlessStepRow = ({
   message,
-  presentation,
+  labels,
   isLast,
   expanded,
   expandedDetailIds,
@@ -815,7 +970,7 @@ const SeamlessStepRow = ({
   onHeightChange,
 }: {
   message: ChatMessage
-  presentation: SeamlessStepPresentation
+  labels: ToolCallLabels
   isLast: boolean
   expanded: boolean
   expandedDetailIds: ReadonlySet<string>
@@ -825,10 +980,11 @@ const SeamlessStepRow = ({
   onHeightChange?: (height: number) => void
 }) => {
   const rowRef = React.useRef<HTMLDivElement | null>(null)
-  const hasDetails = presentation.details.length > 0
+  const presentation = buildSeamlessStepPresentation(message, labels)
+  const hasDetails =
+    presentation.details.length > 0 || presentation.result !== undefined
   const detailsId = React.useId()
-  const state = getSeamlessStepState(message, presentation)
-  const stepInfo = [presentation.meta, state].filter(Boolean).join(' · ')
+  const stepInfo = getSeamlessStepNote(message, presentation, labels)
 
   React.useLayoutEffect(() => {
     const element = rowRef.current
@@ -842,36 +998,41 @@ const SeamlessStepRow = ({
   }, [message.id, onHeightChange])
 
   return (
-    <div ref={rowRef} className="stg-step" style={style}>
-      <button
-        type="button"
-        className="stg-step-toggle"
-        onClick={onToggleStep}
-        aria-expanded={hasDetails ? expanded : undefined}
-        aria-controls={hasDetails ? detailsId : undefined}
-        disabled={!hasDetails}
-        title={presentation.fullSummary}
-      >
-        <span className="stg-tree-mark" aria-hidden="true">
-          {isLast ? '└' : '├'}
-        </span>
-        <span className="stg-step-text">{presentation.summary}</span>
-        {stepInfo ? (
-          <span className="stg-step-info" title={stepInfo}>
-            {stepInfo}
+    <div ref={rowRef} className={`stg-step is-${presentation.tone}`} style={style}>
+      <div className="stg-line">
+        <button
+          type="button"
+          className="stg-step-toggle"
+          onClick={onToggleStep}
+          aria-expanded={hasDetails ? expanded : undefined}
+          aria-controls={hasDetails ? detailsId : undefined}
+          disabled={!hasDetails}
+          title={presentation.fullSummary}
+        >
+          <span className="stg-tree-mark" aria-hidden="true">
+            {isLast ? '└' : '├'}
           </span>
-        ) : null}
-        {hasDetails ? (
-          <span className="stg-disclosure" aria-hidden="true">
-            {expanded ? '▾' : '▸'}
-          </span>
-        ) : null}
-      </button>
+          <span className="stg-step-text">{presentation.summary}</span>
+          {stepInfo ? (
+            <span className="stg-step-info" title={stepInfo}>
+              {stepInfo}
+            </span>
+          ) : null}
+          {hasDetails ? (
+            <span className="stg-disclosure" aria-hidden="true">
+              {expanded ? '▾' : '▸'}
+            </span>
+          ) : null}
+        </button>
+        <ShowInTerminalButton message={message} labels={labels} iconOnly />
+      </div>
       {hasDetails && expanded ? (
         <div id={detailsId} className="stg-step-details">
           <SeamlessStepDetails
             scopeId={message.id}
             details={presentation.details}
+            result={presentation.result}
+            labels={labels}
             expandedDetailIds={expandedDetailIds}
             onToggleDetail={onToggleDetail}
           />
@@ -887,6 +1048,7 @@ const SEAMLESS_VIRTUAL_OVERSCAN_PX = 500
 
 interface SeamlessStepListProps {
   messages: ChatMessage[]
+  labels: ToolCallLabels
   expandedStepIds: ReadonlySet<string>
   expandedDetailIds: ReadonlySet<string>
   onToggleStep: (message: ChatMessage, expanded: boolean) => void
@@ -896,6 +1058,7 @@ interface SeamlessStepListProps {
 
 const SeamlessVirtualStepList = ({
   messages,
+  labels,
   expandedStepIds,
   expandedDetailIds,
   onToggleStep,
@@ -1029,13 +1192,12 @@ const SeamlessVirtualStepList = ({
             (field) => field === 'content' || field === 'diff',
           )
         if (hasDeferredSummary) return null
-        const presentation = buildSeamlessStepPresentation(message)
         const stepExpanded = expandedStepIds.has(message.id)
         return (
           <SeamlessStepRow
             key={message.id}
             message={message}
-            presentation={presentation}
+            labels={labels}
             isLast={index === messages.length - 1}
             expanded={stepExpanded}
             expandedDetailIds={expandedDetailIds}
@@ -1065,6 +1227,7 @@ const SeamlessVirtualStepList = ({
 export const SeamlessToolGroupBanner = observer(
   ({
     messages,
+    labels,
     expanded: expandedProp,
     onExpandedChange,
     expandedStepIds: expandedStepIdsProp,
@@ -1074,6 +1237,7 @@ export const SeamlessToolGroupBanner = observer(
     onRequestFullMessages,
   }: {
     messages: ChatMessage[]
+    labels: ToolCallLabels
     expanded?: boolean
     onExpandedChange?: (nextValue: boolean) => void
     expandedStepIds?: readonly string[]
@@ -1100,27 +1264,34 @@ export const SeamlessToolGroupBanner = observer(
     const stepCount = messages.length
     const lastMessage = messages[messages.length - 1]
     const lastStep = lastMessage
-      ? buildSeamlessStepPresentation(lastMessage)
+      ? buildSeamlessStepPresentation(lastMessage, labels)
       : undefined
-    const headerTone = React.useMemo(() => {
-      let tone: SeamlessStepPresentation['tone'] = 'neutral'
-      for (const message of messages) {
-        const nextTone = getSeamlessStepTone(message)
-        if (nextTone === 'error') return 'error'
-        if (nextTone === 'warning') tone = 'warning'
-      }
-      return tone
-    }, [messages])
-    const headerText = lastStep?.summary || 'Working…'
-    const headerInfo = stepCount > 1 ? `${stepCount} steps` : lastStep?.meta
+    const { tone: headerTone, failedCount } = React.useMemo(
+      () => summarizeSeamlessGroup(messages),
+      [messages],
+    )
+    const headerText = lastStep?.summary || labels.working
+    // the title is the last step's: what went wrong in an earlier one is said next to it
+    const headerInfo = stepCount > 1 ? labels.steps(stepCount) : ''
+    const headerIssue =
+      stepCount > 1
+        ? failedCount > 0
+          ? labels.failedSteps(failedCount)
+          : ''
+        : lastMessage && lastStep
+          ? getSeamlessStepNote(lastMessage, lastStep, labels)
+          : ''
     const headerStateText = isStreaming
-      ? 'Running'
+      ? labels.states.running
       : headerTone === 'error'
-        ? 'Failed'
+        ? labels.states.failed
         : headerTone === 'warning'
-          ? 'Warning'
-          : 'Completed'
-    const canExpand = stepCount > 1 || (lastStep?.details.length || 0) > 0
+          ? labels.warning
+          : labels.completed
+    const canExpand =
+      stepCount > 1 ||
+      (lastStep?.details.length || 0) > 0 ||
+      lastStep?.result !== undefined
     const isExpanded = canExpand && expanded
     const detailsId = React.useId()
 
@@ -1180,33 +1351,41 @@ export const SeamlessToolGroupBanner = observer(
       <div
         className={`seamless-tool-group is-${headerTone}${isStreaming ? ' is-streaming' : ' is-done'}${stepCount === 1 ? ' is-single' : ''}${isExpanded ? ' is-expanded' : ''}`}
       >
-        <button
-          type="button"
-          className="stg-header"
-          onClick={() => {
-            void handleGroupToggle()
-          }}
-          aria-expanded={canExpand ? isExpanded : undefined}
-          aria-controls={canExpand ? detailsId : undefined}
-          aria-label={[headerStateText, headerText, headerInfo]
-            .filter(Boolean)
-            .join(' · ')}
-          disabled={!canExpand}
-          title={lastStep?.fullSummary || headerText}
-        >
-          <span className="stg-state-mark" aria-hidden="true">
-            {getSeamlessStateMark(headerTone, isStreaming)}
-          </span>
-          <span className="stg-title">
-            <span>{headerText}</span>
-          </span>
-          {headerInfo ? <span className="stg-meta">{headerInfo}</span> : null}
-          {canExpand ? (
-            <span className="stg-disclosure" aria-hidden="true">
-              {isExpanded ? '▾' : '▸'}
+        <div className="stg-line">
+          <button
+            type="button"
+            className="stg-header"
+            onClick={() => {
+              void handleGroupToggle()
+            }}
+            aria-expanded={canExpand ? isExpanded : undefined}
+            aria-controls={canExpand ? detailsId : undefined}
+            aria-label={[headerStateText, headerText, headerInfo, headerIssue]
+              .filter(Boolean)
+              .join(' · ')}
+            disabled={!canExpand}
+            title={lastStep?.fullSummary || headerText}
+          >
+            <span className="stg-state-mark" aria-hidden="true">
+              {getSeamlessStateMark(headerTone, isStreaming)}
             </span>
+            <span className="stg-title">
+              <span>{headerText}</span>
+            </span>
+            {headerInfo ? <span className="stg-meta">{headerInfo}</span> : null}
+            {headerIssue ? (
+              <span className="stg-meta is-issue">{headerIssue}</span>
+            ) : null}
+            {canExpand ? (
+              <span className="stg-disclosure" aria-hidden="true">
+                {isExpanded ? '▾' : '▸'}
+              </span>
+            ) : null}
+          </button>
+          {lastMessage ? (
+            <ShowInTerminalButton message={lastMessage} labels={labels} iconOnly />
           ) : null}
-        </button>
+        </div>
         {isExpanded && (
           <div
             id={detailsId}
@@ -1216,6 +1395,8 @@ export const SeamlessToolGroupBanner = observer(
               <SeamlessStepDetails
                 scopeId={messages[0]?.id || 'single'}
                 details={lastStep?.details || []}
+                result={lastStep?.result}
+                labels={labels}
                 expandedDetailIds={expandedDetailIds}
                 onToggleDetail={(detailId) =>
                   toggleExpandedKey(setExpandedDetailIds, detailId)
@@ -1224,6 +1405,7 @@ export const SeamlessToolGroupBanner = observer(
             ) : messages.length > SEAMLESS_VIRTUAL_STEP_THRESHOLD ? (
               <SeamlessVirtualStepList
                 messages={messages}
+                labels={labels}
                 expandedStepIds={expandedStepIds}
                 expandedDetailIds={expandedDetailIds}
                 onToggleStep={(message, stepExpanded) => {
@@ -1236,13 +1418,12 @@ export const SeamlessToolGroupBanner = observer(
               />
             ) : (
               messages.map((message, index) => {
-                const presentation = buildSeamlessStepPresentation(message)
                 const stepExpanded = expandedStepIds.has(message.id)
                 return (
                   <SeamlessStepRow
                     key={message.id}
                     message={message}
-                    presentation={presentation}
+                    labels={labels}
                     isLast={index === messages.length - 1}
                     expanded={stepExpanded}
                     expandedDetailIds={expandedDetailIds}
@@ -1265,7 +1446,9 @@ export const SeamlessToolGroupBanner = observer(
 
 export const SeamlessOverlayCard = observer(({
   msg,
+  labels,
   onAskDecision,
+  onRequestFullMessage,
   onRemove,
   askLabels,
   expanded: expandedProp,
@@ -1274,23 +1457,27 @@ export const SeamlessOverlayCard = observer(({
   onShowDetailsChange,
 }: {
   msg: ChatMessage
-  onAskDecision?: (messageId: string, decision: 'allow' | 'deny') => void
+  labels: ToolCallLabels
+  onAskDecision: (messageId: string, decision: 'allow' | 'deny') => Promise<void>
+  onRequestFullMessage: () => Promise<readonly unknown[]>
   onRemove?: () => void
-  askLabels?: { allow: string; deny: string; allowed: string; denied: string }
+  askLabels: { allow: string; deny: string; allowed: string; denied: string }
   expanded?: boolean
   onExpandedChange?: (v: boolean) => void
   showDetails?: boolean
   onShowDetailsChange?: (v: boolean) => void
 }) => {
-  if (msg.type === 'ask' && onAskDecision && askLabels) {
+  if (msg.type === 'ask') {
     return (
       <div className="seamless-overlay-card seamless-overlay-ask">
         <AskBanner
           msg={msg}
+          labels={labels}
           expanded={expandedProp}
           onExpandedChange={onExpandedChange}
           onDecision={onAskDecision}
-          labels={askLabels}
+          onRequestFullMessage={onRequestFullMessage}
+          decisionLabels={askLabels}
         />
       </div>
     )

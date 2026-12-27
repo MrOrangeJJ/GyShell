@@ -60,6 +60,8 @@ export interface LocalConnectionConfig extends BaseConnectionConfig {
 
 export interface SSHConnectionConfig extends BaseConnectionConfig {
   type: "ssh";
+  /** Id of the saved connection the tab was opened from; the settings may have changed or lost that one since. */
+  savedConnectionId?: string;
   host: string;
   port: number;
   username: string;

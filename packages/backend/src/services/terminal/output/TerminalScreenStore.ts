@@ -4,6 +4,7 @@ import {
 } from '../commands/commandOutputText'
 import type { TerminalStateOwner } from '../runtime/terminalStateOwner'
 import { createHeadlessTerminal, type HeadlessTerminal } from './headlessTerminal'
+import { PromptTracker, type PromptText } from './PromptTracker'
 
 export const MAX_VISIBLE_BUFFER_SIZE = 200000 // 200KB
 
@@ -18,10 +19,20 @@ interface VisibleBuffer {
   offset: number
 }
 
+/** What a program on the screen shows and expects of its input. */
+export interface TerminalScreenState {
+  /** Text left of the cursor on its line. */
+  cursorLineText: string
+  /** The alternate screen is on: an editor, a pager, a monitor. */
+  fullScreen: boolean
+  applicationCursorKeys: boolean
+}
+
 interface TerminalScreen {
   readonly buffer: VisibleBuffer
   /** Parsed mirror of the visible terminal, for agent context and prompt checks. */
   headless: HeadlessTerminal
+  prompt: PromptTracker
 }
 
 /**
@@ -37,6 +48,7 @@ export class TerminalScreenStore implements TerminalStateOwner {
     this.screens.set(terminalId, {
       buffer: { content: '', offset: 0 },
       headless,
+      prompt: new PromptTracker(headless),
     })
     return headless
   }
@@ -48,7 +60,10 @@ export class TerminalScreenStore implements TerminalStateOwner {
   /** Install a rebuilt mirror. The caller disposes the one it replaces. */
   replaceHeadless(terminalId: string, headless: HeadlessTerminal): void {
     const screen = this.screens.get(terminalId)
-    if (screen) screen.headless = headless
+    if (!screen) return
+    screen.headless = headless
+    // Its prompt was drawn before the tracker was there; the next one is seen.
+    screen.prompt = new PromptTracker(headless)
   }
 
   resize(terminalId: string, cols: number, rows: number): void {
@@ -112,6 +127,29 @@ export class TerminalScreenStore implements TerminalStateOwner {
       }
     }
     return result.join('\n')
+  }
+
+  /** A key was sent to the prompt. */
+  notePromptInput(terminalId: string): void {
+    this.screens.get(terminalId)?.prompt.noteInput()
+  }
+
+  readPromptText(terminalId: string): PromptText {
+    return this.screens.get(terminalId)?.prompt.read() ?? { state: 'unknown' }
+  }
+
+  getState(terminalId: string): TerminalScreenState | undefined {
+    const headless = this.getHeadless(terminalId)
+    if (!headless) return undefined
+    const buffer = headless.buffer.active
+    return {
+      cursorLineText:
+        buffer
+          .getLine(buffer.baseY + buffer.cursorY)
+          ?.translateToString(false, 0, buffer.cursorX) ?? '',
+      fullScreen: buffer.type === 'alternate',
+      applicationCursorKeys: headless.modes.applicationCursorKeysMode,
+    }
   }
 
   /** The prompt the cursor sits on, when the current line holds nothing else. */

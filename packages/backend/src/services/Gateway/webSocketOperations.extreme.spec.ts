@@ -9,6 +9,7 @@ import {
   webSocketOperations,
 } from "./webSocket/operations";
 import { normalizeRpcError } from "./webSocket/rpcErrors";
+import { remoteControlOperations } from "./webSocket/remoteControlOperations";
 import { sessionOperations } from "./webSocket/sessionOperations";
 import { settingsOperations } from "./webSocket/settingsOperations";
 import { terminalOperations } from "./webSocket/terminalOperations";
@@ -63,6 +64,7 @@ const run = async (): Promise<void> => {
         filesystemOperations,
         settingsOperations,
         toolingOperations,
+        remoteControlOperations,
       ];
       assert.equal(
         domains.reduce(

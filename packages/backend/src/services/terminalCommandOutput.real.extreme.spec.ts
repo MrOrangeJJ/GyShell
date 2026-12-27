@@ -5,6 +5,8 @@ import { TerminalService, type CommandOutputSnapshot } from './TerminalService'
 import type { CommandResult } from '../types'
 import { readCommandOutput } from './AgentHelper/tools/terminal_tools'
 import { formatInitialCommandOutput } from './AgentHelper/tools/command_output_contract'
+import { useScratchShellHome } from './terminal/testing/scratchShellHome'
+import { skipWithoutPseudoTerminals } from './terminal/testing/realShellGroups'
 
 const REAL_TEST_ENV = 'GYSHELL_RUN_REAL_PTY_TESTS'
 const REAL_TEST_FLAG = '--run-real-pty'
@@ -891,12 +893,18 @@ const run = async (): Promise<void> => {
 
   const shells = ['/bin/zsh', '/bin/bash'].filter((shell) => fs.existsSync(shell))
   assert(shells.length > 0, 'No supported local shell is available for real PTY tests')
-  for (const shell of shells) {
-    await runShellMatrix(shell)
-    console.log(`PASS real PTY command-output matrix: ${shell}`)
+  const home = useScratchShellHome('command-output')
+  try {
+    for (const shell of shells) {
+      await runShellMatrix(shell)
+      console.log(`PASS real PTY command-output matrix: ${shell}`)
+    }
+  } finally {
+    home.restore()
   }
 }
 
+skipWithoutPseudoTerminals()
 void run().catch((error) => {
   console.error(error)
   process.exitCode = 1

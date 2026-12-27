@@ -1,4 +1,4 @@
-import type { CommandOutputContractV1 } from '@gyshell/shared'
+import type { ApprovalState, CommandOutputContractV1 } from '@gyshell/shared'
 import type { InputImageAttachment } from './index'
 import type { ChatMessageGeometry } from '@gyshell/shared'
 
@@ -37,6 +37,12 @@ export interface ChatMessage {
   metadata?: {
     tabName?: string
     commandId?: string
+    /** What the model says the command is for (messages stored by earlier versions have none). */
+    intent?: string
+    /** The tab the command runs in. */
+    terminalId?: string
+    /** How long the command took, from its start to its known end. */
+    durationMs?: number
     exitCode?: number
     output?: string
     diff?: string
@@ -50,7 +56,7 @@ export interface ChatMessage {
     subToolHint?: string
     subToolLevel?: 'info' | 'warning' | 'error'
     approvalId?: string
-    decision?: 'allow' | 'deny'
+    decision?: ApprovalState
     command?: string
     modelName?: string
     totalTokens?: number

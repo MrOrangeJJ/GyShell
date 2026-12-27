@@ -335,6 +335,7 @@ const hasChatRenderItemLayoutChange = (
     previousItem.kind !== nextItem.kind ||
     previousItem.heightEstimate.fixedHeight !==
       nextItem.heightEstimate.fixedHeight ||
+    previousItem.heightEstimate.isOpen !== nextItem.heightEstimate.isOpen ||
     !areChatTextHeightShapesEqual(
       previousItem.heightEstimate.textShape,
       nextItem.heightEstimate.textShape,

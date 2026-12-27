@@ -67,6 +67,7 @@ export interface FileTransferTaskSnapshot {
   percent: number;
   message: string | null;
   errorMessage: string | null;
+  skippedLinks?: string[];
   cancelRequested: boolean;
   createdAt: number;
   updatedAt: number;

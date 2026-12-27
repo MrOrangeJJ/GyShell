@@ -1,12 +1,11 @@
 {
   "name": "@gyshell/cli",
   "version": "0.1.0",
-  "description": "Command-only GyShell client for agents",
+  "description": "gyll: GyShell's terminal tabs and agent for other agents",
   "private": true,
   "type": "module",
   "bin": {
-    "gyll": "dist/gyll.cjs",
-    "gyshell-cli": "dist/gyll.cjs"
+    "gyll": "dist/gyll.cjs"
   },
   "files": [
     "dist/**/*",
@@ -14,11 +13,11 @@
     "package.json"
   ],
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node18 --banner:js=\"#!/usr/bin/env node\" --outfile=dist/gyll.cjs",
+    "build": "node build.mjs",
     "start": "node dist/gyll.cjs",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "tsx ../../packages/cli/src/cli.extreme.spec.ts"
+    "test": "tsx ../../packages/cli/src/gyll.extreme.spec.ts"
   },
   "dependencies": {
     "ws": "^8.19.0"

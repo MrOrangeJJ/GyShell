@@ -11,6 +11,8 @@ export interface AppWindowCreationOptions {
   detachedStateToken?: string;
   sourceClientId?: string;
   tabOwnership?: unknown;
+  /** `false`: the window appears without taking the keyboard. */
+  focus?: boolean;
   safeMode?: boolean;
 }
 
@@ -24,6 +26,7 @@ export type NormalizedAppWindowCreationOptions =
       detachedStateToken: string;
       sourceClientId: string;
       tabOwnership: NormalizedDetachedWindowTabOwnership;
+      focus: boolean;
       safeMode: boolean;
     };
 
@@ -32,6 +35,7 @@ const ALLOWED_KEYS = [
   "detachedStateToken",
   "sourceClientId",
   "tabOwnership",
+  "focus",
   "safeMode",
 ] as const;
 
@@ -98,13 +102,18 @@ export const normalizeAppWindowCreationOptions = (
       return null;
     }
 
+    if (value.focus !== undefined && typeof value.focus !== "boolean") {
+      return null;
+    }
+
     const role = value.role === "detached" ? "detached" : "main";
     const safeMode = value.safeMode === true;
     if (role === "main") {
       if (
         hasOwn(value, "detachedStateToken") ||
         hasOwn(value, "sourceClientId") ||
-        hasOwn(value, "tabOwnership")
+        hasOwn(value, "tabOwnership") ||
+        hasOwn(value, "focus")
       ) {
         return null;
       }
@@ -133,6 +142,7 @@ export const normalizeAppWindowCreationOptions = (
       detachedStateToken,
       sourceClientId,
       tabOwnership,
+      focus: value.focus !== false,
       safeMode,
     };
   } catch {

@@ -1,6 +1,7 @@
 import type { AgentEvent, UserInputPayload } from "../../types";
 import type { ExperimentalFlags } from "../../types";
 import type { ChatMessage } from "../../types/ui-chat";
+import type { PendingApprovalDescription } from "@gyshell/shared";
 
 /**
  * Core event definitions, all frontend-backend communication happens through these events
@@ -54,6 +55,11 @@ export interface SessionContext {
   status: "idle" | "thinking" | "running" | "paused";
   metadata: Record<string, any>;
 }
+
+/** How a run ended, recorded where it ends: its transcript cannot tell a stopped run from a finished one. */
+export type RunOutcome =
+  | { state: "completed" | "stopped" }
+  | { state: "failed"; error: string };
 
 export type StartTaskMode = "normal" | "inserted";
 export type StartTaskInput = string | UserInputPayload;
@@ -138,7 +144,13 @@ export interface IGatewayRuntime extends IGateway {
   getSessionMetadata(sessionId: string): GatewaySessionMetadata | null;
   getSessionSnapshot(sessionId: string): GatewaySessionSnapshot | null;
   waitForRunCompletion(sessionId: string): Promise<void>;
-  submitFeedback(messageId: string, payload: any): { ok: true };
+  /** A run of the session is running, still being finished, or about to be continued with an inserted message. */
+  isSessionBusy(sessionId: string): boolean;
+  listPendingApprovals(): PendingApprovalDescription[];
+  /** How the last run of the session ended; undefined when none has ended since GyShell started. */
+  getLastRunOutcome(sessionId: string): RunOutcome | undefined;
+  /** `ok: false`: nothing waits for this approval any more. */
+  submitFeedback(messageId: string, payload: any): { ok: boolean };
   deleteChatSession(sessionId: string): Promise<void>;
   deleteChatSessions(sessionIds: string[]): Promise<void>;
   renameSession(sessionId: string, newTitle: string): void;

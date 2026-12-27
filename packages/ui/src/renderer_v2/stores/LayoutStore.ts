@@ -105,8 +105,22 @@ const getViewportRect = (viewport: LayoutViewport): LayoutRect => ({
 type DragType = "panel" | "tab" | null;
 type SyncPanelBindingOptions = {
   persist?: boolean;
-  preservePanelActiveTabs?: boolean;
 };
+/** The tab to show when the shown one is gone: the next one of the bar, or the one before it. */
+const findNeighborTab = (
+  before: LayoutPanelTabBinding | undefined,
+  tabIds: readonly string[],
+): string | undefined => {
+  const at = before?.activeTabId
+    ? before.tabIds.indexOf(before.activeTabId)
+    : -1;
+  if (!before || at < 0) return undefined;
+  return [
+    ...before.tabIds.slice(at + 1),
+    ...before.tabIds.slice(0, at).reverse(),
+  ].find((tabId) => tabIds.includes(tabId));
+};
+
 type TabReorderTarget = {
   panelId: string;
   anchorTabId: string | null;
@@ -133,6 +147,8 @@ export class LayoutStore {
   dropDirection: DropDirection | null = null;
   dropPreviewRect: LayoutRect | null = null;
   tabReorderTarget: TabReorderTarget = null;
+  /** The terminal panel of this window that was used last: worked in, or shown another tab. */
+  lastUsedTerminalPanelId: string | null = null;
 
   private appStore: AppStore;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -186,6 +202,10 @@ export class LayoutStore {
       setTabReorderTarget: action,
       clearTabReorderTarget: action,
       setFocusedPanel: action,
+      lastUsedTerminalPanelId: observable,
+      noteTerminalPanelUse: action,
+      bringTabToFront: action,
+      showTabInPanel: action,
       setPanelActiveTab: action,
       startPanelDragging: action,
       startExternalPanelDragging: action,
@@ -311,11 +331,9 @@ export class LayoutStore {
     }
     this.activeSavedLayoutId = slot.id;
     this.pinMissingRestoredTabPanels();
+    // first which tabs the panels show, as some were closed since; then the active ones follow
+    this.syncPanelBindings({ persist: false });
     this.syncGlobalActiveFromRestoredPanelTabs(this.tree);
-    this.syncPanelBindings({
-      persist: false,
-      preservePanelActiveTabs: true,
-    });
     await this.saveLayout();
     return true;
   }
@@ -386,9 +404,7 @@ export class LayoutStore {
     while (pass < MAX_LAYOUT_PANELS + 2) {
       pass += 1;
       nextTree = this.enforcePanelKindLimits(nextTree);
-      const panelTabs = this.computeBindingsForTree(nextTree, {
-        preservePanelActiveTabs: options?.preservePanelActiveTabs,
-      });
+      const panelTabs = this.computeBindingsForTree(nextTree);
       const { managerPanels: _legacyManagerPanels, ...treeWithoutManager } =
         nextTree as LayoutTree & {
           managerPanels?: Partial<Record<PanelKind, string>>;
@@ -432,6 +448,35 @@ export class LayoutStore {
     if (persist) {
       this.saveLayoutDebounced();
     }
+  }
+
+  /**
+   * The tab the user looks at once `tabId` is closed: what its panel shows then, or another panel of the kind when this
+   * one is empty or none had it. To be asked while the layout still has the tab.
+   */
+  getTabShownAfterClosing(
+    kind: "terminal" | "chat",
+    tabId: string | null,
+    isOpen: (tabId: string) => boolean,
+  ): string | null {
+    const panelIds =
+      kind === "terminal"
+        ? this.terminalPanelIdsByUse
+        : this.getPanelIdsByKind(kind);
+    const holds = (panelId: string): boolean =>
+      tabId !== null && this.getPanelTabIds(panelId).includes(tabId);
+    for (const panelId of [
+      ...panelIds.filter(holds),
+      ...panelIds.filter((id) => !holds(id)),
+    ]) {
+      const tabIds = this.getPanelTabIds(panelId).filter(isOpen);
+      const shownId = this.getPanelActiveTabId(panelId);
+      if (shownId && isOpen(shownId)) return shownId;
+      if (tabIds.length > 0) {
+        return findNeighborTab(this.panelTabs[panelId], tabIds) ?? tabIds[0];
+      }
+    }
+    return null;
   }
 
   setViewport(width: number, height: number) {
@@ -519,6 +564,25 @@ export class LayoutStore {
       .map((node) => node.panel.id);
   }
 
+  noteTerminalPanelUse(panelId: string): void {
+    this.lastUsedTerminalPanelId = panelId;
+  }
+
+  /** The terminal panels, the one used last first; after a restart, the one that the saved layout has in focus. */
+  get terminalPanelIdsByUse(): string[] {
+    const panelIds = this.getPanelIdsByKind("terminal");
+    const lastId = this.lastUsedTerminalPanelId ?? this.tree.focusedPanelId;
+    const last = panelIds.filter((id) => id === lastId);
+    return [...last, ...panelIds.filter((id) => !last.includes(id))];
+  }
+
+  /** The tabs that the terminal panels show, in the same order. */
+  get shownTerminalIds(): string[] {
+    return this.terminalPanelIdsByUse.flatMap(
+      (panelId) => this.getPanelActiveTabId(panelId) ?? [],
+    );
+  }
+
   getPrimaryPanelId(kind: PanelKind): string | null {
     return this.getPanelIdsByKind(kind)[0] || null;
   }
@@ -593,6 +657,23 @@ export class LayoutStore {
     };
     this.saveLayoutDebounced();
     this.syncGlobalActiveFromPanel(kind, normalizedTabId);
+  }
+
+  /** Shows the tab in the panel that holds it. */
+  bringTabToFront(kind: PanelKind, tabId: string): void {
+    const panelId = this.getPanelIdsByKind(kind).find((id) =>
+      this.getPanelTabIds(id).includes(tabId),
+    );
+    if (panelId) this.setPanelActiveTab(panelId, tabId);
+  }
+
+  /** Shows the tab in this panel; one that another panel holds moves here. */
+  showTabInPanel(kind: PanelKind, tabId: string, panelId: string): void {
+    if (this.getPanelTabIds(panelId).includes(tabId)) {
+      this.setPanelActiveTab(panelId, tabId);
+    } else {
+      this.attachTabToPanel(kind, tabId, panelId);
+    }
   }
 
   ensurePrimaryPanelForKind(kind: PanelKind): string | null {
@@ -703,7 +784,7 @@ export class LayoutStore {
       const activeTabId =
         current.activeTabId && tabIds.includes(current.activeTabId)
           ? current.activeTabId
-          : tabIds[0];
+          : findNeighborTab(current, tabIds);
       nextPanelTabs[panelId] = {
         tabIds,
         ...(activeTabId ? { activeTabId } : {}),
@@ -1205,7 +1286,6 @@ export class LayoutStore {
 
   private computeBindingsForTree(
     tree: LayoutTree,
-    options?: { preservePanelActiveTabs?: boolean },
   ): Record<string, LayoutPanelTabBinding> {
     const panelNodes = listPanels(tree);
     const panelTabs: Record<string, LayoutPanelTabBinding> = {};
@@ -1275,35 +1355,21 @@ export class LayoutStore {
         };
       }
 
+      // Which tab a panel shows is the user's choice: it changes here only when that tab is gone.
+      const globalActiveTabId = adapter.getGlobalActiveTabId(this.appStore);
       panelIds.forEach((panelId) => {
-        const binding = panelTabs[panelId];
-        if (!binding) return;
-        const activeTabId = binding.activeTabId;
-        if (!activeTabId || !binding.tabIds.includes(activeTabId)) {
-          panelTabs[panelId] = {
-            ...binding,
-            ...(binding.tabIds[0] ? { activeTabId: binding.tabIds[0] } : {}),
-          };
-          if (binding.tabIds.length === 0) {
-            delete panelTabs[panelId].activeTabId;
-          }
-        }
+        const { tabIds, activeTabId } = panelTabs[panelId];
+        if (activeTabId && tabIds.includes(activeTabId)) return;
+        const nextTabId =
+          findNeighborTab(tree.panelTabs?.[panelId], tabIds) ??
+          (globalActiveTabId && tabIds.includes(globalActiveTabId)
+            ? globalActiveTabId
+            : tabIds[0]);
+        panelTabs[panelId] = {
+          tabIds,
+          ...(nextTabId ? { activeTabId: nextTabId } : {}),
+        };
       });
-
-      const globalActiveTabId = options?.preservePanelActiveTabs
-        ? null
-        : adapter.getGlobalActiveTabId(this.appStore);
-      if (globalActiveTabId) {
-        const activeOwnerPanelId = panelIds.find((panelId) =>
-          panelTabs[panelId]?.tabIds.includes(globalActiveTabId),
-        );
-        if (activeOwnerPanelId) {
-          panelTabs[activeOwnerPanelId] = {
-            ...panelTabs[activeOwnerPanelId],
-            activeTabId: globalActiveTabId,
-          };
-        }
-      }
     });
 
     return panelTabs;
@@ -1500,6 +1566,12 @@ export class LayoutStore {
       return;
     }
     adapter.setGlobalActiveTab(this.appStore, tabId);
+    if (kind === "terminal") {
+      const panelId = this.getPanelIdsByKind(kind).find((id) =>
+        this.getPanelTabIds(id).includes(tabId),
+      );
+      if (panelId) this.noteTerminalPanelUse(panelId);
+    }
   }
 
   private syncGlobalActiveFromRestoredPanelTabs(tree: LayoutTree): void {

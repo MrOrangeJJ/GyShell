@@ -23,6 +23,7 @@ const runCase = (name: string, fn: () => void): void => {
 
 const createWindow = (id: number) => {
   const calls: string[] = [];
+  let onFocus: (() => void) | undefined;
   let destroyed = false;
   let minimized = false;
   const window: DetachedWindowHandle = {
@@ -34,14 +35,27 @@ const createWindow = (id: number) => {
       minimized = false;
     },
     show: () => calls.push("show"),
+    showInactive: () => calls.push("showInactive"),
     focus: () => calls.push("focus"),
     moveTop: () => calls.push("moveTop"),
+    once: (_event, listener) => {
+      onFocus = listener;
+    },
+    removeListener: (_event, listener) => {
+      if (onFocus === listener) onFocus = undefined;
+    },
   };
   return {
     window,
     calls,
     minimize: () => {
       minimized = true;
+    },
+    /** The system gives the window the focus. */
+    getFocus: () => {
+      const listener = onFocus;
+      onFocus = undefined;
+      listener?.();
     },
     destroy: () => {
       destroyed = true;
@@ -61,10 +75,13 @@ runCase("focus reuses the detached window that owns the requested tab", () => {
   });
   windowB.minimize();
 
-  const focused = registry.focusWindowHostingTab({
-    kind: "terminal",
-    tabId: "term-b",
-  });
+  const focused = registry.raiseWindowHostingTab(
+    {
+      kind: "terminal",
+      tabId: "term-b",
+    },
+    windowA.window,
+  );
 
   assertEqual(
     focused,
@@ -228,6 +245,101 @@ runCase("malformed ownership updates fail atomically", () => {
   );
 });
 
+runCase("a tab asked for is found in any window but the one asking", () => {
+  const registry = new DetachedWindowRegistry();
+  const main = createWindow(51);
+  const detached = createWindow(52);
+  registry.register(detached.window, { terminal: ["term-moved"] });
+  assertEqual(
+    registry.updateMainWindowTabs(main.window, {
+      terminal: ["term-main", "term-moved"],
+      chat: ["chat-main"],
+    }),
+    true,
+    "the main window reports its tabs",
+  );
+  assertEqual(
+    registry.updateMainWindowTabs(main.window, { terminal: ["  "] }),
+    false,
+    "a malformed report must reject",
+  );
+  const ask = (
+    kind: "terminal" | "chat",
+    tabId: string,
+    asker: DetachedWindowHandle,
+  ) => registry.raiseOtherWindowHostingTab({ kind, tabId }, asker);
+
+  assertEqual(
+    ask("terminal", "term-moved", main.window),
+    detached.window,
+    "a moved tab is the detached window's, whatever the main window reported before the move",
+  );
+  assertEqual(detached.calls.join(","), "show,focus,moveTop", "it comes to the front");
+  assertEqual(
+    ask("chat", "chat-main", detached.window),
+    main.window,
+    "a detached window is sent to the main window",
+  );
+  assertEqual(main.calls.join(","), "show,focus,moveTop", "which comes to the front");
+  assertEqual(ask("chat", "chat-main", main.window), null, "never to itself");
+  const ownCalls = detached.calls.length;
+  registry.updateMainWindowTabs(main.window, { chat: ["chat-main"] });
+  assertEqual(
+    ask("terminal", "term-moved", detached.window),
+    null,
+    "nor is a detached window sent to itself for its own tab",
+  );
+  assertEqual(detached.calls.length, ownCalls, "it is not raised either");
+  assertEqual(ask("chat", "chat-closed", detached.window), null, "a tab no window has");
+  assertEqual(
+    registry.getWindows().length,
+    1,
+    "the main window is not one of the detached windows a layout switch closes",
+  );
+  main.destroy();
+  assertEqual(ask("chat", "chat-main", detached.window), null, "a closed main window is not shown");
+});
+
+runCase("a window raised without focus leaves the keyboard with the asker", () => {
+  const registry = new DetachedWindowRegistry();
+  const main = createWindow(61);
+  const detached = createWindow(62);
+  registry.register(detached.window, { terminal: ["term-moved"] });
+  registry.updateMainWindowTabs(main.window, { terminal: ["term-main"] });
+  const moved = { kind: "terminal", tabId: "term-moved", focus: false } as const;
+  const raised = (window: ReturnType<typeof createWindow>) =>
+    window.calls.splice(0).join(",");
+
+  registry.raiseOtherWindowHostingTab(moved, main.window);
+  assertEqual(raised(detached), "showInactive,moveTop", "a detached window");
+  registry.raiseOtherWindowHostingTab(
+    { kind: "terminal", tabId: "term-main", focus: false },
+    detached.window,
+  );
+  assertEqual(raised(main), "showInactive,moveTop", "the main window");
+  registry.raiseWindowHostingTab(moved, main.window);
+  assertEqual(raised(detached), "showInactive,moveTop", "a window asked to open the tab again");
+  detached.minimize();
+  registry.raiseOtherWindowHostingTab(moved, main.window);
+  assertEqual(raised(detached), "restore,showInactive,moveTop", "a minimized window is restored first");
+  assertEqual(raised(main), "", "the asker is left alone while nothing took its focus");
+  detached.getFocus();
+  assertEqual(raised(main), "focus", "macOS focuses a restored window: the focus goes back to the asker");
+  detached.getFocus();
+  assertEqual(raised(main), "", "only that once: the next focus is the user's own click");
+  registry.raiseOtherWindowHostingTab({ ...moved, focus: true }, main.window);
+  assertEqual(raised(detached), "show,focus,moveTop", "asked for with the keyboard, it takes it");
+  detached.minimize();
+  registry.raiseOtherWindowHostingTab({ ...moved, focus: true }, main.window);
+  detached.getFocus();
+  assertEqual(raised(main), "", "and keeps it");
+  detached.minimize();
+  registry.raiseOtherWindowHostingTab(moved, main.window);
+  main.destroy();
+  detached.getFocus();
+  assertEqual(raised(main), "", "an asker that closed meanwhile is not focused");
+});
+
 runCase("detached open options and focus targets are strict", () => {
   const exactId = " Chat #]::🙂 ";
   const normalized = normalizeDetachedWindowOpenOptions({
@@ -270,6 +382,51 @@ runCase("detached open options and focus targets are strict", () => {
     }),
     null,
     "focus target unknown keys must reject",
+  );
+  assertEqual(
+    JSON.stringify(
+      normalizeDetachedWindowTabTarget({ kind: "chat", tabId: exactId, focus: false }),
+    ),
+    JSON.stringify({ kind: "chat", tabId: exactId, focus: false }),
+    "a target says whether it takes the keyboard",
+  );
+  assertEqual(
+    normalizeDetachedWindowTabTarget({ kind: "chat", tabId: exactId, focus: "no" }),
+    null,
+    "a focus wish must be a boolean",
+  );
+  const terminalTarget = { kind: "terminal", tabId: "term-1", focus: false };
+  assertEqual(
+    JSON.stringify(
+      normalizeDetachedWindowTabTarget({
+        ...terminalTarget,
+        command: { messageId: "call-1" },
+      }),
+    ),
+    JSON.stringify({ ...terminalTarget, command: { messageId: "call-1" } }),
+    "a command to show travels with its terminal",
+  );
+  for (const [command, why] of [
+    [{}, "a command must be named by something"],
+    [{ activityId: "" }, "a blank id must reject"],
+    [{ activityId: "a", text: "rm" }, "unknown command keys must reject"],
+    ["a", "a command must be an object"],
+    [null, "an explicit null command must reject"],
+  ] as const) {
+    assertEqual(
+      normalizeDetachedWindowTabTarget({ ...terminalTarget, command }),
+      null,
+      why,
+    );
+  }
+  assertEqual(
+    normalizeDetachedWindowTabTarget({
+      kind: "chat",
+      tabId: exactId,
+      command: { activityId: "a" },
+    }),
+    null,
+    "only a terminal has commands",
   );
   assertEqual(
     normalizeDetachedWindowTabTarget({ kind: "terminal", tabId: "\ud800" }),

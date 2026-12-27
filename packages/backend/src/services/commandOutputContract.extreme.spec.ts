@@ -315,6 +315,69 @@ runCase('unknown capture keeps best-effort text and its first causal reason', ()
   )
 })
 
+await runCase('of an output beyond the limit the beginning and the end are kept, and every line number is right', () => {
+  const limit = 128 * 1024
+  for (const chunkLines of [1, 7, 400]) {
+    const capture = new CommandTranscriptCapture(limit)
+    let watched = ''
+    let position = 0
+    let stable = ''
+    for (let line = 0; line < 20_000; line += chunkLines) {
+      let chunk = ''
+      for (let index = line; index < Math.min(20_000, line + chunkLines); index += 1) {
+        chunk += index % 1000 === 7 ? `${index} old\r${index} ünï\n` : `${index} ünï\n`
+      }
+      capture.append(chunk)
+      const fresh = capture.readFrom(position)
+      watched += fresh.text
+      position = fresh.position
+      assertEqual(capture.getText().startsWith(stable), true, 'text given to a cursor never changes')
+      stable = capture.getText()
+    }
+    assertEqual(watched.split('\n').filter((line) => / ünï$/.test(line)).length, 20_000, 'a follower sees every line')
+    assertEqual(capture.getLiveText().endsWith('19999 ünï\n'), true, 'the end shows while the command runs')
+    assertEqual(capture.getMetadata().retainedUtf8Bytes, Buffer.byteLength(stable), 'the metadata tells of the text that is given')
+    capture.seal()
+    const text = capture.getText()
+    assertEqual(text, capture.getLiveText(), 'closing changes nothing that was shown')
+    const { state, reason, observedUtf8Bytes, retainedUtf8Bytes, availableLineCount } = capture.getMetadata()
+    assertEqual(`${state} ${reason}`, 'incomplete retention_limit', 'the loss is told')
+    assertEqual(retainedUtf8Bytes, Buffer.byteLength(text), 'retained bytes')
+    assertEqual(retainedUtf8Bytes <= limit && observedUtf8Bytes > retainedUtf8Bytes, true, 'the limit holds')
+    const lines = text.split('\n')
+    assertEqual(availableLineCount, lines.length - 1, 'line count')
+    assertEqual(lines[0], '0 ünï', 'the beginning')
+    assertEqual(lines.filter((line) => /bytes are missing here/.test(line)).length, 1, 'one line for the gap')
+    const overwritten = capture.getOverwrittenLines()
+    assertEqual(overwritten.length > 3, true, 'progress lines on both sides of the gap')
+    for (const [first, end] of overwritten) {
+      assertEqual(end - first, 1, 'one line each')
+      assertEqual(/ old$/.test(lines[first]), true, `line ${first} is an overwritten one: ${lines[first]}`)
+    }
+  }
+})
+
+await runCase('an output that just fits is kept whole, and one huge line keeps both ends', () => {
+  const limit = 128 * 1024
+  const whole = new CommandTranscriptCapture(limit)
+  for (let index = 0; index < 128; index += 1) whole.append(`${String(index).padEnd(1023, '.')}\n`)
+  whole.seal()
+  assertEqual(whole.getMetadata().state, 'complete', 'nothing was lost')
+  assertEqual(whole.getMetadata().retainedUtf8Bytes, limit, 'all of it')
+  assertEqual(whole.getText().includes('missing'), false, 'no gap')
+  const slightlyMore = new CommandTranscriptCapture(limit)
+  for (let index = 0; index < 130; index += 1) slightlyMore.append(`${String(index).padEnd(1023, '.')}\n`)
+  assertEqual(slightlyMore.getMetadata().state, 'in_progress', 'the end may still fit')
+  slightlyMore.seal()
+  const { state, observedUtf8Bytes, retainedUtf8Bytes } = slightlyMore.getMetadata()
+  assertEqual(`${state} ${observedUtf8Bytes} ${retainedUtf8Bytes < limit}`, `incomplete ${130 * 1024} true`, 'a cut at the very end is a loss as well')
+  const line = new CommandTranscriptCapture(limit)
+  line.append(`begin${'ü'.repeat(limit)}`)
+  line.append('end')
+  line.seal()
+  assertEqual(/^beginü+\n\[[^\n]*missing here, 0 lines and a part of the next\]\nü+end$/.test(line.getText()), true, 'cut between characters')
+})
+
 runCase('capture retention limit never splits Unicode and is explicit', () => {
   const capture = new CommandTranscriptCapture(8)
   capture.append('ab😀cd')

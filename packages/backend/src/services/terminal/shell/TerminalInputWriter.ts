@@ -12,11 +12,13 @@ import {
   waitForTerminalDelay,
 } from '../runtime/terminalAbort'
 import type { TerminalBackendRegistry } from '../runtime/TerminalBackendRegistry'
+import type { TerminalScreenStore } from '../output/TerminalScreenStore'
 import { isTerminalWritable, type TerminalRegistry } from '../runtime/TerminalRegistry'
 import {
   TerminalRuntimeChangedError,
   type TerminalRuntimeGuard,
 } from '../runtime/terminalRuntimeTypes'
+import type { PromptReturnWatch } from './PromptReturnWatch'
 import type { ShellSessionState } from './ShellSessionState'
 import type { TerminalActivityTracker } from './TerminalActivityTracker'
 import type { TerminalInputState } from './TerminalInputState'
@@ -39,10 +41,12 @@ interface InputSequenceRuntime {
 }
 
 interface TerminalInputWriterDependencies {
+  screens: TerminalScreenStore
   terminals: TerminalRegistry
   backends: TerminalBackendRegistry
   shell: ShellSessionState
   inputState: TerminalInputState
+  promptReturn: PromptReturnWatch
   activities: TerminalActivityTracker
   windowsPrompts: WindowsPromptTracker
   commandTasks: CommandTaskStore
@@ -447,6 +451,11 @@ export class TerminalInputWriter {
     })()
   }
 
+  /** A command line was sent past this writer: the shell took what stood at the prompt with it. */
+  noteLineSubmitted(terminalId: string): void {
+    this.deps.inputState.clearDraft(terminalId)
+  }
+
   /** Write to the backend and record what the input means. Returns true for a submission. */
   private deliver(
     terminalId: string,
@@ -459,7 +468,8 @@ export class TerminalInputWriter {
       backend.write(ptyId, data)
       return false
     }
-    const { shell, inputState, activities, commandTasks } = this.deps
+    const { terminals, backends, screens, shell, inputState, promptReturn, activities, commandTasks } =
+      this.deps
     const previousState = shell.getInputState(terminalId)
     const capturedManualStart =
       options?.inputOwner !== 'active-task' &&
@@ -467,13 +477,34 @@ export class TerminalInputWriter {
       activities.markManualInputStart(terminalId)
     // An unsubmitted draft does not mark the shell busy (v1.7.0 behavior).
     // Keep the newer busy guard for submissions and interrupts.
-    const { submitted, paste } = inputState.inspect(terminalId, data)
+    const { submitted, lines, paste } = inputState.inspect(terminalId, data)
     if (submitted) shell.setInputState(terminalId, 'busy')
     try {
       backend.write(ptyId, data)
+      screens.notePromptInput(terminalId)
+      if (previousState === 'idle') {
+        inputState.noteInputAtPrompt(
+          terminalId,
+          data,
+          screens.getCurrentOffset(terminalId),
+          () => {
+            const prompt = screens.readPromptText(terminalId)
+            return prompt.state === 'known' ? prompt : undefined
+          }
+        )
+      } else inputState.noteInputWhileBusy(terminalId)
       inputState.setPaste(terminalId, paste)
       if (!submitted) return false
+      inputState.addPendingLines(terminalId, lines)
       inputState.advanceSubmissionRevision(terminalId)
+      if (
+        previousState === 'idle' &&
+        !backends.usesPowerShellCommandLifecycle(terminals.get(terminalId))
+      ) {
+        if (/[\r\n]/.test(data)) promptReturn.becomeIdleIfPromptIsRedrawn(terminalId)
+        // Ctrl+C at the prompt starts nothing, and a shell with a trap of the user does not even draw a new prompt.
+        else promptReturn.becomeIdleUnlessLineStarts(terminalId)
+      }
       return true
     } catch (error) {
       if (capturedManualStart) {

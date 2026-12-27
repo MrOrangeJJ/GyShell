@@ -30,6 +30,9 @@ import {
   joinChatPreviewAroundCites,
   parseCommandOutputContractV1,
   readOpaqueNonBlankWellFormedString,
+  CUT_LINE_GAP,
+  CUT_TEXT_GAP,
+  type ApprovalState,
   type ChatGeometryDeferredField,
   type CommandOutputContractV1,
   type ChatMessageGeometryMetadata,
@@ -235,7 +238,10 @@ interface UiSessionMessageProjectionRow
   content_head: string | null;
   content_tail: string | null;
   metadata_tab_name: string | null;
+  metadata_intent: string | null;
+  metadata_terminal_id: string | null;
   metadata_command_id: string | null;
+  metadata_duration_ms: number | null;
   metadata_exit_code: number | null;
   metadata_output_length: number | null;
   metadata_output_head: string | null;
@@ -274,7 +280,10 @@ interface UiSessionMessageGeometryRow
     Omit<UiSessionMessageRow, "metadata_json">,
     UiCommandOutputProjectionFields {
   metadata_tab_name: unknown;
+  metadata_intent: unknown;
+  metadata_terminal_id: unknown;
   metadata_command_id: unknown;
+  metadata_duration_ms: unknown;
   metadata_exit_code: unknown;
   metadata_output: unknown;
   metadata_diff: unknown;
@@ -310,6 +319,8 @@ const UI_GEOMETRY_OUTPUT_MESSAGE_TYPES: ReadonlySet<ChatMessage["type"]> =
   new Set(["command", "tool_call", "file_edit", "sub_tool", "reasoning"]);
 const UI_MESSAGE_STRUCTURAL_METADATA_STRING_FIELDS = [
   "tabName",
+  "intent",
+  "terminalId",
   "commandId",
   "filePath",
   "toolName",
@@ -367,29 +378,38 @@ const normalizePageLimit = (value: unknown): number => {
 };
 
 /**
- * How the head and tail of a bounded preview are joined: as they are, or for user text around cut cite tokens. `full`
- * is the whole value when it is at hand (not for the head and tail SQLite already cut).
+ * How the head and tail of a bounded preview are joined: with a gap that says something is missing, and for user text
+ * around cut cite tokens. `full` is the whole value when it is at hand (not for the head and tail SQLite already cut).
  */
 type PreviewJoin = (head: string, tail: string, full?: string) => string;
-const joinPreviewParts: PreviewJoin = (head, tail) => `${head}${tail}`;
+const joinPreviewParts: PreviewJoin = (head, tail) =>
+  `${head}${CUT_TEXT_GAP}${tail}`;
+const joinPreviewAroundCites: PreviewJoin = (head, tail, full) =>
+  joinChatPreviewAroundCites(head, tail, CUT_TEXT_GAP, full);
 const previewJoinForContent = (role: ChatMessage["role"]): PreviewJoin =>
-  role === "user" ? joinChatPreviewAroundCites : joinPreviewParts;
+  role === "user" ? joinPreviewAroundCites : joinPreviewParts;
 
-// Keep the projection textually silent. The deferredPayload flag is an
-// internal hydration hint; it must not introduce a new transcript label.
+/** Head and tail of a preview of `limit` characters, its gap included. */
+const previewLengths = (limit: number): { head: number; tail: number } => {
+  const room = limit - CUT_TEXT_GAP.length;
+  return { head: Math.ceil(room / 2), tail: Math.floor(room / 2) };
+};
+
 const createBoundedListPreview = (
   value: string,
   join: PreviewJoin = joinPreviewParts,
 ): string => {
   if (value.length <= UI_MESSAGE_LIST_FIELD_LIMIT) return value;
-  const headLength = Math.ceil(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
-  const tailLength = Math.floor(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
+  const { head, tail } = previewLengths(UI_MESSAGE_LIST_FIELD_LIMIT);
   return join(
-    sliceFromStartAtUnicodeBoundary(value, headLength),
-    sliceFromEndAtUnicodeBoundary(value, tailLength),
+    sliceFromStartAtUnicodeBoundary(value, head),
+    sliceFromEndAtUnicodeBoundary(value, tail),
     value,
   );
 };
+
+const isApprovalState = (value: unknown): value is ApprovalState =>
+  value === "allow" || value === "deny" || value === "unanswered";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -425,7 +445,7 @@ const sanitizeUiMessageMetadata = (value: unknown): ChatMessage["metadata"] => {
   ) {
     metadata.subToolLevel = value.subToolLevel;
   }
-  if (value.decision === "allow" || value.decision === "deny") {
+  if (isApprovalState(value.decision)) {
     metadata.decision = value.decision;
   }
   if (value.inputKind === "normal" || value.inputKind === "inserted") {
@@ -440,6 +460,7 @@ const sanitizeUiMessageMetadata = (value: unknown): ChatMessage["metadata"] => {
     metadata.exitCode = Number(value.exitCode);
   }
   for (const field of [
+    "durationMs",
     "totalTokens",
     "maxTokens",
     "compactionBoundaryProtectedNormalRounds",
@@ -520,12 +541,11 @@ const combineProjectedText = (
     return { value: headValue, deferred: false };
   }
   const tailValue = String(tail || "");
-  const expectedHeadLength = Math.ceil(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
-  const expectedTailLength = Math.floor(UI_MESSAGE_LIST_FIELD_LIMIT / 2);
+  const lengths = previewLengths(UI_MESSAGE_LIST_FIELD_LIMIT);
   return {
     value: join(
-      sliceFromStartAtUnicodeBoundary(headValue, expectedHeadLength),
-      sliceFromEndAtUnicodeBoundary(tailValue, expectedTailLength),
+      sliceFromStartAtUnicodeBoundary(headValue, lengths.head),
+      sliceFromEndAtUnicodeBoundary(tailValue, lengths.tail),
     ),
     deferred: true,
   };
@@ -581,7 +601,10 @@ const parseUiMessageProjectionRow = (
     if (bounded !== value) defer("metadata");
   };
   assignBoundedString("tabName", row.metadata_tab_name);
+  assignBoundedString("intent", row.metadata_intent);
+  assignBoundedString("terminalId", row.metadata_terminal_id);
   assignBoundedString("commandId", row.metadata_command_id);
+  assign("durationMs", row.metadata_duration_ms);
   assign("exitCode", row.metadata_exit_code);
   if (output.value) assign("output", output.value);
   if (diff.value) assign("diff", diff.value);
@@ -789,7 +812,10 @@ const UI_MESSAGE_LIST_COLUMNS = `
        )}) END AS content_tail,
   timestamp, streaming,
   ${SQL_JSON_TEXT_FIELD("tabName")} AS metadata_tab_name,
+  ${SQL_JSON_TEXT_FIELD("intent")} AS metadata_intent,
+  ${SQL_JSON_TEXT_FIELD("terminalId")} AS metadata_terminal_id,
   ${SQL_JSON_TEXT_FIELD("commandId")} AS metadata_command_id,
+  ${SQL_JSON_INTEGER_FIELD("durationMs")} AS metadata_duration_ms,
   ${SQL_JSON_INTEGER_FIELD("exitCode")} AS metadata_exit_code,
   length(${SQL_JSON_TEXT_FIELD("output")}) AS metadata_output_length,
   CASE WHEN length(${SQL_JSON_TEXT_FIELD("output")}) <= ${UI_MESSAGE_LIST_FIELD_LIMIT}
@@ -847,11 +873,12 @@ const UI_MESSAGE_LIST_COLUMNS = `
 
 const SQL_GEOMETRY_BOUNDED_STRING_FIELD = (field: string): string => {
   const expression = SQL_JSON_TEXT_FIELD(field);
-  const headLength = Math.ceil(UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT / 2);
-  const tailLength = Math.floor(UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT / 2);
+  const room = UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT - CUT_LINE_GAP.length;
+  const headLength = Math.ceil(room / 2);
+  const tailLength = Math.floor(room / 2);
   return `CASE WHEN length(${expression}) <= ${UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT}
                THEN ${expression}
-               ELSE substr(${expression}, 1, ${headLength}) || substr(${expression}, -${tailLength}) END`;
+               ELSE substr(${expression}, 1, ${headLength}) || '${CUT_LINE_GAP}' || substr(${expression}, -${tailLength}) END`;
 };
 
 const SQL_GEOMETRY_METADATA_DEFERRED = [
@@ -871,7 +898,10 @@ const UI_MESSAGE_GEOMETRY_COLUMNS = `
   position, ui_message_id, backend_message_id, role, message_type, content,
   timestamp, streaming,
   ${SQL_GEOMETRY_BOUNDED_STRING_FIELD("tabName")} AS metadata_tab_name,
+  ${SQL_GEOMETRY_BOUNDED_STRING_FIELD("intent")} AS metadata_intent,
+  ${SQL_GEOMETRY_BOUNDED_STRING_FIELD("terminalId")} AS metadata_terminal_id,
   ${SQL_GEOMETRY_BOUNDED_STRING_FIELD("commandId")} AS metadata_command_id,
+  ${SQL_JSON_INTEGER_FIELD("durationMs")} AS metadata_duration_ms,
   ${SQL_JSON_INTEGER_FIELD("exitCode")} AS metadata_exit_code,
   ${SQL_JSON_TEXT_FIELD("output")} AS metadata_output,
   ${SQL_JSON_TEXT_FIELD("diff")} AS metadata_diff,
@@ -1065,11 +1095,9 @@ const createGeometryPreview = (
   if (value.length <= UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT) {
     return { value, deferred: false };
   }
-  const head = Math.ceil(UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT / 2);
-  const tail = Math.floor(UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT / 2);
+  const { head, tail } = previewLengths(UI_MESSAGE_GEOMETRY_PREVIEW_LIMIT);
   return {
-    // Keep the bounded geometry projection textually silent, matching the
-    // existing list projection contract. The full field is loaded on demand.
+    // The full field is loaded on demand.
     value: join(
       sliceFromStartAtUnicodeBoundary(value, head),
       sliceFromEndAtUnicodeBoundary(value, tail),
@@ -1111,6 +1139,8 @@ const readGeometryMetadata = (
     deferred ||= bounded.deferred;
   };
   assignBoundedString("tabName", row.metadata_tab_name);
+  assignBoundedString("intent", row.metadata_intent);
+  assignBoundedString("terminalId", row.metadata_terminal_id);
   assignBoundedString("commandId", row.metadata_command_id);
   assignBoundedString("filePath", row.metadata_file_path);
   assignBoundedString("toolName", row.metadata_tool_name);
@@ -1159,7 +1189,7 @@ const readGeometryMetadata = (
   ) {
     metadata.subToolLevel = row.metadata_sub_tool_level;
   }
-  if (row.metadata_decision === "allow" || row.metadata_decision === "deny") {
+  if (isApprovalState(row.metadata_decision)) {
     metadata.decision = row.metadata_decision;
   }
   if (
@@ -1169,6 +1199,7 @@ const readGeometryMetadata = (
     metadata.inputKind = row.metadata_input_kind;
   }
   for (const [key, value] of [
+    ["durationMs", row.metadata_duration_ms],
     ["totalTokens", row.metadata_total_tokens],
     ["maxTokens", row.metadata_max_tokens],
     ["compactionBoundaryProtectedNormalRounds", row.metadata_compaction_rounds],

@@ -228,6 +228,10 @@ export class TerminalPersistenceCoordinator implements TerminalStateOwner {
     return this.historyStore?.getAgentCommand(terminalId, commandId)
   }
 
+  findAgentCommandTerminal(commandId: string): string | undefined {
+    return this.historyStore?.findAgentCommandTerminal(commandId)
+  }
+
   listAgentCommands(terminalId: string): PersistedAgentCommandRecord[] {
     return this.historyStore?.listAgentCommands(terminalId) ?? []
   }

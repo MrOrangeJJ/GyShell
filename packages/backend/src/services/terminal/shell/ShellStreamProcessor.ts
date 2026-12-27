@@ -8,6 +8,7 @@ import type { TerminalScreenStore } from '../output/TerminalScreenStore'
 import type { TerminalBackendRegistry } from '../runtime/TerminalBackendRegistry'
 import type { TerminalRegistry } from '../runtime/TerminalRegistry'
 import type { TerminalRuntimeMetadata } from '../runtime/TerminalRuntimeMetadata'
+import type { PromptReturnWatch } from './PromptReturnWatch'
 import type { ShellSessionState } from './ShellSessionState'
 import type { TerminalActivityTracker } from './TerminalActivityTracker'
 import type { TerminalInputState } from './TerminalInputState'
@@ -26,6 +27,7 @@ interface ShellStreamProcessorDependencies {
   screens: TerminalScreenStore
   shell: ShellSessionState
   inputState: TerminalInputState
+  promptReturn: PromptReturnWatch
   unixEcho: UnixDispatchEcho
   windowsPrompts: WindowsPromptTracker
   activities: TerminalActivityTracker
@@ -82,6 +84,7 @@ const decodeCommandProtocolPath = (value: string | undefined): string | undefine
     return undefined
   }
 }
+
 
 /**
  * Reads the raw shell stream: separates the integration markers from the text,
@@ -366,6 +369,7 @@ export class ShellStreamProcessor {
     shell.setInputState(terminalId, 'busy')
 
     if (!task) {
+      inputState.noteLineTaken(terminalId)
       activities.startManualCommand(terminalId, marker)
     }
     if (
@@ -434,7 +438,10 @@ export class ShellStreamProcessor {
     }
   }
 
-  /** The prompt is back at the old sequence while the active command never started. */
+  /**
+   * The prompt is back while the active command never started; or it did, with the next sequence, and Ctrl+C came before
+   * the shell could report that.
+   */
   private returnsToPromptWithoutStart(
     { terminalId, terminal, marker, task }: MarkerContext
   ): boolean {
@@ -449,7 +456,7 @@ export class ShellStreamProcessor {
       ) === true &&
       shell.getProtocolToken(terminalId) !== undefined &&
       previous !== undefined &&
-      marker.sequence === previous
+      (marker.sequence === previous || marker.sequence === previous + 1)
     )
   }
 
@@ -538,7 +545,7 @@ export class ShellStreamProcessor {
 
   private handleUnixPrompt(context: MarkerContext): void {
     const { terminalId, terminal, marker, task, writeSequence, visibleOffset } = context
-    const { shell, inputState, activities, commandTasks, completion } = this.deps
+    const { shell, inputState, promptReturn, activities, commandTasks, completion } = this.deps
     const boundary = shell.getActiveBoundary(terminalId)
     if (!boundary) {
       this.handleUnixPromptWithoutCommand(context)
@@ -552,10 +559,16 @@ export class ShellStreamProcessor {
     if (marker.sequence !== undefined) {
       shell.setLastSequence(terminalId, marker.sequence)
     }
-    if (
-      (!task || task.captureBoundaryState === 'awaiting-start') &&
+    if (inputState.wasTypedAhead(terminalId)) promptReturn.settleTypedAhead(terminalId)
+    const noSubmissionSince =
       boundary.inputRevisionAtStart ===
-        inputState.getSubmissionRevision(terminalId)
+      inputState.getSubmissionRevision(terminalId)
+    if (!task && (!noSubmissionSince || inputState.hasPendingLines(terminalId))) {
+      // The input was for the command, as an answer or Ctrl+C, or a line typed ahead.
+      promptReturn.becomeIdleUnlessLineStarts(terminalId)
+    } else if (
+      noSubmissionSince &&
+      (!task || task.captureBoundaryState === 'awaiting-start')
     ) {
       shell.setInputState(terminalId, 'idle')
     }
@@ -600,21 +613,34 @@ export class ShellStreamProcessor {
   /** A prompt that no reported command start precedes. */
   private handleUnixPromptWithoutCommand(context: MarkerContext): void {
     const { terminalId, terminal, marker, task, writeSequence, visibleOffset } = context
-    const { shell, unixEcho, activities, commandTasks, completion } = this.deps
+    const { shell, inputState, promptReturn, unixEcho, activities, commandTasks, completion } = this.deps
     const previous = shell.getLastSequence(terminalId)
     // Initial prompt and blank-line prompts have no paired preexec. They may
-    // confirm idle state, but they must never advance the sequence.
+    // confirm idle state. They advance the sequence only where a command had
+    // begun and Ctrl+C came before the shell could report its start.
+    const lostStart = previous !== undefined && marker.sequence === previous + 1
     if (
       !task &&
       (marker.sequence === undefined ||
         previous === undefined ||
+        lostStart ||
         marker.sequence === previous)
     ) {
       activities.discardManualInputStart(terminalId)
-      if (previous === undefined && marker.sequence !== undefined) {
+      if ((previous === undefined || lostStart) && marker.sequence !== undefined) {
         shell.setLastSequence(terminalId, marker.sequence)
       }
-      shell.setInputState(terminalId, 'idle')
+      // The line may stand at this prompt again: expanded and not run, or refused.
+      if (inputState.hasPendingLines(terminalId)) {
+        inputState.noteInputWhileBusy(terminalId)
+        promptReturn.settleTypedAhead(terminalId)
+      }
+      inputState.noteLineTaken(terminalId)
+      if (inputState.hasPendingLines(terminalId)) {
+        promptReturn.becomeIdleUnlessLineStarts(terminalId)
+      } else {
+        shell.setInputState(terminalId, 'idle')
+      }
       this.applyShellMetadata(terminal, marker)
       return
     }
@@ -623,8 +649,16 @@ export class ShellStreamProcessor {
     // A shared line can return to the prompt without a preexec. For a
     // pending dispatcher, ignore duplicate prompts until an echo or
     // submission cue is seen. Neither cue proves this request started.
+    // Ctrl+C sent behind the line ends it as well, however early.
     const pending = unixEcho.get(terminalId)
-    if (pending?.taskId === task.id && !pending.privateEchoObserved) return
+    if (
+      pending?.taskId === task.id &&
+      !pending.privateEchoObserved &&
+      !lostStart &&
+      !inputState.hasPendingLines(terminalId)
+    ) return
+    if (lostStart) shell.setLastSequence(terminalId, marker.sequence!)
+    inputState.clearPendingLines(terminalId)
     shell.setInputState(terminalId, 'idle')
     this.applyShellMetadata(terminal, marker)
     if (pending?.taskId === task.id) {

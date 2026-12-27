@@ -112,7 +112,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Context-aware responses from terminal state and selected resources.
 - Supported, compatible tool calls—including read-only tools and commands targeting different machines—can execute safely in parallel to significantly accelerate Agent tasks.
 - **Global** profiles (one model for every call) or **Composable** profiles (a model and an effort for each of the `Global`, `Action`, `Thinking`, and `Compaction` roles); a role without a model of its own uses the global model (Compaction first uses the Thinking model).
-- Per-model reasoning levels (Off, Minimal, Low, Medium, High, Extra High, Max) with the value sent for each, a default, and optional display names; Anthropic levels may be thinking token budgets. The chat effort switch, the phone's effort select, and `gyll profile effort` set the effort.
+- Per-model reasoning levels (Off, Minimal, Low, Medium, High, Extra High, Max) with the value sent for each, a default, and optional display names; Anthropic levels may be thinking token budgets. The chat effort switch, the phone's effort select, and `gyll config profile effort` set the effort.
 - Reusable Agent Setting profiles for model profile, security policy, tools, skills, memory, and experimental workflow flags, with automatic write-back while a profile is active.
 - Silent Repetition Loop Guard stops and retries model responses whose text, reasoning, or tool calls start looping.
 - Token-budget history compaction keeps long autonomous runs within the context limit even when no new user message arrives.
@@ -223,7 +223,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 ### Which Surface Should You Use?
 
 - **Desktop app**: primary full-featured experience for daily development.
-- **Command CLI (`gyll`)**: one-shot JSON commands for agents; no TUI and no interactive prompts.
+- **Command CLI (`gyll`)**: GyShell's terminal tabs and agent for other agents, through their bash tool.
 - **Historical TUI**: deprecated and unsupported. Desktop packages no longer bundle it.
 - **Mobile-web**: OpenClawd-style remote conversational control from phone/browser.
 
@@ -259,14 +259,15 @@ npm run dev:mobile-web
 
 ## Command CLI (`gyll`)
 
-Introduced in v1.7.0, `gyll` is a lightweight, command-only gateway client designed for other agents. It covers common chat/session, approval, terminal, profile and effort, model settings, skill, tool, memory, and policy operations with stable JSON output.
+`gyll` lets other agents (Claude Code, Codex, Cursor and so on) work in GyShell through their bash tool: run commands in its local and SSH tabs and get output and exit code, edit files on remote hosts, answer interactive programs, keep servers running, and give tasks to GyShell's own agent. You see all of it in the app.
 
 With the desktop app or `gybackend` running and its WebSocket gateway enabled:
 
 ```bash
 gyll status
-gyll session list
-gyll chat send --message "Run tests and summarize" --wait
+gyll exec -t web -- 'cd /srv/app && make test'
+gyll agent run -- 'On the tab "web": run the tests and summarize the failures.'
+gyll skill install   # teaches your agent how to use it
 ```
 
 For source-tree development, prefix each command with `npm --silent run cli --` (it runs the CLI source directly); `npm run build:cli` builds the distributable CLI.

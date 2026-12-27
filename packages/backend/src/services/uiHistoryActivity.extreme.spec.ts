@@ -72,9 +72,14 @@ const updatedAtOf = (history: UIHistoryService, sessionId: string): number =>
     .getAllSessionSummaries()
     .find((summary) => summary.id === sessionId)?.updatedAt ?? -1
 
-runCase('done tells clients about every row it settles', () => {
+const streamingRows = (history: UIHistoryService, sessionId: string) =>
+  (history.getSession(sessionId)?.messages || []).filter(
+    (message) => message.streaming,
+  )
+
+runCase('a new run and done tell clients about every row they settle', () => {
   // Rows persisted while a run was writing them (the app then quit or
-  // crashed) load still flagged as streaming; a later run streams its own row.
+  // crashed) load still flagged as streaming; the next run ends them.
   const history = createHistory([
     {
       id: 'session-1',
@@ -87,20 +92,31 @@ runCase('done tells clients about every row it settles', () => {
       ],
     },
   ])
-  history.recordEvent('session-1', {
-    type: 'user_input',
-    messageId: 'user-2',
-    content: 'continue',
-  })
-  history.recordEvent('session-1', {
-    type: 'say',
-    messageId: 'reply-2',
-    content: 'new reply',
-  })
-  const streamingIds = (history.getSession('session-1')?.messages || [])
-    .filter((message) => message.streaming)
-    .map((message) => message.id)
-  assertEqual(streamingIds.length, 2, 'an older row is left streaming next to the live one')
+  assertDeepEqual(
+    history
+      .recordEvent('session-1', {
+        type: 'user_input',
+        messageId: 'user-2',
+        content: 'continue',
+      })
+      .map((action) =>
+        action.type === 'UPDATE_MESSAGE'
+          ? `${action.messageId}:${String(action.patch.streaming)}`
+          : action.type,
+      ),
+    ['r1:false', 's1:false', 'ADD_MESSAGE'],
+    'what the last run left open ends when the next one starts',
+  )
+  for (const id of ['cmd-1', 'cmd-2']) {
+    history.recordEvent('session-1', {
+      type: 'command_started',
+      messageId: id,
+      commandId: id,
+      command: 'make',
+    } as any)
+  }
+  const streamingIds = streamingRows(history, 'session-1').map(({ id }) => id)
+  assertEqual(streamingIds.length, 2, 'two commands run side by side')
 
   const actions = history.recordEvent('session-1', { type: 'done' })
   assertDeepEqual(
@@ -122,6 +138,92 @@ runCase('done tells clients about every row it settles', () => {
     false,
     'no row stays streaming after done',
   )
+})
+
+runCase('commands that run side by side each end with their own result', () => {
+  const ids = ['cmd-a', 'cmd-b']
+  const result = (id: string, exitCode: number) =>
+    ({
+      type: 'command_finished',
+      messageId: id,
+      commandId: id,
+      command: 'make',
+      exitCode,
+      outputDelta: id,
+      outputMode: 'replace',
+    }) as any
+  for (const order of [ids, [...ids].reverse()]) {
+    const history = createHistory()
+    const record = (event: any) => history.recordEvent('chat', event)
+    // what an open window has: the rows as the updates leave them
+    const shown = new Map<string, any>()
+    const apply = (event: any) => {
+      for (const action of record(event) as any[]) {
+        if (action.type === 'ADD_MESSAGE') {
+          shown.set(action.message.id, structuredClone(action.message))
+        } else if (action.type === 'UPDATE_MESSAGE') {
+          Object.assign(shown.get(action.messageId), structuredClone(action.patch))
+        }
+      }
+    }
+    const rowOf = (id: string) =>
+      [...shown.values()].find((message) => message.backendMessageId === id)
+    const name = `finishing ${order.join(', ')}`
+
+    apply({ type: 'user_input', messageId: 'user-1', content: 'go' })
+    apply({ type: 'say', messageId: 'reply-1', content: 'I check both.' })
+    for (const id of ids) {
+      apply({ type: 'command_started', messageId: id, commandId: id, command: 'make' })
+    }
+    assertEqual(rowOf('reply-1').streaming, false, `${name}: the text before them is over`)
+    assertDeepEqual(ids.map((id) => rowOf(id).streaming), [true, true], `${name}: both run`)
+    assertEqual(
+      history.validateBranchFromMessage('chat', 'cmd-a').ok,
+      false,
+      `${name}: no branch through a running command`,
+    )
+    // rows that other things add meanwhile
+    apply({ type: 'command_ask', messageId: 'ask-1', approvalId: 'ask-1', command: 'rm x' })
+    apply({ type: 'tool_call', messageId: 'tool-1', toolName: 'lookup', input: '{}', output: 'ok' })
+    apply({ type: 'file_read', messageId: 'read-1', filePath: '/a', output: 'text' })
+    apply({ type: 'file_edit', messageId: 'edit-1', filePath: '/a', output: 'ok' })
+    apply({ type: 'sub_tool_started', messageId: 'sub-1', title: 'Wait' })
+    apply({ type: 'alert', messageId: 'alert-1', message: 'Slow network' })
+    assertDeepEqual(ids.map((id) => rowOf(id).streaming), [true, true], `${name}: nothing else ends them`)
+    assertEqual(rowOf('sub-1').streaming, true, `${name}: nor another tool that goes on`)
+
+    apply(result(order[0], 2))
+    assertDeepEqual(
+      order.map((id) => [rowOf(id).streaming, rowOf(id).metadata.exitCode]),
+      [[false, 2], [true, undefined]],
+      `${name}: the first one failed, the other still runs`,
+    )
+    apply(result(order[1], 0))
+    assertDeepEqual(
+      order.map((id) => [rowOf(id).streaming, rowOf(id).metadata.exitCode, rowOf(id).metadata.output]),
+      [[false, 2, order[0]], [false, 0, order[1]]],
+      `${name}: each has its own result`,
+    )
+    // the tool never sent its end: the model writes on, so it is over
+    apply({ type: 'say', messageId: 'reply-2', content: 'Done.' })
+    assertEqual(rowOf('sub-1').streaming, false, `${name}: a tool without an end does not run forever`)
+  }
+})
+
+runCase('a command without a result ends with its run, not with what the model writes', () => {
+  for (const end of [{ type: 'done' }, { type: 'user_input', messageId: 'user-2', content: 'stop that' }] as any[]) {
+    const history = createHistory()
+    history.recordEvent('chat', { type: 'command_started', messageId: 'c', commandId: 'c', command: 'make' } as any)
+    history.recordEvent('chat', { type: 'sub_tool_started', messageId: 'r', title: 'Reasoning...' } as any)
+    history.recordEvent('chat', { type: 'say', messageId: 'reply', content: 'text' })
+    assertDeepEqual(
+      streamingRows(history, 'chat').map(({ type }) => type),
+      ['command', 'text'],
+      'thinking ends with the text after it, the command does not',
+    )
+    history.recordEvent('chat', end)
+    assertEqual(streamingRows(history, 'chat').length, 0, `${end.type} ends both`)
+  }
 })
 
 runCase('chat recency moves only with user messages and rollbacks', () => {

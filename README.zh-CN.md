@@ -112,7 +112,7 @@ GyShell 的定位是“运行在真实终端中的持续执行系统”：
 - 基于终端上下文和选中资源的上下文感知。
 - 受支持且互不冲突的工具调用（包括只读工具和面向不同机器的命令）可安全并行执行，大幅提升 Agent 任务运行速度。
 - 支持 **全局** 配置（一个模型负责所有调用）与 **组合** 配置（为 `全局`、`执行`、`思考`、`压缩` 每个角色分别选择模型和强度）；没有单独指定模型的角色使用全局模型（压缩角色会先使用思考模型）。
-- 每个模型可设置自己的推理强度（关闭、极低、低、中、高、超高、最高），包括每个强度的发送值、默认强度和可选显示名称；Anthropic 的强度可以是思考 token 预算。聊天中的强度开关、手机端的强度选择和 `gyll profile effort` 都可以设置强度。
+- 每个模型可设置自己的推理强度（关闭、极低、低、中、高、超高、最高），包括每个强度的发送值、默认强度和可选显示名称；Anthropic 的强度可以是思考 token 预算。聊天中的强度开关、手机端的强度选择和 `gyll config profile effort` 都可以设置强度。
 - 支持可复用 Agent Setting 配置档，保存模型 Profile、安全策略、工具、Skills、memory 和实验 workflow flags；Profile 激活期间的更改会自动写回。
 - 静默的重复循环守卫会中止并重试开始循环的模型回复（文本、推理或工具调用）。
 - 按 token 预算压缩历史，即使没有新的用户消息，长时间自主运行也会保持在上下文上限以内。
@@ -223,7 +223,7 @@ GyShell 的定位是“运行在真实终端中的持续执行系统”：
 ### 怎么选入口？
 
 - **桌面端**：主力全功能体验，适合日常开发。
-- **纯命令 CLI（`gyll`）**：面向 agent 的单次 JSON 命令；没有 TUI，也不会交互式询问。
+- **纯命令 CLI（`gyll`）**：让其他 agent 通过自己的 bash 工具使用 GyShell 的终端标签页和 agent。
 - **历史 TUI**：已废弃且不再提供支持。桌面安装包不再内置它。
 - **Mobile Web**：OpenClawd 风格远程对话控制，适合随时随地接管活跃会话。
 
@@ -259,14 +259,15 @@ npm run dev:mobile-web
 
 ## 纯命令 CLI（`gyll`）
 
-v1.7.0 新增的 `gyll` 是面向其他 Agent 的轻量纯命令 gateway 客户端。它通过稳定 JSON 输出覆盖常见的对话/会话、审批、终端、Profile 与强度、模型设置、Skill、Tool、memory 与 policy 操作。
+`gyll` 让其他 agent（Claude Code、Codex、Cursor 等）通过自己的 bash 工具在 GyShell 中工作：在本地和 SSH 标签页里执行命令并得到输出和退出码、修改远程主机上的文件、应答交互式程序、让服务保持运行，以及把任务交给 GyShell 自己的 agent。你在应用里能看到全部过程。
 
 先启动桌面端或 `gybackend`，并启用 WebSocket gateway：
 
 ```bash
 gyll status
-gyll session list
-gyll chat send --message "运行测试并总结" --wait
+gyll exec -t web -- 'cd /srv/app && make test'
+gyll agent run -- '在标签页 "web" 里运行测试并总结失败原因。'
+gyll skill install   # 让你的 agent 学会使用
 ```
 
 在源码仓库中开发时，在每条命令前加上 `npm --silent run cli --`（直接运行 CLI 源码）；`npm run build:cli` 用于构建可分发的 CLI。

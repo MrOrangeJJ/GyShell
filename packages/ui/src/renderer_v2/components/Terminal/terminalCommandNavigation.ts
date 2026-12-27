@@ -1,42 +1,16 @@
 import type { TerminalCommandAnnotation } from "./block/terminalBlockModel";
+import type { HighlightSegment } from "../../lib/textSearch";
 import {
-  findTextMatches,
-  splitTextForHighlights,
-  type HighlightSegment,
-  type TextSearchMatch,
-} from "../../lib/textSearch";
-
-const searchTokens = (query: string): string[] => [
-  ...new Set(query.trim().toLowerCase().split(/\s+/).filter(Boolean)),
-];
+  foldSearchText,
+  highlightWords,
+  matchesEveryWord,
+  parseSearchWords,
+} from "../../lib/wordSearch";
 
 export const getTerminalCommandSearchHighlights = (
   text: string,
   query: string,
-): HighlightSegment[] => {
-  const matches = searchTokens(query)
-    .flatMap((token) => findTextMatches(text, token))
-    .sort((left, right) => left.start - right.start);
-  const merged: TextSearchMatch[] = [];
-  for (const match of matches) {
-    const previous = merged.at(-1);
-    if (previous && match.start <= previous.end) {
-      previous.end = Math.max(previous.end, match.end);
-    } else {
-      merged.push({ ...match });
-    }
-  }
-  // Keep the first match visible even inside a long, otherwise truncated command.
-  const offset = Math.max(0, (merged[0]?.start || 0) - 12);
-  const segments = splitTextForHighlights(
-    text.slice(offset),
-    merged.map(({ start, end }) => ({
-      start: start - offset,
-      end: end - offset,
-    })),
-  );
-  return offset ? [{ text: "...", match: false }, ...segments] : segments;
-};
+): HighlightSegment[] => highlightWords(text, parseSearchWords(query));
 
 /** Only retained marker rows are navigable; rewritten rows belong to the latest boundary. */
 export const getNavigableTerminalAnnotations = (
@@ -64,7 +38,7 @@ export const filterTerminalCommands = (
   query: string,
   issuesOnly: boolean,
 ): TerminalCommandAnnotation[] => {
-  const tokens = searchTokens(query);
+  const words = parseSearchWords(query);
   return getNavigableTerminalAnnotations(annotations)
     .filter(({ activity, bufferPreview }) => {
       if (
@@ -75,9 +49,10 @@ export const filterTerminalCommands = (
       ) {
         return false;
       }
-      const searchable =
-        `${activity.intent || ""}\n${activity.command || ""}\n${bufferPreview || ""}`.toLowerCase();
-      return tokens.every((token) => searchable.includes(token));
+      return matchesEveryWord(
+        foldSearchText(activity.intent, activity.command, bufferPreview),
+        words,
+      );
     })
     .reverse();
 };

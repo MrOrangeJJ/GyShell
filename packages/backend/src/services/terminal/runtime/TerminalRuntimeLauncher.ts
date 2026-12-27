@@ -566,6 +566,7 @@ export class TerminalRuntimeLauncher {
     const runtime: BoundRuntime = {
       ptyId,
       runtimeGeneration: terminals.activateRuntime(terminalId),
+      startedAt: Date.now(),
     }
     const backend = backends.get(terminalType)
     shell.synchronizeProtocol(terminalId, backend, ptyId)
