@@ -69,6 +69,22 @@ runCase(
   },
 );
 
+runCase("a bar whose tabs are scrolled out of it uses those in sight", () => {
+  const bar = { left: 100, top: 10, width: 200, height: 28 };
+  const tabs = [
+    { tabId: "tab-a", rect: { left: 10, top: 10, width: 80, height: 28 } },
+    { tabId: "tab-b", rect: { left: 90, top: 10, width: 100, height: 28 } },
+    { tabId: "tab-c", rect: { left: 190, top: 10, width: 170, height: 28 } },
+  ];
+  const at = (clientX: number) => {
+    const hint = resolveHorizontalTabBarReorderHint(bar, tabs, "dragging-tab", clientX);
+    return `${hint?.position} ${hint?.anchorTabId} at ${hint?.indicatorRect.left}`;
+  };
+  assertEqual(at(102), "before tab-b at 99", "a tab that starts left of the bar");
+  assertEqual(at(20), "before tab-b at 99", "beside the bar, at its start");
+  assertEqual(at(298), "after tab-c at 299", "a tab that ends right of the bar");
+});
+
 runCase("compact menu rows preserve direct before anchors", () => {
   const hint = resolveCompactMenuTabReorderHint(
     { tabId: "tab-b", rect: { left: 30, top: 80, width: 160, height: 28 } },

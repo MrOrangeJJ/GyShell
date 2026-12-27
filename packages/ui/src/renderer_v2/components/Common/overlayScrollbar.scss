@@ -1,0 +1,81 @@
+.overlay-scroll-host {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+// Beside OverlayScrollbar: its own scrollbar is not shown, on any system.
+.overlay-scroll-area {
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none !important;
+  }
+}
+
+.overlay-scrollbar {
+  position: absolute;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity 0.12s;
+
+  &:not(.is-needed) {
+    display: none;
+  }
+  // It reaches a pixel over the splitter beside a panel. A splitter takes presses within 5px of it, unless they are on
+  // something that lies over it.
+  &.is-y {
+    top: 0;
+    right: -1px;
+    bottom: 0;
+    box-sizing: border-box;
+    width: calc(var(--scrollbar-size) + 1px);
+    padding-right: 1px;
+    // a finger drags it as well, instead of the page
+    touch-action: none;
+  }
+  &.is-x {
+    pointer-events: none;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+  }
+}
+
+.overlay-scroll-host:hover > .overlay-scrollbar,
+.overlay-scrollbar.is-scrolling,
+.overlay-scrollbar:has(.is-dragged) {
+  opacity: 1;
+}
+
+// As the app's scrollbars (styles/components/scrollbar.scss).
+.overlay-scrollbar-thumb {
+  box-sizing: border-box;
+  background-color: var(--scrollbar-thumb);
+  background-clip: content-box;
+
+  // it is a background, which high contrast would make that of the page
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+
+  .overlay-scrollbar.is-y > & {
+    width: 100%;
+    border: 0 solid transparent;
+    border-width: 0 var(--scrollbar-thumb-inset);
+    border-radius: calc(var(--scrollbar-size) / 2);
+
+    &:hover {
+      background-color: var(--scrollbar-thumb-hover);
+    }
+    &.is-dragged {
+      background-color: var(--scrollbar-thumb-active);
+    }
+  }
+  // A line at the bottom of the tabs, as the one that marks the shown tab at their top.
+  .overlay-scrollbar.is-x > & {
+    height: 100%;
+  }
+}

@@ -1,41 +1,33 @@
+// Two of the header's buttons (.tab-more-btn and its like), told apart by the color of the shown tab alone.
 .panel-tab-sync {
-  display: inline-flex;
+  display: flex;
   flex: none;
-  align-items: center;
-  gap: 1px;
-  margin-left: 6px;
 }
 
 .panel-tab-sync-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 20px;
-  padding: 0 6px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
   border: 0;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-radius: 4px;
+  background: transparent;
   color: var(--accent);
-  font: 11px/1 var(--font-ui);
+  line-height: 0;
   cursor: pointer;
 
-  > span {
-    max-width: 140px;
-    color: var(--fg);
-    overflow: hidden;
-    line-height: 1.4;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   &:hover,
   &[aria-expanded="true"] {
-    background: color-mix(in srgb, var(--accent) 26%, transparent);
+    background: color-mix(in srgb, var(--fg) 10%, transparent);
   }
   &:focus-visible {
     outline: 1px solid var(--accent);
-    outline-offset: 1px;
+    outline-offset: -1px;
   }
+  // a part of the button before it: further servers
   &.is-menu {
-    padding: 0 2px;
+    width: 11px;
+    margin-left: -3px;
   }
 }

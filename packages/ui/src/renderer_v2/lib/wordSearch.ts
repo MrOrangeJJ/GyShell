@@ -31,12 +31,19 @@ const ELLIPSIS = "...";
 const WIDE_CHARACTER =
   /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/;
 
+const columnsOf = (character: string): number =>
+  WIDE_CHARACTER.test(character) ? 2 : 1;
+
+/** How wide a text is, in columns of a Latin letter. */
+export const textColumns = (text: string): number =>
+  text.split("").reduce((sum, character) => sum + columnsOf(character), 0);
+
 /** The earliest start from which the text up to `end` fits in the columns; 0 when all of it does. */
 const startThatFits = (text: string, end: number, columns: number): number => {
   let start = end;
   let room = columns;
   while (start > 0) {
-    room -= WIDE_CHARACTER.test(text[start - 1]) ? 2 : 1;
+    room -= columnsOf(text[start - 1]);
     if (room < 0) break;
     start -= 1;
   }

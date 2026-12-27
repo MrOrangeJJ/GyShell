@@ -174,13 +174,10 @@
   padding: 12px;
 }
 
-.chat-history-search {
-  flex: 0 0 auto;
-  padding: 12px 12px 0;
-
-  .search-field {
-    height: 32px;
-  }
+.chat-history-search .search-field {
+  height: 34px;
+  padding: 0 14px;
+  gap: 8px;
 }
 
 .chat-history-notice {

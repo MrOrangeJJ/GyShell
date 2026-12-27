@@ -52,6 +52,8 @@ import type { SelectHandle } from "../../platform/windows/WindowsSelect";
 import { QueueManager } from "./Queue/QueueManager";
 import { QueueModeSwitch } from "./Queue/QueueModeSwitch";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
+import { PanelTabStrip } from "../Layout/PanelTabStrip";
+import type { PanelTabOption } from "../Layout/PanelTabMenu";
 import { resolvePanelTabBarMode } from "../Layout/panelHeaderPresentation";
 import type { QueueItem } from "../../stores/ChatQueueStore";
 import { ChatDraftStatus } from "./ChatDraftStatus";
@@ -881,6 +883,28 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
       richInputRef.current?.focus();
     }, [activeSessionId, focusRequest, store]);
 
+    const tabOptions: PanelTabOption[] = sessionIds
+      .map((sessionId) => store.chat.getSessionById(sessionId))
+      .filter(
+        (session): session is NonNullable<typeof session> =>
+          !!session,
+      )
+      .map((session) => ({
+        value: session.id,
+        label: formatChatPanelSessionTitle(session.title),
+        fullLabel: normalizeSessionTitleText(session.title),
+        trailing: renderChatSessionStatusDot(session.isSessionBusy),
+        trailingMeasureKey: session.isSessionBusy ? "running" : "",
+        onClose: () => {
+          if (onRequestCloseTabs) {
+            onRequestCloseTabs([session.id]);
+            return;
+          }
+          store.chat.closeSession(session.id);
+        },
+        closeTitle: t.common.close,
+      }));
+
     return (
       <div
         className={`panel panel-chat${isLayoutDragSource ? " is-dragging-source" : ""}`}
@@ -909,27 +933,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
               panelId={panelId}
               panelKind="chat"
               value={activeHeaderSession?.id || null}
-              options={sessionIds
-                .map((sessionId) => store.chat.getSessionById(sessionId))
-                .filter(
-                  (session): session is NonNullable<typeof session> =>
-                    !!session,
-                )
-                .map((session) => ({
-                  value: session.id,
-                  label: formatChatPanelSessionTitle(session.title),
-                  fullLabel: normalizeSessionTitleText(session.title),
-                  trailing: renderChatSessionStatusDot(session.isSessionBusy),
-                  trailingMeasureKey: session.isSessionBusy ? "running" : "",
-                  onClose: () => {
-                    if (onRequestCloseTabs) {
-                      onRequestCloseTabs([session.id]);
-                      return;
-                    }
-                    store.chat.closeSession(session.id);
-                  },
-                  closeTitle: t.common.close,
-                }))}
+              options={tabOptions}
               onChange={(sessionId) => void store.openTab("chat", sessionId)}
               labels={t.layout.tabSearch}
               actions={
@@ -952,11 +956,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
               }
             />
           ) : (
-            <div
-              className="chat-tabs"
-              data-layout-tab-bar="true"
-              data-layout-tab-panel-id={panelId}
-              data-layout-tab-kind="chat"
+            <PanelTabStrip
+              panelId={panelId}
+              panelKind="chat"
+              shownTabId={activeSessionId}
+              options={tabOptions}
+              labels={t.layout.tabSearch}
+              onChange={(sessionId) => void store.openTab("chat", sessionId)}
             >
               {sessionIds.map((sessionId, index) => {
                 const session = store.chat.getSessionById(sessionId);
@@ -996,7 +1002,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = observer(
                   </div>
                 );
               })}
-            </div>
+            </PanelTabStrip>
           )}
           <div className="chat-tabs-actions">
             <button

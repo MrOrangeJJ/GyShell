@@ -18,6 +18,8 @@ interface SearchFieldProps {
   /** Names the field: its placeholder and its accessible name. */
   label: string;
   clearLabel: string;
+  /** Said at its end while something is searched for, as how many were found. */
+  status?: string;
   className?: string;
   inputRef?: React.RefObject<HTMLInputElement>;
   /** The list the field operates, for screen readers. */
@@ -37,6 +39,7 @@ export const SearchField: React.FC<SearchFieldProps> = ({
   onChange,
   label,
   clearLabel,
+  status,
   className,
   inputRef,
   list,
@@ -56,10 +59,19 @@ export const SearchField: React.FC<SearchFieldProps> = ({
 
   const text = composed ?? value;
   return (
-    <div className={clsx("search-field", className)} title={label}>
+    <div
+      className={clsx("search-field", className)}
+      title={label}
+      onMouseDown={(event) => {
+        // a press beside the letters is one in the field as well
+        if (event.target === fieldRef.current) return;
+        event.preventDefault();
+        fieldRef.current?.focus();
+      }}
+    >
       <Search
         className="search-field-icon"
-        size={13}
+        size={12}
         strokeWidth={2}
         aria-hidden="true"
       />
@@ -114,14 +126,13 @@ export const SearchField: React.FC<SearchFieldProps> = ({
         onFocus={onFocus}
         onBlur={onBlur}
       />
+      {status ? <span className="search-field-status">{status}</span> : null}
       {text ? (
         <button
           type="button"
           className="search-field-clear"
           title={clearLabel}
           aria-label={clearLabel}
-          // the field keeps the keyboard
-          onMouseDown={(event) => event.preventDefault()}
           onClick={() => {
             onChange("");
             fieldRef.current?.focus();

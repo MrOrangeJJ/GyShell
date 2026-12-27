@@ -123,6 +123,23 @@ runCase(
   },
 );
 
+runCase("menus that open above stay below what belongs to the window", () => {
+  const placement = resolveFloatingMenuPlacement({
+    anchorRect: { left: 40, top: 300, width: 24, height: 28 },
+    menuWidth: 220,
+    menuHeight: 600,
+    viewportWidth: 900,
+    viewportHeight: 400,
+    viewportTop: 38,
+    gap: 1,
+    preferredMaxHeight: 420,
+  });
+
+  assertEqual(placement.direction, "above", "there is more room above");
+  assertEqual(placement.top, 46, "the menu should start below the top bar and the margin");
+  assertEqual(placement.maxHeight, 253, "the menu should end at its anchor");
+});
+
 runCase("floating menus clamp against the right viewport edge", () => {
   const placement = resolveFloatingMenuPlacement({
     anchorRect: { left: 780, top: 140, width: 80, height: 28 },

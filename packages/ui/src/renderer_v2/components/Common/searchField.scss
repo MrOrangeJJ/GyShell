@@ -1,3 +1,4 @@
+// One line of its container, from edge to edge, as a row of the list below it. The letters are those of the find bar.
 .search-field {
   display: flex;
   align-items: center;
@@ -5,24 +6,21 @@
   box-sizing: border-box;
   height: 26px;
   min-width: 0;
-  padding: 0 4px 0 7px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--app-bg) 60%, transparent);
-  color: var(--fg-muted);
-
-  &:hover {
-    border-color: var(--border-strong);
-  }
+  padding: 0 4px 0 9px;
+  border-bottom: 1px solid var(--border);
+  color: color-mix(in srgb, var(--fg) 55%, transparent);
+  cursor: text;
 
   &:focus-within {
-    border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+    border-bottom-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+    color: var(--accent);
   }
 }
 
+// As wide as the icons of the rows below, so that the letters line up.
 .search-field-icon {
-  flex: 0 0 auto;
+  flex: none;
+  margin: 0 1px;
 }
 
 .search-field-input {
@@ -35,14 +33,25 @@
   outline: none;
   background: transparent;
   color: var(--fg);
-  font-family: var(--font-ui);
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.02em;
   text-overflow: ellipsis;
 
   &::placeholder {
-    color: var(--fg-muted);
+    color: color-mix(in srgb, var(--fg) 45%, transparent);
     text-overflow: ellipsis;
   }
+}
+
+.search-field-status {
+  flex: none;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 
 .search-field-clear {
@@ -53,7 +62,7 @@
   height: 18px;
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: 2px;
   background: transparent;
   color: var(--fg-muted);
   cursor: pointer;

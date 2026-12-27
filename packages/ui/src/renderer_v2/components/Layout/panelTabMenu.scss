@@ -1,0 +1,169 @@
+.gyshell-compact-tab-menu {
+  box-sizing: border-box;
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  // a stack of tabs (tab rows, square corners), lifted like every other menu
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--panel-bg) 96%, black 4%);
+  box-shadow: var(--menu-shadow);
+  z-index: 2000;
+  // also where it lies over a header that moves the window (Linux)
+  -webkit-app-region: no-drag;
+}
+
+.gyshell-compact-tab-filter {
+  flex: none;
+  gap: var(--compact-tab-item-gap);
+  padding: 0 6px 0 var(--compact-tab-inline-padding);
+
+  // it has the keyboard as long as the menu is open: nothing to point out
+  &:focus-within {
+    border-bottom-color: var(--border);
+    color: color-mix(in srgb, var(--fg) 55%, transparent);
+  }
+}
+
+.gyshell-compact-tab-list-host {
+  flex: 0 1 auto;
+  display: flex;
+
+  // says that there are more, before the pointer is there
+  > .overlay-scrollbar {
+    opacity: 1;
+  }
+}
+
+.gyshell-compact-tab-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  outline: none;
+}
+
+.gyshell-compact-tab-empty {
+  padding: 8px var(--compact-tab-inline-padding);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+// Lower than a tab in a header: there are many of them.
+.gyshell-compact-tab-option {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  color: var(--fg-muted);
+  display: flex;
+  align-items: stretch;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: var(--panel-tab-font-size);
+  font-weight: var(--panel-tab-font-weight);
+  letter-spacing: var(--panel-tab-letter-spacing);
+  line-height: var(--panel-tab-line-height);
+  text-transform: uppercase;
+  user-select: none;
+
+  &:last-child {
+    border-bottom: 0;
+  }
+  // The shown tab, marked at the side as in the Tab List: the line at the top is for tabs beside each other.
+  &.is-active {
+    background: var(--panel-bg-2);
+    color: var(--accent);
+
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 2px;
+      background: var(--accent);
+    }
+  }
+  // Where the pointer or the keyboard is, whichever moved last.
+  &.is-cursor {
+    background: color-mix(in srgb, var(--accent) 16%, var(--panel-bg));
+    color: var(--fg);
+  }
+  &.is-cursor.is-active {
+    color: var(--accent);
+  }
+}
+
+.gyshell-compact-tab-option-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 var(--compact-tab-inline-padding);
+  display: flex;
+  align-items: center;
+  gap: var(--compact-tab-item-gap);
+
+  // no button after it: what is at its end keeps clear of the scrollbar
+  &:last-child {
+    padding-right: 11px;
+  }
+}
+
+.gyshell-compact-tab-option-label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  // the letters are as high as the line: room for what goes below it
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// An address that was found: the title gives way to it, down to a part that still tells the tabs apart.
+.gyshell-compact-tab-option-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--fg) 62%, transparent);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+// The button ends where the scrollbar begins.
+.gyshell-compact-tab-option-actions-rail {
+  flex: 0 0 24px;
+  margin-left: -4px;
+  display: flex;
+  align-items: center;
+}
+
+.gyshell-compact-tab-option-close {
+  height: var(--panel-tab-close-size);
+  width: var(--panel-tab-close-size);
+  box-sizing: border-box;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  color: var(--fg-faint);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+
+  // as in a tab: on the shown one, and where the pointer is
+  .gyshell-compact-tab-option.is-active &,
+  .gyshell-compact-tab-option.is-cursor & {
+    opacity: 0.74;
+  }
+  .gyshell-compact-tab-option &:hover {
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    border-color: color-mix(in srgb, var(--fg) 12%, transparent);
+    color: var(--fg);
+    opacity: 1;
+  }
+}

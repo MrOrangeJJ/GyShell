@@ -1304,8 +1304,11 @@ export const LayoutWorkspace: React.FC<LayoutWorkspaceProps> = observer(
             (entry): entry is { tabId: string; rect: DOMRect } => !!entry,
           );
 
+        // tabs that are scrolled go no further than the part they are scrolled in
+        const tabsElement =
+          tabBarElement.querySelector(".panel-tab-strip-bar") ?? tabBarElement;
         return resolveHorizontalTabBarReorderHint(
-          tabBarElement.getBoundingClientRect(),
+          tabsElement.getBoundingClientRect(),
           tabElements,
           draggingTabId,
           clientX,

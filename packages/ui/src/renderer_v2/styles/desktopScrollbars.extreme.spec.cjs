@@ -18,6 +18,8 @@ const styles = [
   'components/FileSystem/filesystem', 'components/Monitor/monitor',
   'components/Terminal/terminal', 'components/Terminal/xtermView',
   'components/Terminal/block/terminalBlock', 'components/Settings/settings',
+  'components/Common/overlayScrollbar', 'components/Layout/panelTabStrip',
+  'components/Layout/panelTabMenu', 'components/ListPanel/listPanel',
 ].map(file => sass.compile(path.join(renderer, `${file}.scss`), { logger: sass.Logger.silent }).css)
 
 // An unstyled scroller in this same window is the native thin reference.
@@ -70,14 +72,16 @@ async function check() {
     for (const area of ['rich-input-image-strip', 'filesystem-list', 'settings-content']) {
       assert.equal((await measure(area)).x, horizontal, `${osName} ${area} horizontal slot`)
     }
-    for (const strip of ['chat-tabs', 'terminal-tabs-bar', 'monitor-tabs-bar', 'filesystem-tabs-bar']) {
-      assert.equal((await measure(strip)).x, 0, `${osName} ${strip} stays hidden`)
-      assert.ok(await evaluate('surface.scrollWidth > surface.clientWidth && (surface.scrollLeft = 20) > 0 && surface.scrollLeft > 0'))
+    // under an OverlayScrollbar: it scrolls, and no scrollbar takes room beside what it shows
+    for (const [area, axis] of [['panel-tab-strip-bar', 'Left'], ['list-panel-body', 'Top'], ['gyshell-compact-tab-list', 'Top']]) {
+      const actual = await measure(`${area} overlay-scroll-area`)
+      assert.deepEqual([actual.x, actual.y], [0, 0], `${osName} ${area} has no scrollbar of its own`)
+      assert.equal(await evaluate(`surface.scroll${axis} = 20; surface.scroll${axis}`), 20)
     }
     await measure('monitor-panel-body')
     assert.equal(await evaluate("surface.firstChild.style.height = '1px'; surface.offsetWidth - surface.clientWidth"), 0)
     await evaluate("surface.firstChild.style.height = ''")
-    console.log(`${osName}: vertical ${vertical}px, horizontal ${horizontal}px; hidden tab strips still scroll`)
+    console.log(`${osName}: vertical ${vertical}px, horizontal ${horizontal}px; areas under an overlay scrollbar still scroll`)
   }
 
   // Actual mouse input on a Chromium thumb, not scrollTop assignments. Use
@@ -111,6 +115,8 @@ async function check() {
   await web.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] })
   assert.ok(await evaluate("matchMedia('(forced-colors: active)').matches"))
   assert.equal((await measure('settings-content')).size, 'auto', 'forced colors uses native controls')
+  assert.ok(await evaluate(`(() => { surface.className = 'overlay-scrollbar-thumb'; surface.style.color = 'CanvasText';
+    const { backgroundColor, color } = getComputedStyle(surface); return backgroundColor === color })()`), 'forced colors: an overlay scrollbar has the color of text')
   console.log('PASS native two-axis drag, Classic 6px thumb/14px drag target, touch and forced colors')
 }
 

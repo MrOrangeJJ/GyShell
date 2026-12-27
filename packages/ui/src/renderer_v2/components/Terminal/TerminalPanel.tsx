@@ -27,6 +27,8 @@ import {
 } from "../../lib/terminalConnectionModel";
 import { useTerminalSessionTitles } from "./useTerminalSessionTitles";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
+import { PanelTabStrip } from "../Layout/PanelTabStrip";
+import type { PanelTabOption } from "../Layout/PanelTabMenu";
 import { TerminalAddButton } from "./TerminalAddButton";
 import { resolvePanelTabBarMode } from "../Layout/panelHeaderPresentation";
 import { resolveTerminalTabIcon } from "./terminalTabIcons";
@@ -99,16 +101,6 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
     );
     const activeTab =
       tabs.find((tab) => tab.id === activeTabId) || tabs[0] || null;
-    const activeIconKind = activeTab
-      ? getTerminalConnectionIconKind(activeTab.config.type)
-      : "generic";
-    const ActiveIcon = resolveTerminalTabIcon(activeIconKind);
-    const activeRuntimeIndicatorState = activeTab
-      ? resolveTerminalRuntimeIndicatorState(
-          activeTab.config.type,
-          activeTab.runtimeState || "initializing",
-        )
-      : "inactive";
     const resolvedCommandDraftShortcut = resolveCommandDraftShortcut(
       store.settings?.terminal?.commandDraftShortcut ??
         getDefaultCommandDraftShortcut(),
@@ -277,6 +269,43 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
       terminalViewRefs.current[focusRequest.tabId]?.focusInput();
     }, [activeTabId, focusRequest, store]);
 
+    const tabOptions: PanelTabOption[] = tabs.map((tab) => {
+      const iconKind = getTerminalConnectionIconKind(tab.config.type);
+      const Icon = resolveTerminalTabIcon(iconKind);
+      const runtimeIndicatorState =
+        resolveTerminalRuntimeIndicatorState(
+          tab.config.type,
+          tab.runtimeState || "initializing",
+        );
+      return {
+        value: tab.id,
+        label: tab.title,
+        detail: describeTerminalAddress(tab) ?? undefined,
+        measureKey: tab.title,
+        leading: (
+          <span className="tab-icon">
+            <Icon size={14} strokeWidth={2} />
+          </span>
+        ),
+        leadingMeasureKey: iconKind,
+        trailing: (
+          <span
+            className={`tab-runtime-state tab-runtime-state-${runtimeIndicatorState}`}
+            title={tab.runtimeState || "initializing"}
+          />
+        ),
+        trailingMeasureKey: runtimeIndicatorState,
+        onClose: () => {
+          if (onRequestCloseTabs) {
+            onRequestCloseTabs([tab.id]);
+            return;
+          }
+          void store.closeTab(tab.id);
+        },
+        closeTitle: t.common.close,
+      };
+    });
+
     return (
       <div
         className={`panel panel-terminal${isLayoutDragSource ? " is-dragging-source" : ""}`}
@@ -302,61 +331,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
               panelId={panelId}
               panelKind="terminal"
               value={activeTab?.id || null}
-              options={tabs.map((tab) => {
-                const iconKind = getTerminalConnectionIconKind(tab.config.type);
-                const Icon = resolveTerminalTabIcon(iconKind);
-                const runtimeIndicatorState =
-                  resolveTerminalRuntimeIndicatorState(
-                    tab.config.type,
-                    tab.runtimeState || "initializing",
-                  );
-                return {
-                  value: tab.id,
-                  label: tab.title,
-                  detail: describeTerminalAddress(tab) ?? undefined,
-                  measureKey: tab.title,
-                  leading: (
-                    <span className="tab-icon">
-                      <Icon size={14} strokeWidth={2} />
-                    </span>
-                  ),
-                  leadingMeasureKey: iconKind,
-                  trailing: (
-                    <span
-                      className={`tab-runtime-state tab-runtime-state-${runtimeIndicatorState}`}
-                      title={tab.runtimeState || "initializing"}
-                    />
-                  ),
-                  trailingMeasureKey: runtimeIndicatorState,
-                  onClose: () => {
-                    if (onRequestCloseTabs) {
-                      onRequestCloseTabs([tab.id]);
-                      return;
-                    }
-                    void store.closeTab(tab.id);
-                  },
-                  closeTitle: t.common.close,
-                };
-              })}
+              options={tabOptions}
               onChange={(tabId) => void store.openTab("terminal", tabId)}
               labels={t.layout.tabSearch}
-              leading={
-                activeTab ? (
-                  <span className="tab-icon">
-                    <ActiveIcon size={14} strokeWidth={2} />
-                  </span>
-                ) : null
-              }
-              leadingMeasureKey={activeIconKind}
-              trailing={
-                activeTab ? (
-                  <span
-                    className={`tab-runtime-state tab-runtime-state-${activeRuntimeIndicatorState}`}
-                    title={activeTab.runtimeState || "initializing"}
-                  />
-                ) : null
-              }
-              trailingMeasureKey={activeRuntimeIndicatorState}
               actions={
                 activeTab ? (
                   <button
@@ -377,11 +354,13 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
               }
             />
           ) : (
-            <div
-              className="terminal-tabs-bar"
-              data-layout-tab-bar="true"
-              data-layout-tab-panel-id={panelId}
-              data-layout-tab-kind="terminal"
+            <PanelTabStrip
+              panelId={panelId}
+              panelKind="terminal"
+              shownTabId={activeTabId}
+              options={tabOptions}
+              labels={t.layout.tabSearch}
+              onChange={(tabId) => void store.openTab("terminal", tabId)}
             >
               {tabs.map((tab, index) => {
                 const isActive = tab.id === activeTabId;
@@ -433,7 +412,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = observer(
                   </div>
                 );
               })}
-            </div>
+            </PanelTabStrip>
           )}
 
           <div className="terminal-tabs-actions">

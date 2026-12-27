@@ -1,6 +1,6 @@
 import React from "react";
 import { observer } from "mobx-react-lite";
-import { ChevronDown, LocateFixed } from "lucide-react";
+import { ChevronDown, Locate } from "lucide-react";
 import type { AppStore } from "../../stores/AppStore";
 import { describeTerminalAddress } from "../../lib/terminalConnectionModel";
 import { FloatingContextMenu } from "../Common/FloatingContextMenu";
@@ -16,12 +16,9 @@ interface PanelTabSyncButtonProps {
   panelId: string;
 }
 
-/** Up to this panel width the target is named by the tooltip only. */
-const ICON_ONLY_UP_TO_PX = 340;
-
 /**
  * Brings the server of the terminal used last into a file or monitor panel that shows another one; it is there only
- * then, and says where it leads. Terminal panels that show further servers are in the menu beside it.
+ * then, and its tooltip says where it leads. Terminal panels that show further servers are in the menu beside it.
  */
 export const PanelTabSyncButton: React.FC<PanelTabSyncButtonProps> = observer(
   ({ store, kind, panelId }) => {
@@ -73,8 +70,6 @@ export const PanelTabSyncButton: React.FC<PanelTabSyncButtonProps> = observer(
 
     const [first] = targets;
     const label = labels.show(titleOf(first));
-    const isIconOnly =
-      (layout.getPanelRect(panelId)?.width ?? 0) <= ICON_ONLY_UP_TO_PX;
     return (
       <div
         className="panel-tab-sync"
@@ -90,8 +85,7 @@ export const PanelTabSyncButton: React.FC<PanelTabSyncButtonProps> = observer(
             show(first, event.currentTarget.closest(".panel"))
           }
         >
-          <LocateFixed size={13} strokeWidth={2} aria-hidden="true" />
-          {isIconOnly ? null : <span>{titleOf(first)}</span>}
+          <Locate size={14} strokeWidth={2} aria-hidden="true" />
         </button>
         {hasMenu ? (
           <button
@@ -104,7 +98,7 @@ export const PanelTabSyncButton: React.FC<PanelTabSyncButtonProps> = observer(
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((open) => !open)}
           >
-            <ChevronDown size={12} strokeWidth={2.2} aria-hidden="true" />
+            <ChevronDown size={10} strokeWidth={2.4} aria-hidden="true" />
           </button>
         ) : null}
         {menuOpen && hasMenu && menuButtonRef.current ? (

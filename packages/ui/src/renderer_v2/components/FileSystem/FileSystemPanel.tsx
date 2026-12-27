@@ -54,7 +54,8 @@ import { PanelFindBar } from "../Common/PanelFindBar";
 import { describeTerminalAddress } from "../../lib/terminalConnectionModel";
 import { CompactPanelTabSelect } from "../Layout/CompactPanelTabSelect";
 import { PanelTabSyncButton } from "../Layout/PanelTabSyncButton";
-import { useShownTabInView } from "../Layout/useShownTabInView";
+import { PanelTabStrip } from "../Layout/PanelTabStrip";
+import type { PanelTabOption } from "../Layout/PanelTabMenu";
 import {
   resolveFilesystemToolbarMode,
   resolvePanelTabBarMode,
@@ -526,7 +527,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
     const activeTab =
       tabs.find((tab) => tab.id === activeTabId) || tabs[0] || null;
     const activeTerminalId = activeTab?.id || null;
-    const tabBarRef = useShownTabInView(activeTerminalId);
     const isActiveTerminalLocal = activeTab?.config?.type === "local";
     const activeState = activeTerminalId
       ? stateByTabId[activeTerminalId] || createInitialTabState()
@@ -2043,7 +2043,6 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
             <div className="panel-tab-drag-handle" aria-hidden="true">
               <GripVertical size={12} strokeWidth={2.4} />
             </div>
-            <div className="filesystem-tabs-bar" />
           </div>
           <div className="panel-body filesystem-panel-body">
             <div className="filesystem-empty-state">
@@ -2053,6 +2052,23 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
         </div>
       );
     }
+
+    const tabOptions: PanelTabOption[] = tabs.map((tab) => ({
+      value: tab.id,
+      label: tab.title,
+      detail: describeTerminalAddress(tab) ?? undefined,
+      leading: (
+        <span className="filesystem-tab-icon">
+          <Folder size={14} strokeWidth={2} />
+        </span>
+      ),
+      trailing: (
+        <span
+          className={`tab-runtime-state tab-runtime-state-${(tab.runtimeState || "initializing") === "ready" ? "ready" : "inactive"}`}
+          title={tab.runtimeState || "initializing"}
+        />
+      ),
+    }));
 
     return (
       <div
@@ -2119,45 +2135,18 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
               panelId={panelId}
               panelKind="filesystem"
               value={activeTerminalId}
-              options={tabs.map((tab) => ({
-                value: tab.id,
-                label: tab.title,
-                detail: describeTerminalAddress(tab) ?? undefined,
-                leading: (
-                  <span className="filesystem-tab-icon">
-                    <Folder size={14} strokeWidth={2} />
-                  </span>
-                ),
-                trailing: (
-                  <span
-                    className={`tab-runtime-state tab-runtime-state-${(tab.runtimeState || "initializing") === "ready" ? "ready" : "inactive"}`}
-                    title={tab.runtimeState || "initializing"}
-                  />
-                ),
-              }))}
+              options={tabOptions}
               labels={t.layout.tabSearch}
               onChange={onSelectTab}
-              leading={
-                <span className="filesystem-tab-icon">
-                  <Folder size={14} strokeWidth={2} />
-                </span>
-              }
-              trailing={
-                activeTab ? (
-                  <span
-                    className={`tab-runtime-state tab-runtime-state-${(activeTab.runtimeState || "initializing") === "ready" ? "ready" : "inactive"}`}
-                    title={activeTab.runtimeState || "initializing"}
-                  />
-                ) : null
-              }
             />
           ) : (
-            <div
-              ref={tabBarRef}
-              className="filesystem-tabs-bar"
-              data-layout-tab-bar="true"
-              data-layout-tab-panel-id={panelId}
-              data-layout-tab-kind="filesystem"
+            <PanelTabStrip
+              panelId={panelId}
+              panelKind="filesystem"
+              shownTabId={activeTerminalId}
+              options={tabOptions}
+              labels={t.layout.tabSearch}
+              onChange={onSelectTab}
             >
               {tabs.map((tab, index) => {
                 const isActive = tab.id === activeTerminalId;
@@ -2191,7 +2180,7 @@ export const FileSystemPanel: React.FC<FileSystemPanelProps> = observer(
                   </div>
                 );
               })}
-            </div>
+            </PanelTabStrip>
           )}
           <div className="filesystem-tabs-actions">
             <PanelTabSyncButton

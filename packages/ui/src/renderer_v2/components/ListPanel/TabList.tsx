@@ -39,6 +39,7 @@ import {
   type FloatingContextMenuAnchor,
   type FloatingContextMenuItem,
 } from "../Common/FloatingContextMenu";
+import { OverlayScrollbar } from "../Common/OverlayScrollbar";
 import { MarkedText, SearchField } from "../Common/SearchField";
 import type { HighlightSegment } from "../../lib/textSearch";
 import { ChatHistoryPanel } from "../Chat/ChatHistoryPanel";
@@ -145,6 +146,11 @@ export const TabList: React.FC<TabListProps> = observer(
     const listId = React.useId();
     const rootRef = React.useRef<HTMLDivElement | null>(null);
     const listRef = React.useRef<HTMLDivElement | null>(null);
+    const [listElement, setListState] = React.useState<HTMLDivElement | null>(null);
+    const setListElement = React.useCallback((element: HTMLDivElement | null) => {
+      listRef.current = element;
+      setListState(element);
+    }, []);
     const inputRef = React.useRef<HTMLInputElement>(null);
     // what had the keyboard before the search field took it
     const openerRef = React.useRef<HTMLElement | null>(null);
@@ -1000,44 +1006,47 @@ export const TabList: React.FC<TabListProps> = observer(
           </div>
         ) : null}
 
-        <div
-          ref={listRef}
-          id={listId}
-          className="list-panel-body"
-          data-list-panel-mode={mode}
-          {...(entries.length > 0
-            ? { role: "listbox", "aria-label": labels.label }
-            : {})}
-        >
-          {isSearching
-            ? groups.map((group) => (
-                <div
-                  key={group.id}
-                  role="group"
-                  aria-labelledby={`${listId}-${group.id}`}
-                >
+        <div className="list-panel-body-host overlay-scroll-host">
+          <div
+            ref={setListElement}
+            id={listId}
+            className="list-panel-body overlay-scroll-area"
+            data-list-panel-mode={mode}
+            {...(entries.length > 0
+              ? { role: "listbox", "aria-label": labels.label }
+              : {})}
+          >
+            {isSearching
+              ? groups.map((group) => (
                   <div
-                    className="list-panel-group"
-                    id={`${listId}-${group.id}`}
-                    role="presentation"
+                    key={group.id}
+                    role="group"
+                    aria-labelledby={`${listId}-${group.id}`}
                   >
-                    <span>{groupLabels[group.id]}</span>
-                    <span className="list-panel-group-count">
-                      {group.total}
-                    </span>
+                    <div
+                      className="list-panel-group"
+                      id={`${listId}-${group.id}`}
+                      role="presentation"
+                    >
+                      <span>{groupLabels[group.id]}</span>
+                      <span className="list-panel-group-count">
+                        {group.total}
+                      </span>
+                    </div>
+                    {group.entries.map((entry) => renderEntry(entry, nextIndex++))}
                   </div>
-                  {group.entries.map((entry) => renderEntry(entry, nextIndex++))}
-                </div>
-              ))
-            : entries.map(renderEntry)}
-          {isLoadingHistory ? (
-            <div className="list-panel-loading">
-              <LoaderCircle size={12} aria-hidden="true" />
-              {labels.loadingHistory}
-            </div>
-          ) : entries.length === 0 ? (
-            <div className="list-panel-empty">{emptyLabel}</div>
-          ) : null}
+                ))
+              : entries.map(renderEntry)}
+            {isLoadingHistory ? (
+              <div className="list-panel-loading">
+                <LoaderCircle size={12} aria-hidden="true" />
+                {labels.loadingHistory}
+              </div>
+            ) : entries.length === 0 ? (
+              <div className="list-panel-empty">{emptyLabel}</div>
+            ) : null}
+          </div>
+          <OverlayScrollbar scroller={listElement} axis="y" />
         </div>
         <div className="list-panel-visually-hidden" role="status">
           {isSearching && !isLoadingHistory

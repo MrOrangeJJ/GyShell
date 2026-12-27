@@ -14,6 +14,8 @@ interface FloatingMenuPlacementInput {
   menuHeight: number;
   viewportWidth: number;
   viewportHeight: number;
+  /** Where the room for menus begins, below what belongs to the window. */
+  viewportTop?: number;
   margin?: number;
   gap?: number;
   preferredMaxHeight?: number;
@@ -50,6 +52,7 @@ export const resolveFloatingMenuPlacement = ({
   menuHeight,
   viewportWidth,
   viewportHeight,
+  viewportTop = 0,
   margin = 8,
   gap = 4,
   preferredMaxHeight = 300,
@@ -70,10 +73,8 @@ export const resolveFloatingMenuPlacement = ({
     0,
     resolvedViewportHeight - anchorBottom - resolvedGap - resolvedMargin,
   );
-  const availableAbove = Math.max(
-    0,
-    anchorRect.top - resolvedGap - resolvedMargin,
-  );
+  const minTop = Math.max(0, normalizeFinite(viewportTop, 0)) + resolvedMargin;
+  const availableAbove = Math.max(0, anchorRect.top - resolvedGap - minTop);
   const resolvedMaxWidth = Math.max(
     0,
     resolvedViewportWidth - resolvedMargin * 2,
@@ -103,12 +104,12 @@ export const resolveFloatingMenuPlacement = ({
     direction === "below"
       ? clamp(
           anchorBottom + resolvedGap,
-          resolvedMargin,
+          minTop,
           resolvedViewportHeight - resolvedMargin - renderedHeight,
         )
       : clamp(
           anchorRect.top - resolvedGap - renderedHeight,
-          resolvedMargin,
+          minTop,
           resolvedViewportHeight - resolvedMargin - renderedHeight,
         );
   const left = clamp(

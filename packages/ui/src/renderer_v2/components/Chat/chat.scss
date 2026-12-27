@@ -77,22 +77,6 @@ body.chat-drag-selection-suppressed * {
 }
 
 /* Chat Tabs */
-.chat-tabs {
-  display: flex;
-  align-items: center;
-  gap: 0;
-  flex: 1;
-  min-width: 0;
-  height: var(--panel-tab-header-height);
-  overflow-x: auto;
-  scrollbar-width: none; /* Firefox */
-  -ms-overflow-style: none; /* IE and Edge */
-
-  &::-webkit-scrollbar {
-    display: none !important; /* Hide scrollbar for Chrome, Safari and Opera */
-  }
-}
-
 .chat-tab {
   height: var(--panel-tab-header-height);
   padding: 0 5px; /* Reduced further */

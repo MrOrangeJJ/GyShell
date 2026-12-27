@@ -1,18 +1,15 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  buildCompactPanelTabMeasureSignature,
-  resolveCompactPanelTabMenuScrollbarCompensation,
-} from "./compactPanelTabMeasure";
+import { buildCompactPanelTabMeasureSignature } from "./compactPanelTabMeasure";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const compactTabStylesheet = readFileSync(
   join(currentDir, "compactPanelTabSelect.scss"),
   "utf8",
 );
-const compactTabComponent = readFileSync(
-  join(currentDir, "CompactPanelTabSelect.tsx"),
+const compactTabMenu = readFileSync(
+  join(currentDir, "PanelTabMenu.tsx"),
   "utf8",
 );
 
@@ -116,8 +113,8 @@ runCase(
   "portaled compact tab menus keep the panel-kind spacing variables",
   () => {
     assertMatch(
-      compactTabComponent,
-      /className="gyshell-compact-tab-menu"[\s\S]*data-layout-tab-kind=\{panelKind\}/,
+      compactTabMenu,
+      /className="gyshell-compact-tab-menu"\s+data-layout-tab-kind=\{panelKind\}/,
       "portaled compact tab menus should carry panelKind for kind-specific CSS variables",
     );
 
@@ -192,46 +189,6 @@ runCase(
       local,
       remote,
       "icon-kind changes should invalidate compact width measurements when callers provide measure keys",
-    );
-  },
-);
-
-runCase(
-  "scrollable compact tab menus compensate for the scrollbar gutter externally",
-  () => {
-    const compensation = resolveCompactPanelTabMenuScrollbarCompensation({
-      clientWidth: 232,
-      offsetWidth: 249,
-      clientHeight: 180,
-      scrollHeight: 264,
-      borderLeftWidth: 1,
-      borderRightWidth: 1,
-    });
-
-    assertEqual(
-      compensation,
-      15,
-      "vertical scrollbar width should be added outside the measured tab content width",
-    );
-  },
-);
-
-runCase(
-  "compact tab menus add no extra width when they do not overflow vertically",
-  () => {
-    const compensation = resolveCompactPanelTabMenuScrollbarCompensation({
-      clientWidth: 232,
-      offsetWidth: 249,
-      clientHeight: 264,
-      scrollHeight: 264,
-      borderLeftWidth: 1,
-      borderRightWidth: 1,
-    });
-
-    assertEqual(
-      compensation,
-      0,
-      "menus without vertical overflow should keep the same width as the trigger shell",
     );
   },
 );

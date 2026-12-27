@@ -43,21 +43,6 @@
   cursor: grabbing;
 }
 
-.monitor-tabs-bar {
-  flex: 1;
-  min-width: 0;
-  height: var(--panel-tab-header-height);
-  display: flex;
-  align-items: center;
-  overflow-x: auto;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.monitor-tabs-bar::-webkit-scrollbar {
-  display: none !important;
-}
-
 .monitor-tab {
   height: var(--panel-tab-header-height);
   padding: 0 7px;

@@ -38,21 +38,6 @@
   cursor: grabbing;
 }
 
-.filesystem-tabs-bar {
-  flex: 1;
-  min-width: 0;
-  height: var(--panel-tab-header-height);
-  display: flex;
-  align-items: center;
-  overflow-x: auto;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.filesystem-tabs-bar::-webkit-scrollbar {
-  display: none !important;
-}
-
 .filesystem-tabs-actions {
   display: inline-flex;
   align-items: center;

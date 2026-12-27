@@ -1,0 +1,47 @@
+.panel-tab-strip {
+  flex: 1;
+  min-width: 0;
+  height: var(--panel-tab-header-height);
+  display: flex;
+  align-items: stretch;
+
+  // Beside the tabs it is one more control, not a part of the shown tab as in the compact mode.
+  > .gyshell-compact-tab-stack-toggle:not(.is-open):not(:hover) {
+    background: transparent;
+    color: var(--fg-muted);
+  }
+}
+
+.panel-tab-strip-host {
+  flex: 1;
+  display: flex;
+}
+
+// Tabs that go on beyond an end fade out there, instead of being cut off by the button beside them.
+.panel-tab-strip-bar {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  --fade-before: 0px;
+  --fade-after: 0px;
+
+  &.has-more-before {
+    --fade-before: 18px;
+  }
+  &.has-more-after {
+    --fade-after: 18px;
+  }
+  &.has-more-before,
+  &.has-more-after {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 var(--fade-before),
+      #000 calc(100% - var(--fade-after)),
+      transparent
+    );
+  }
+}

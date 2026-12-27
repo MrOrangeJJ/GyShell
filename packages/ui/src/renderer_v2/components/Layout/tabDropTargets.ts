@@ -20,8 +20,13 @@ export const resolveHorizontalTabBarReorderHint = (
   tabBarRect: Pick<LayoutRect, 'left' | 'top' | 'width' | 'height'>,
   tabAnchors: MeasuredTabAnchor[],
   draggingTabId: string,
-  clientX: number,
+  pointerX: number,
 ): ResolvedTabDropHint | null => {
+  // Tabs may be scrolled out of the bar: neither the pointer beside it nor the indicator means one of those.
+  const barRight = tabBarRect.left + tabBarRect.width
+  const clampToBar = (x: number): number =>
+    Math.min(Math.max(x, tabBarRect.left), barRight)
+  const clientX = clampToBar(pointerX)
   const orderedAnchors = tabAnchors
     .filter((anchor) => anchor.tabId !== draggingTabId)
     .sort((a, b) => a.rect.left - b.rect.left)
@@ -32,7 +37,7 @@ export const resolveHorizontalTabBarReorderHint = (
     tabBarRect.height - TAB_BAR_INDICATOR_INSET_Y * 2,
   )
   const buildIndicatorRect = (left: number): LayoutRect => ({
-    left: Math.round(left - 1),
+    left: Math.round(clampToBar(left) - 1),
     top: Math.round(indicatorTop),
     width: 2,
     height: Math.round(indicatorHeight),

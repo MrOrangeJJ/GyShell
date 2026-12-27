@@ -61,10 +61,8 @@
 }
 
 .list-panel-search {
-  flex: 0 0 auto;
-  padding: 2px 4px 4px;
+  flex: none;
   background: color-mix(in srgb, var(--panel-bg) 88%, var(--app-bg));
-  border-bottom: 1px solid var(--border);
 }
 
 .list-panel-mode-tabs {
@@ -164,6 +162,11 @@
 .list-panel-add:hover {
   background: color-mix(in srgb, var(--fg) 8%, transparent);
   color: var(--fg);
+}
+
+.list-panel-body-host {
+  flex: 1;
+  display: flex;
 }
 
 .list-panel-body {

@@ -144,7 +144,7 @@
   background: color-mix(in srgb, var(--accent) 92%, white);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
   pointer-events: none;
-  z-index: 24;
+  z-index: 2001; // over the list of tabs (panelTabMenu.scss) as well
 }
 
 .gyshell-layout-drop-actions {
