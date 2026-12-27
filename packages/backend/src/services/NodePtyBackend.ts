@@ -1,6 +1,6 @@
 import { takeOverFileAttributes } from './terminal/filesystem/fileAttributes'
 import { BASH_PROMPT_MARKS, ZSH_PROMPT_MARKS } from './terminal/shell/promptMarks'
-import * as pty from 'node-pty'
+import type { IPty } from 'node-pty'
 import { buildLocalShellEnvironment } from './terminal/localShellEnvironment'
 import {
   buildPackagedCliFishInitCommand,
@@ -56,6 +56,7 @@ import {
   type WindowsPtyBackend,
   type WindowsPromptMarkerState,
 } from './windowsPowerShellTracking'
+import { answerDeviceQuestion, describeRefusedShell, resolveNodePty } from './localPty'
 import {
   buildCommandProtocolMarkerPrefix,
   buildInitializationReadyMarker,
@@ -64,6 +65,7 @@ import {
   buildBashDebugTrapRecovery,
   buildUnixCommandDispatcherScript,
   consumeInitializationReadyRecord,
+  WINPTY_LINE_ENDS,
 } from './terminal/CommandStreamProtocol'
 import {
   DEFAULT_COMPLETED_RUNTIME_RETENTION_MS,
@@ -75,10 +77,15 @@ import {
 const execFileAsync = promisify(execFile)
 
 interface PtyInstance extends CompletedRuntimeWithEviction {
-  pty: pty.IPty
+  pty: IPty
   dataCallbacks: Set<(data: string) => void>
   exitCallbacks: Set<(code: number) => void>
   pendingData: string
+  /** The next three are used on Windows only. */
+  hasPrinted?: boolean
+  /** The size asked for last, which is taken with the first output. */
+  wantedSize?: { cols: number; rows: number }
+  isRepainting?: boolean
   exitCode?: number
   exitEmitted?: boolean
   discardOnExit?: boolean
@@ -731,15 +738,14 @@ export class NodePtyBackend implements TerminalBackend {
     )
     const mergedEnv = { ...env, ...localeEnv, ...envOverrides }
 
-    const ptyProcess = pty.spawn(shell, args, {
+    const ptyProcess = resolveNodePty(windowsPtyBackend).spawn(shell, args, {
       name: 'xterm-256color',
       cols: config.cols || 80,
       rows: config.rows || 24,
       cwd,
       env: mergedEnv,
-      useConpty: windowsPtyBackend
-        ? windowsPtyBackend !== 'winpty'
-        : false,
+      // both are for node-pty-legacy: node-pty itself uses the ConPTY of Windows
+      useConpty: windowsPtyBackend !== 'winpty',
       useConptyDll: windowsPtyBackend === 'bundled-conpty',
     })
 
@@ -774,13 +780,27 @@ export class NodePtyBackend implements TerminalBackend {
       this.commandShellFamilyByPtyId.set(config.id, commandShellFamily)
     }
 
+    let mayAskForDevice = windowsPtyBackend === 'bundled-conpty'
     ptyProcess.onData((data) => {
-      const chunk = data.toString()
+      if (windowsPtyBackend && !instance.hasPrinted) {
+        instance.hasPrinted = true
+        // node-pty takes a size only after it has passed the first output on; a tab closed before that is gone by then
+        setImmediate(() => {
+          if (!instance.discardOnExit && !instance.isRepainting) this.applyWantedSize(instance)
+        })
+      }
+      let chunk = data.toString()
+      if (mayAskForDevice) {
+        const answered = answerDeviceQuestion(chunk, (answer) => ptyProcess.write(answer))
+        mayAskForDevice = answered === chunk
+        chunk = answered
+      }
       if (instance.isInitializing) {
         instance.buffer += chunk
         const postInitializationData = consumeInitializationReadyRecord(
           instance.buffer!,
-          initializationReadyRecord
+          initializationReadyRecord,
+          windowsPtyBackend === 'winpty' ? WINPTY_LINE_ENDS : undefined
         )
         if (postInitializationData !== undefined) {
           instance.isInitializing = false
@@ -796,6 +816,9 @@ export class NodePtyBackend implements TerminalBackend {
     })
 
     ptyProcess.onExit(({ exitCode }) => {
+      if (windowsPtyBackend && ptyProcess.pid === 0) {
+        this.emitPtyData(instance, describeRefusedShell(shell, exitCode))
+      }
       instance.exitEmitted = true
       instance.exitCode = exitCode
       // TerminalService can synchronously auto-restart a local terminal from
@@ -1350,8 +1373,30 @@ export class NodePtyBackend implements TerminalBackend {
 
   resize(ptyId: string, cols: number, rows: number): void {
     const instance = this.ptys.get(ptyId)
-    if (instance) {
+    if (!instance) return
+    if (process.platform !== 'win32') {
       instance.pty.resize(cols, rows)
+      return
+    }
+    instance.wantedSize = { cols, rows }
+    // before the first output, node-pty would queue it, and then throw where nobody can catch it if the shell has ended
+    if (instance.hasPrinted) this.applyWantedSize(instance)
+  }
+
+  private applyWantedSize(instance: PtyInstance): void {
+    const { wantedSize } = instance
+    if (wantedSize) this.resizeLivePty(instance, wantedSize.cols, wantedSize.rows)
+  }
+
+  /**
+   * Windows reports the end of a shell up to a second late, and node-pty refuses to resize it meanwhile: there is
+   * nothing left to resize.
+   */
+  private resizeLivePty(instance: PtyInstance, cols: number, rows: number): void {
+    try {
+      instance.pty.resize(cols, rows)
+    } catch (error) {
+      if (!String(error).includes('already exited')) throw error
     }
   }
 
@@ -1368,12 +1413,16 @@ export class NodePtyBackend implements TerminalBackend {
     if (process.platform !== 'win32') return false
     const instance = this.ptys.get(ptyId)
     if (!instance) return false
-    const { cols, rows } = instance.pty
+    if (!instance.hasPrinted) return false
+    instance.wantedSize ??= { cols: instance.pty.cols, rows: instance.pty.rows }
+    const { cols, rows } = instance.wantedSize
     if (!(rows > 1)) return false
-    instance.pty.resize(cols, rows - 1)
+    instance.isRepainting = true
+    this.resizeLivePty(instance, cols, rows - 1)
     setTimeout(() => {
-      if (this.ptys.get(ptyId) !== instance) return
-      instance.pty.resize(instance.pty.cols, rows)
+      instance.isRepainting = false
+      // another size may have been asked for meanwhile
+      if (this.ptys.get(ptyId) === instance) this.applyWantedSize(instance)
     }, 40)
     return true
   }

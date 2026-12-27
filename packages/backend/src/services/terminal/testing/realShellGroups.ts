@@ -4,9 +4,8 @@ import fs from 'node:fs'
 
 /**
  * Specs with real shells take pseudo-terminals from the whole system, which has only 511 of them on macOS: when they run
- * out, no program can open a terminal any more, the user's included. And node-pty 1.2.0-beta.3 keeps one there for each
- * that was ever opened, until the process ends. So such a spec holds fewer than 40 at any time: it reuses its tabs, or
- * runs each group of cases in a process of its own that ends. Never run two of these specs at once.
+ * out, no program can open a terminal any more, the user's included. So such a spec holds fewer than 40 at any time: it
+ * reuses its tabs, or runs each group of cases in a process of its own that ends. Never run two of these specs at once.
  */
 const MIN_FREE = 100
 const GROUP = '--group='

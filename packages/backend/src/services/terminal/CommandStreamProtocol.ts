@@ -72,6 +72,10 @@ export const buildPowerShellInitializationReadyMarker = (
   attempt?: number
 ): string => buildInitializationReadyMarker(runtimeToken, attempt)
 
+const LINE_ENDS: readonly string[] = ['\r', '\n']
+/** winpty shows a line by its text and by clearing what is behind it; the line break comes with the next line only. */
+export const WINPTY_LINE_ENDS: readonly string[] = [...LINE_ENDS, '\x1b[0K']
+
 /**
  * Locates a ready marker only when it is framed as a complete terminal line.
  * Shell echo or tracing may contain the marker text, but not as the isolated
@@ -79,7 +83,8 @@ export const buildPowerShellInitializationReadyMarker = (
  */
 export const findInitializationReadyMarkerLine = (
   buffer: string,
-  marker: string
+  marker: string,
+  lineEnds = LINE_ENDS
 ): number => {
   if (!marker) return -1
   let searchOffset = 0
@@ -87,10 +92,10 @@ export const findInitializationReadyMarkerLine = (
     const markerOffset = buffer.indexOf(marker, searchOffset)
     if (markerOffset < 0) return -1
     const preceding = buffer[markerOffset - 1]
-    const following = buffer[markerOffset + marker.length]
+    const following = markerOffset + marker.length
     if (
       (markerOffset === 0 || preceding === '\r' || preceding === '\n') &&
-      (following === '\r' || following === '\n')
+      lineEnds.some((lineEnd) => buffer.startsWith(lineEnd, following))
     ) {
       return markerOffset
     }
@@ -102,7 +107,8 @@ export const findInitializationReadyMarkerLine = (
 /** Finds either a framed Unix marker line or an exact PowerShell OSC record. */
 export const findInitializationReadyRecord = (
   buffer: string,
-  record: string
+  record: string,
+  lineEnds = LINE_ENDS
 ): number => {
   if (
     record.startsWith(GYSHELL_OSC_INTRODUCER) &&
@@ -110,7 +116,7 @@ export const findInitializationReadyRecord = (
   ) {
     return buffer.indexOf(record)
   }
-  return findInitializationReadyMarkerLine(buffer, record)
+  return findInitializationReadyMarkerLine(buffer, record, lineEnds)
 }
 
 /**
@@ -131,9 +137,10 @@ export const consumeInitializationReadyMarker = (
 /** Consumes one complete initialization record while preserving its suffix. */
 export const consumeInitializationReadyRecord = (
   buffer: string,
-  record: string
+  record: string,
+  lineEnds = LINE_ENDS
 ): string | undefined => {
-  const recordOffset = findInitializationReadyRecord(buffer, record)
+  const recordOffset = findInitializationReadyRecord(buffer, record, lineEnds)
   return recordOffset === -1
     ? undefined
     : buffer.slice(recordOffset + record.length)

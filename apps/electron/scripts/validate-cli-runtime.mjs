@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { checkCliExecutable } from "./check-cli-executable.mjs";
 import {
   formatNativeBinaryIdentity,
   inspectNativeBinary,
@@ -142,19 +142,6 @@ export default async function validateCliRuntime(context) {
   }
 
   if (process.platform === targetPlatform && process.arch === targetArch) {
-    const result = spawnSync(executablePath, ["--help"], {
-      encoding: "utf8",
-      timeout: 15_000,
-      env: { ...process.env, NODE_OPTIONS: "" },
-    });
-    if (
-      result.error ||
-      result.status !== 0 ||
-      !result.stdout.includes("GyShell command CLI")
-    ) {
-      throw new Error(
-        `Packaged gyll smoke test failed: ${result.error?.message || result.stderr || result.stdout}`,
-      );
-    }
+    checkCliExecutable(executablePath, expectedAppVersion);
   }
 }

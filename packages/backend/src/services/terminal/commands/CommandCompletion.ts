@@ -213,7 +213,12 @@ export class CommandCompletion {
    * record, so terminal exit must settle that callback exactly once with an
    * explicit runtime boundary instead of silently deleting it.
    */
-  settleOnRuntimeExit(terminalId: string, terminal: TerminalTab, code: number): void {
+  settleOnRuntimeExit(
+    terminalId: string,
+    terminal: TerminalTab,
+    code: number,
+    outputEndOffset: number
+  ): void {
     const { commandTasks } = this.deps
     const run = commandTasks.getActiveRun(terminalId)
     if (!run) return
@@ -230,6 +235,7 @@ export class CommandCompletion {
       task.runtimeBoundary = true
       task.terminalStatus = 'Terminal exited before command completion.'
       task.endOffset = task.startOffset + task.output.length
+      task.activityEndOffset ??= outputEndOffset
     }
     commandTasks.endActiveRun(terminalId)
     if (endedByExit && onFinished && !task.suppressFinishCallback) {

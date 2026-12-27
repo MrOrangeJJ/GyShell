@@ -30,8 +30,11 @@ export interface BoundRuntime {
   startedAt?: number
 }
 
-/** A local shell that ends sooner would end again, and be started again, without end. */
-const MIN_SHELL_LIFE_MS = 1_000
+/**
+ * A local shell that ends sooner would end again, and be started again, without end. With the ConPTY of Windows,
+ * node-pty waits a second for the last output before it reports the end.
+ */
+const MIN_SHELL_LIFE_MS = process.platform === 'win32' ? 2_000 : 1_000
 
 interface TerminalRuntimeRetirementDependencies {
   terminals: TerminalRegistry
@@ -57,10 +60,16 @@ interface TerminalRuntimeRetirementDependencies {
   ) => void
 }
 
+/** GyShell starts PowerShell without its profile, so there is no startup file to look at on Windows. */
+const SHORT_LIFE_ADVICE =
+  process.platform === 'win32'
+    ? 'Close this tab and open a new one.'
+    : 'If you did not end it yourself, look at its startup files, for example ~/.zshrc or ~/.bashrc.\r\n' +
+      'Then close this tab and open a new one.'
+
 const describeShortLife = (exitCode: number): string =>
   `\r\n\x1b[33mThe shell ended right after its start, with exit code ${exitCode}, and was not started again.\r\n` +
-  'If you did not end it yourself, look at its startup files, for example ~/.zshrc or ~/.bashrc.\r\n' +
-  'Then close this tab and open a new one.\x1b[0m\r\n'
+  `${SHORT_LIFE_ADVICE}\x1b[0m\r\n`
 
 /**
  * Ends runtimes and tabs.
@@ -85,7 +94,7 @@ export class TerminalRuntimeRetirement {
 
   handleExit(terminalId: string, code: number, runtime: BoundRuntime): void {
     const {
-      terminals, events, persistence, output, pseudoconsole, shellStream, activities, commandStarts, completion, stateOwners,
+      terminals, events, persistence, screens, output, pseudoconsole, shellStream, activities, commandStarts, completion, stateOwners,
     } = this.deps
     const tab = terminals.get(terminalId)
     if (
@@ -95,6 +104,18 @@ export class TerminalRuntimeRetirement {
     ) {
       return
     }
+    const endsByItself =
+      tab.type === 'local' &&
+      tab.runtimeState !== 'exited' &&
+      !this.stoppingTerminalIds.has(terminalId)
+    const hasLived = Date.now() - (runtime.startedAt ?? 0) >= MIN_SHELL_LIFE_MS
+    // what the shell itself has printed: the message below is not a part of its last command
+    const endOffset = screens.getCurrentOffset(terminalId)
+    if (endsByItself && !hasLived) {
+      // While the runtime is the current one and its output is not being drained: later it would reach neither the
+      // window nor, now and then, the screen.
+      output.appendSyntheticDisplayData(terminalId, describeShortLife(code))
+    }
     settleTabConnectionStatus(tab, 'failed')
     pseudoconsole.retireRuntime(terminalId)
     // Fence before any asynchronous drain or restart.
@@ -103,17 +124,10 @@ export class TerminalRuntimeRetirement {
     const outputDrain = output.drainExitedRuntime(terminalId)
     shellStream.flushOnRuntimeExit(terminalId)
     activities.finishManualCommand(terminalId, undefined, {
-      outcomeUnknown: true
+      outcomeUnknown: true,
+      endOffset
     })
-    completion.settleOnRuntimeExit(terminalId, tab, code)
-    const endsByItself =
-      tab.type === 'local' &&
-      tab.runtimeState !== 'exited' &&
-      !this.stoppingTerminalIds.has(terminalId)
-    const hasLived = Date.now() - (runtime.startedAt ?? 0) >= MIN_SHELL_LIFE_MS
-    if (endsByItself && !hasLived) {
-      output.appendSyntheticDisplayData(terminalId, describeShortLife(code))
-    }
+    completion.settleOnRuntimeExit(terminalId, tab, code, endOffset)
     for (const owner of stateOwners) owner.retireRuntime(terminalId)
 
     // UI lifecycle is user-driven. Do not auto-remove tab metadata on backend exit.

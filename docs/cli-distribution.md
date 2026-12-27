@@ -57,7 +57,7 @@ overwrite one another. `after-pack.mjs` fails packaging unless all of these hold
 - POSIX execute bits are present;
 - the enabled SEA sentinel is present, and the full payload checksum matches on
   every platform at the `afterPack` pre-signing boundary;
-- host-native `gyll --help` succeeds.
+- host-native `gyll --version` runs and prints the version of the app.
 
 The installer/package itself owns the external entry point. Runtime setup code
 only handles explicit macOS/AppImage actions and narrowly bounded migration from

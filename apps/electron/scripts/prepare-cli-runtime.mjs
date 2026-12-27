@@ -10,6 +10,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { checkCliExecutable } from "./check-cli-executable.mjs";
 import {
   formatNativeBinaryIdentity,
   inspectNativeBinary,
@@ -479,12 +480,7 @@ async function main() {
     );
 
     if (process.platform === target.platform && process.arch === target.arch) {
-      const result = runChecked(outputBinary, ["--help"], { timeout: 15_000 });
-      if (!result.stdout.includes("gyll works in the terminal tabs")) {
-        throw new Error(
-          `Generated gyll --help output is invalid: ${result.stdout.slice(0, 200)}`,
-        );
-      }
+      checkCliExecutable(outputBinary, rootPackage.version);
     }
 
     await fsp.mkdir(runtimeRoot, { recursive: true });

@@ -411,13 +411,18 @@ const checkEndingShells = async (): Promise<void> => {
       `echo run >> '${runs}'\nif [ "$(wc -l < '${runs}')" -le 5 ]; then sleep ${lifeSeconds}; seq 1 300; echo last words; exit 3; fi\n`
     )
     const service = new TerminalService()
-    service.setRawEventPublisher(() => {})
+    let sent = ''
+    service.setRawEventPublisher((channel, payload) => {
+      if (channel === 'terminal:data') sent += (payload as { data: string }).data
+    })
     try {
       await service.createTerminal({ type: 'local', id: 'ending', title: 'ending', shell: '/bin/bash', cols: 80, rows: 24, cwd: folder })
+      service.resize('ending', 100, 30) // as the window does with every new tab
       await pause(watchMs)
       return {
         starts: fs.readFileSync(runs, 'utf8').trim().split('\n').length,
         tab: service.getTerminalById('ending'),
+        sent,
         shown: service.getBufferDelta('ending', 0),
         screen: service.getRecentOutput('ending', 24),
       }
@@ -427,12 +432,12 @@ const checkEndingShells = async (): Promise<void> => {
     }
   }
   await runCase('a shell that ends at once is not started again, and the tab says why', async () => {
-    const { starts, tab, shown, screen } = await countStarts(0, 1_500)
+    const { starts, tab, sent, shown, screen } = await countStarts(0, 1_500)
     assert.equal(starts, 1)
     assert.deepEqual([tab?.runtimeState, tab?.lastExitCode], ['exited', 3])
     assert.match(shown, /ended right after its start, with exit code 3, and was not started again/)
     assert.match(shown, /startup files[\s\S]*close this tab and open a new one/)
-    for (const text of [shown, screen]) assert.match(text, /300\s+last words\s[\s\S]*ended right after/, 'behind what the shell said')
+    for (const text of [sent, shown, screen]) assert.match(text, /300\s+last words\s[\s\S]*ended right after/, 'behind what the shell said')
   })
   await runCase('one that has lived for a while is, however often', async () => {
     const { starts, shown } = await countStarts(1.2, 4_500)

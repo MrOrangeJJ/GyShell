@@ -39,6 +39,9 @@ const NODE_PTY_COMMON_PRUNE_PATHS = [
 
 const NODE_PTY_KEEP_RELEASE_FILES = new Set(["pty.node", "spawn-helper"]);
 
+/** The older node-pty is there for older Windows builds alone. */
+const LEGACY_NODE_PTY_MODULE_NAME = "node-pty-legacy";
+
 function resolveResourcesRoot(context) {
   if (context?.electronPlatformName === "darwin") {
     const configuredProductName = context?.packager?.appInfo?.productFilename;
@@ -193,6 +196,23 @@ async function pruneNodePtyModule(nodeModulesRoot, platform, arch) {
   );
 }
 
+async function pruneLegacyNodePtyModule(nodeModulesRoot, platform, arch) {
+  const moduleRoot = path.join(nodeModulesRoot, LEGACY_NODE_PTY_MODULE_NAME);
+  if (platform !== "win32") {
+    await removeIfPresent(moduleRoot);
+    return;
+  }
+  const prebuildsRoot = path.join(moduleRoot, "prebuilds");
+  if (!(await pathExists(prebuildsRoot))) {
+    return;
+  }
+  for (const prebuild of await fs.readdir(prebuildsRoot)) {
+    if (prebuild !== `${platform}-${arch}`) {
+      await removeIfPresent(path.join(prebuildsRoot, prebuild));
+    }
+  }
+}
+
 async function pruneTreeSitterBashModule(nodeModulesRoot) {
   const moduleRoot = path.join(nodeModulesRoot, "tree-sitter-bash");
   if (!(await pathExists(moduleRoot))) {
@@ -236,5 +256,6 @@ export default async function prunePackagedRuntime(context) {
     ),
   );
   await pruneNodePtyModule(nodeModulesRoot, platform, arch);
+  await pruneLegacyNodePtyModule(nodeModulesRoot, platform, arch);
   await pruneTreeSitterBashModule(nodeModulesRoot);
 }

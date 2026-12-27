@@ -172,6 +172,8 @@ The `terminalStateLifetime`, `runScope`, and `SshSessionShutdown` specs fail whe
 
 Files are replaced through `pathReplacement.ts`: the new content is written beside the target, takes over its mode and owner, and is put in place by a rename. Nothing is removed before its replacement is there, which also covers a source and a target that turn out to be one file. A new file gets the rights of its source, as with `cp`.
 
+Local terminals are opened by `node-pty`. Windows builds before 18309 (Windows Server 2016 and 2019) stay with `node-pty-legacy`, the version we used before: `node-pty` has no winpty any more, and its bundled ConPTY waits for answers that a starting shell does not get (`localPty.ts`). It is packaged for Windows only. `ensure-node-pty-electron-runtime.mjs` patches both packages for the packaged app; a new version has to be checked against its patches.
+
 Specs with real shells (`npm run test:real-shells`) run in a home of their own, one at a time, and hold few pseudo-terminals: macOS has 511 for the whole machine (`terminal/testing/realShellGroups.ts`).
 
 ### Adding a gateway operation

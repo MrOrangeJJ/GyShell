@@ -2,8 +2,10 @@ import { useScratchShellHome } from './terminal/testing/scratchShellHome'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
+import { spawnSync } from 'node:child_process'
 import { COMMAND_CAPTURE_MAX_UTF8_BYTES } from '@gyshell/shared'
 import { NodePtyBackend } from './NodePtyBackend'
+import { resolveNodePty } from './localPty'
 import { McpRuntimeCore } from '../mcp/McpRuntimeCore'
 import { buildLocalShellEnvironment } from './terminal/localShellEnvironment'
 import {
@@ -12,6 +14,7 @@ import {
   buildPowerShellInitializationReadySequence,
   consumeInitializationReadyMarker,
   consumeInitializationReadyRecord,
+  WINPTY_LINE_ENDS,
 } from './terminal/CommandStreamProtocol'
 import {
   buildWindowsPowerShellDispatchRequest,
@@ -163,6 +166,66 @@ const run = async (): Promise<void> => {
     )
   })
 
+  await runCase('older Windows builds stay with the older node-pty, everything else has the new one', () => {
+    const versionOf = (name: string): string =>
+      JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../../../../node_modules', name, 'package.json'), 'utf8')).version
+    assertEqual(versionOf('node-pty-legacy'), '1.2.0-beta.3', 'the last one we used, with winpty and a ConPTY that does not wait after every resize')
+    const current = resolveNodePty(undefined)
+    assertEqual(resolveNodePty('system-conpty'), current, 'Windows builds with a stable ConPTY of their own')
+    for (const backend of ['bundled-conpty', 'winpty'] as const) {
+      assertCondition(resolveNodePty(backend) !== current, `${backend} uses the other package`)
+      assertEqual(typeof resolveNodePty(backend).spawn, 'function', 'which loads')
+    }
+  })
+
+  await runCase('a size that meets a shell which prints and ends at once is no error', async () => {
+    // On Linux the output and the end can come together: a size that is applied with the output has no terminal then.
+    const uncaught: string[] = []
+    const note = (error: Error) => void uncaught.push(error.message)
+    process.on('uncaughtException', note)
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'gyshell-short-shell-'))
+    const shell = path.join(folder, 'short')
+    fs.writeFileSync(shell, '#!/bin/sh\necho printed\nexit 3\n', { mode: 0o755 })
+    try {
+      const backend = new NodePtyBackend()
+      for (let index = 0; index < 20; index += 1) {
+        const id = `short-${index}`
+        const ended = new Promise<void>((resolve) => {
+          void backend
+            .spawn({ type: 'local', id, title: id, cols: 80, rows: 24, shell, cwd: folder })
+            .then(() => {
+              backend.resize(id, 100, 30)
+              backend.onExit(id, () => resolve())
+            })
+        })
+        await ended
+        backend.kill(id)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    } finally {
+      process.off('uncaughtException', note)
+      fs.rmSync(folder, { recursive: true, force: true })
+    }
+    assertEqual(uncaught.join(), '', 'no error is left for the process')
+  })
+
+  await runCase('an ended terminal gives its pseudo-terminal back to the system', async () => {
+    if (process.platform !== 'darwin') return
+    const countHeld = () =>
+      spawnSync('lsof', ['-nP', '-p', String(process.pid)], { encoding: 'utf8' }).stdout.match(/\/dev\/(ptmx|ttys)/g)
+        ?.length ?? 0
+    const before = countHeld()
+    for (let index = 0; index < 5; index += 1) {
+      await new Promise<void>((resolve) => {
+        resolveNodePty(undefined)
+          .spawn('/bin/sh', ['-c', 'exit 0'], { env: { PATH: '/usr/bin:/bin' } })
+          .onExit(() => resolve())
+      })
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assertEqual(countHeld(), before, 'the system has only 511 of them')
+  })
+
   await runCase('Windows PTY selection aligns PowerShell readiness with the selected backend', () => {
     const runtimeToken = '12121212121212121212121212121212'
     assertEqual(
@@ -253,6 +316,18 @@ const run = async (): Promise<void> => {
       consumeInitializationReadyRecord(`${marker}\r\nPS> visible`, marker),
       '\r\nPS> visible',
       'a visible ready line at the start of a winpty capture should open initialization'
+    )
+    // as winpty sent it on Windows, where the line break follows only with the next line
+    const winptyLine = `\x1b[?25l\r\n${marker}\x1b[0K\x1b[?25h`
+    assertEqual(
+      consumeInitializationReadyRecord(winptyLine, marker, WINPTY_LINE_ENDS),
+      '\x1b[0K\x1b[?25h',
+      'a line that winpty has shown is complete'
+    )
+    assertEqual(
+      consumeInitializationReadyRecord(winptyLine, marker),
+      undefined,
+      'elsewhere the same bytes are an echo that is being drawn'
     )
 
     const backend = new NodePtyBackend() as any

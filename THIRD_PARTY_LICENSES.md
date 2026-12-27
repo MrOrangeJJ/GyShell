@@ -35,7 +35,8 @@ The following software may be included in this product:
 | lucide-react | 0.562.0 | ISC | https://github.com/lucide-icons/lucide |
 | mobx | 6.13.5 | MIT | https://github.com/mobxjs/mobx |
 | mobx-react-lite | 4.0.7 | MIT | https://github.com/mobxjs/mobx |
-| node-pty | 1.2.0-beta.3 | MIT | https://github.com/microsoft/node-pty |
+| node-pty | 1.2.0-beta.19 | MIT | https://github.com/microsoft/node-pty |
+| node-pty (as node-pty-legacy) | 1.2.0-beta.3 | MIT | https://github.com/microsoft/node-pty |
 | pdf-parse | 1.1.1 | MIT | https://gitlab.com/autokent/pdf-parse |
 | react | 18.2.0 | MIT | https://github.com/facebook/react |
 | react-dom | 18.2.0 | MIT | https://github.com/facebook/react |
@@ -98,7 +99,8 @@ GyShell 采用 **知识共享署名-非商业性使用 4.0 国际许可协议 (C
 | lucide-react | 0.562.0 | ISC | https://github.com/lucide-icons/lucide |
 | mobx | 6.13.5 | MIT | https://github.com/mobxjs/mobx |
 | mobx-react-lite | 4.0.7 | MIT | https://github.com/mobxjs/mobx |
-| node-pty | 1.2.0-beta.3 | MIT | https://github.com/microsoft/node-pty |
+| node-pty | 1.2.0-beta.19 | MIT | https://github.com/microsoft/node-pty |
+| node-pty (as node-pty-legacy) | 1.2.0-beta.3 | MIT | https://github.com/microsoft/node-pty |
 | pdf-parse | 1.1.1 | MIT | https://gitlab.com/autokent/pdf-parse |
 | react | 18.2.0 | MIT | https://github.com/facebook/react |
 | react-dom | 18.2.0 | MIT | https://github.com/facebook/react |

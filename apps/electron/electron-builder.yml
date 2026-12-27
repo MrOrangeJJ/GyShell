@@ -63,6 +63,11 @@ files:
       - "!node_modules/better-sqlite3-electron/build/Makefile"
       - "!node_modules/better-sqlite3-electron/build/config.gypi"
       - "!node_modules/better-sqlite3-electron/build/gyp-mac-tool"
+      # The older node-pty is there for older Windows builds alone: its Windows prebuilds and JavaScript are enough.
+      - "!node_modules/node-pty-legacy/{bin,build,deps,node_modules,scripts,src,third_party,typings}/**"
+      - "!node_modules/node-pty-legacy/prebuilds/{darwin,linux}-*/**"
+      - "!node_modules/node-pty-legacy/prebuilds/**/*.pdb"
+      - "!node_modules/node-pty-legacy/lib/**/*.test.js"
       - "!node_modules/tree-sitter-bash/bin/**"
       - "!node_modules/tree-sitter-bash/build/**"
       - "!node_modules/tree-sitter-bash/prebuilds/**"
@@ -86,6 +91,8 @@ asarUnpack:
   - "node_modules/node-pty/lib/**/*.js"
   - "node_modules/node-pty/prebuilds/**/*"
   - "node_modules/node-pty/build/Release/**/*"
+  - "node_modules/node-pty-legacy/lib/**/*.js"
+  - "node_modules/node-pty-legacy/prebuilds/**/*"
 mac:
   icon: apps/electron/materials/icon.icns
   identity: "-"

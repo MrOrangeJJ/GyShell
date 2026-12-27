@@ -5,9 +5,10 @@ export const WINDOWS_PROMPT_MARKER_PREFIX = '__GYSHELL_PROMPT__::'
 // after that prompt has durably appended this sequence to its journal.
 export const WINDOWS_POWERSHELL_INITIAL_PROMPT_SEQUENCE = 1
 export const WINDOWS_POWERSHELL_SIDECAR_BUILD_THRESHOLD = 17763
-// The bundled node-pty ConPTY implementation lets the packaged app support
-// Windows builds below node-pty's normal system-ConPTY threshold. Keep this
-// threshold in one place so PTY selection and readiness transport agree.
+// Builds from the first to the second threshold have a ConPTY of their own that
+// is too unstable, and get the one that is bundled with node-pty-legacy. Older ones
+// have none and get winpty. Keep the thresholds in one place so PTY selection
+// and readiness transport agree.
 export const WINDOWS_CONPTY_MIN_BUILD = 17134
 export const WINDOWS_CONPTY_BUILD_THRESHOLD = 18309
 export const WINDOWS_POWERSHELL_LOCAL_SIDECAR_DIR_PREFIX = 'gyshell-winps-'
