@@ -75,40 +75,73 @@ export function configurePackagedCliEnvironment(): void {
   prependPathEntry(process.env, cliDirectory);
 }
 
-export async function initializePackagedCliIntegration(
+/** The gyll command for agents outside GyShell, where no installer puts it there: on macOS, and with an AppImage. */
+export interface PackagedCliIntegration {
+  /** Ends when the user has answered the question of the first run. */
+  ready: Promise<void>;
+  /** Agents find no gyll, and `installCommand` changes that. */
+  isCommandMissing(): boolean;
+  installCommand(): Promise<void>;
+}
+
+/** Offers the command in the application menu, and once by a question. */
+export function startPackagedCliIntegration(
   primaryWindow: BrowserWindow,
-): Promise<void> {
-  if (!app.isPackaged) return;
-  if (process.platform === "darwin") {
-    const controller = createMacController();
+  onCommandChanged: () => void,
+): PackagedCliIntegration {
+  const controller = createController();
+  if (!controller) {
+    return {
+      ready: Promise.resolve(),
+      isCommandMissing: () => false,
+      installCommand: async () => undefined,
+    };
+  }
+  const refresh = (): void => {
+    setCliApplicationMenu(controller, () =>
+      change(() => handleCliMenuAction(primaryWindow, controller)),
+    );
+    onCommandChanged();
+  };
+  let running: Promise<void> | undefined;
+  /** One at a time: a second one would ask for the password again, and then find the work done. */
+  const change = (action: () => Promise<void>): Promise<void> =>
+    (running ??= action().finally(() => {
+      running = undefined;
+      refresh();
+    }));
+  const prepare = async (): Promise<void> => {
     try {
-      controller.recordInstalledOwnership?.();
+      await controller.prepare();
     } catch (error) {
-      console.warn("[CLI] Unable to record macOS CLI ownership:", error);
+      console.warn("[CLI] Unable to prepare the gyll command:", error);
     }
-    installCliApplicationMenu(primaryWindow, controller);
-    scheduleFirstRunPrompt(primaryWindow, controller);
-    return;
-  }
-  if (process.platform === "linux" && !isPackageManagedLinuxInstall()) {
-    const controller = createLinuxController();
-    const state = controller.getState();
-    const isPermissionRepair =
-      state.kind === "stale-owned" &&
-      state.currentSha256 === state.resolvedSourceSha256;
-    const isForwardUpgrade =
-      state.kind === "stale-owned" &&
-      isForwardAppVersionUpgrade(state.manifest?.appVersion, state.appVersion);
-    if (isPermissionRepair || isForwardUpgrade) {
-      try {
-        await controller.install();
-      } catch (error) {
-        console.warn("[CLI] Unable to update the owned user CLI copy:", error);
-      }
-    }
-    installCliApplicationMenu(primaryWindow, controller);
-    scheduleFirstRunPrompt(primaryWindow, controller);
-  }
+    refresh();
+    await change(() => askOnFirstRun(primaryWindow, controller));
+  };
+  return {
+    ready: prepare().catch((error) => {
+      console.warn("[CLI] Unable to offer the gyll command:", error);
+    }),
+    isCommandMissing: () => {
+      const { kind, targetPath } = controller.getState();
+      // a link can be left that leads nowhere, after the app was moved
+      return (
+        (kind === "missing" || kind === "stale-owned") &&
+        !fs.existsSync(targetPath)
+      );
+    },
+    installCommand: () =>
+      change(() => handleCliInstallAction(primaryWindow, controller)),
+  };
+}
+
+function createController(): CliIntegrationController | undefined {
+  if (!app.isPackaged) return undefined;
+  if (process.platform === "darwin") return createMacController();
+  return process.platform === "linux" && !isPackageManagedLinuxInstall()
+    ? createLinuxController()
+    : undefined;
 }
 
 interface CliIntegrationController {
@@ -120,10 +153,11 @@ interface CliIntegrationController {
     appVersion?: string;
     manifest?: LinuxCliManifest;
   };
+  /** Before it is offered: what an update of the app does by itself. */
+  prepare(): Promise<void> | void;
   install(): Promise<void> | void;
   remove(): Promise<void> | void;
   successMessage(): string;
-  recordInstalledOwnership?(): void;
 }
 
 function createMacController(): CliIntegrationController {
@@ -159,7 +193,7 @@ function createMacController(): CliIntegrationController {
         runPrivilegedMacCliAction,
         ownershipManifestPath,
       ),
-    recordInstalledOwnership: () => {
+    prepare: () => {
       recordInstalledMacCliOwnership(
         sourcePath,
         MAC_CLI_TARGET,
@@ -190,15 +224,27 @@ function createLinuxController(): CliIntegrationController {
     cachedState ??= inspectLinuxCliIntegrationFast(options);
     return cachedState;
   };
+  const install = () => {
+    try {
+      installLinuxUserCli(options);
+    } finally {
+      cachedState = undefined;
+    }
+  };
   return {
     getState,
-    install: () => {
-      try {
-        installLinuxUserCli(options);
-      } finally {
-        cachedState = undefined;
-      }
+    prepare: () => {
+      const state = getState();
+      if (state.kind !== "stale-owned") return;
+      const isPermissionRepair =
+        state.currentSha256 === state.resolvedSourceSha256;
+      const isForwardUpgrade = isForwardAppVersionUpgrade(
+        state.manifest?.appVersion,
+        state.appVersion,
+      );
+      if (isPermissionRepair || isForwardUpgrade) install();
     },
+    install,
     remove: () => {
       try {
         removeLinuxUserCli(options);
@@ -216,58 +262,55 @@ function createLinuxController(): CliIntegrationController {
   };
 }
 
-function installCliApplicationMenu(
-  primaryWindow: BrowserWindow,
+function setCliApplicationMenu(
   controller: CliIntegrationController,
+  onClick: () => Promise<void>,
 ): void {
-  const rebuild = () => {
-    const state = controller.getState();
-    const cliMenuItem: MenuItemConstructorOptions = {
-      label:
-        state.kind === "installed"
-          ? "Uninstall 'gyll' Command…"
-          : state.kind === "stale-owned"
-            ? "Repair 'gyll' Command…"
-            : "Install 'gyll' Command…",
-      click: () => {
-        void handleCliMenuAction(primaryWindow, controller).finally(rebuild);
-      },
-    };
-    const template: MenuItemConstructorOptions[] =
-      process.platform === "darwin"
-        ? [
-            {
-              role: "appMenu",
-              submenu: [
-                { role: "about" },
-                { type: "separator" },
-                cliMenuItem,
-                { type: "separator" },
-                { role: "services" },
-                { type: "separator" },
-                { role: "hide" },
-                { role: "hideOthers" },
-                { role: "unhide" },
-                { type: "separator" },
-                { role: "quit" },
-              ],
-            },
-            { role: "fileMenu" },
-            { role: "editMenu" },
-            { role: "viewMenu" },
-            { role: "windowMenu" },
-            { role: "help" },
-          ]
-        : [
-            { role: "fileMenu" },
-            { role: "editMenu" },
-            { role: "viewMenu" },
-            { role: "windowMenu" },
-            { label: "Help", submenu: [cliMenuItem] },
-          ];
-    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  const state = controller.getState();
+  const cliMenuItem: MenuItemConstructorOptions = {
+    label:
+      state.kind === "installed"
+        ? "Uninstall 'gyll' Command…"
+        : state.kind === "stale-owned"
+          ? "Repair 'gyll' Command…"
+          : "Install 'gyll' Command…",
+    click: () => {
+      void onClick();
+    },
   };
-  rebuild();
+  const template: MenuItemConstructorOptions[] =
+    process.platform === "darwin"
+      ? [
+          {
+            role: "appMenu",
+            submenu: [
+              { role: "about" },
+              { type: "separator" },
+              cliMenuItem,
+              { type: "separator" },
+              { role: "services" },
+              { type: "separator" },
+              { role: "hide" },
+              { role: "hideOthers" },
+              { role: "unhide" },
+              { type: "separator" },
+              { role: "quit" },
+            ],
+          },
+          { role: "fileMenu" },
+          { role: "editMenu" },
+          { role: "viewMenu" },
+          { role: "windowMenu" },
+          { role: "help" },
+        ]
+      : [
+          { role: "fileMenu" },
+          { role: "editMenu" },
+          { role: "viewMenu" },
+          { role: "windowMenu" },
+          { label: "Help", submenu: [cliMenuItem] },
+        ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 async function handleCliMenuAction(
@@ -324,10 +367,10 @@ async function handleCliInstallAction(
   }
 }
 
-function scheduleFirstRunPrompt(
+async function askOnFirstRun(
   primaryWindow: BrowserWindow,
   controller: CliIntegrationController,
-): void {
+): Promise<void> {
   const state = controller.getState();
   if (state.kind !== "missing" && state.kind !== "stale-owned") return;
   if (process.platform === "darwin" && !app.isInApplicationsFolder()) return;
@@ -337,26 +380,27 @@ function scheduleFirstRunPrompt(
   );
   if (fs.existsSync(promptStatePath)) return;
 
-  primaryWindow.webContents.once("did-finish-load", () => {
-    setTimeout(() => {
-      void (async () => {
-        writePromptState(promptStatePath);
-        const response = await dialog.showMessageBox(primaryWindow, {
-          type: "question",
-          message: "Make the 'gyll' command available to agents?",
-          detail:
-            "GyShell includes a command-only CLI. Installing the command makes it directly callable from terminals and agent processes without requiring Node.js.",
-          buttons: ["Install Command", "Not Now"],
-          defaultId: 0,
-          cancelId: 1,
-        });
-        if (response.response !== 0) return;
-        await handleCliInstallAction(primaryWindow, controller);
-      })().catch((error) => {
-        console.warn("[CLI] First-run integration prompt failed:", error);
-      });
-    }, 500);
-  });
+  await new Promise<void>((resolve) =>
+    primaryWindow.webContents.once("did-finish-load", () =>
+      setTimeout(resolve, 500),
+    ),
+  );
+  try {
+    writePromptState(promptStatePath);
+    const response = await dialog.showMessageBox(primaryWindow, {
+      type: "question",
+      message: "Make the 'gyll' command available to agents?",
+      detail:
+        "GyShell includes a command-only CLI. Installing the command makes it directly callable from terminals and agent processes without requiring Node.js.",
+      buttons: ["Install Command", "Not Now"],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response.response !== 0) return;
+    await handleCliInstallAction(primaryWindow, controller);
+  } catch (error) {
+    console.warn("[CLI] First-run integration prompt failed:", error);
+  }
 }
 
 async function runPrivilegedMacCliAction(

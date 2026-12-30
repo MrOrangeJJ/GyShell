@@ -34,6 +34,9 @@ Every message on stderr that starts with `gyll:` is from gyll. Most name the nex
 
 - **The output is empty or odd, but the exit code is 0**: your own shell may have taken `$...`, `*` or `>` out of the
   command. Quote it, or use a heredoc with `<<'EOF'`.
+- **`gyll: command not found`**: you have this skill, but the user has not installed the command. On macOS and with the
+  Linux AppImage they do that in GyShell: Settings → General → Install Command. On Windows it comes with the installer, not
+  with the portable version; an agent that ran already has to be started again.
 - **`command not found` for a tool that is there**: the tab has another PATH than a login shell. Look with
   `gyll exec -t <tab> -- 'echo $PATH'`.
 - **A path like `/srv/app` turns into `C:/Program Files/Git/srv/app`** (Git Bash on Windows): put `MSYS_NO_PATHCONV=1` in

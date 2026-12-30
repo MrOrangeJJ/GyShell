@@ -41,12 +41,18 @@ const DEFAULT_BUILTIN_TOOLS = BUILTIN_TOOL_INFO.reduce(
   {},
 );
 
+/**
+ * The skill of the gyll command teaches other agents to work in GyShell's tabs. GyShell's own agent has the tabs
+ * itself, and commands it ran with gyll would not go through its command policy: it gets the skill only when asked for.
+ */
+const DEFAULT_SKILLS: Record<string, boolean> = { gyll: false };
+
 export const DEFAULT_BACKEND_SETTINGS: BackendSettings = {
   schemaVersion: BACKEND_SETTINGS_SCHEMA_VERSION,
   commandPolicyMode: DEFAULT_COMMAND_POLICY_MODE,
   tools: {
     builtIn: DEFAULT_BUILTIN_TOOLS,
-    skills: {},
+    skills: DEFAULT_SKILLS,
   },
   model: "",
   baseUrl: "",
@@ -239,6 +245,7 @@ function normalizeBackendSettings(settings: BackendSettings): BackendSettings {
       ...builtIn,
     },
     skills: {
+      ...DEFAULT_SKILLS,
       ...(next.tools?.skills ?? {}),
     },
   };

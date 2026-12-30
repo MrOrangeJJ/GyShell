@@ -196,6 +196,41 @@ export interface VersionIpcRequests {
   "version:check": () => VersionCheckResult;
 }
 
+/** The skill that teaches the agents on this computer to use gyll. */
+export interface GyllSkillState {
+  status: "missing" | "outdated" | "current";
+  /** The version this GyShell brings. */
+  version: string;
+  /** Left out when there is none, or it is from before there were versions. */
+  installedVersion?: string;
+  /** Where it is, or would be written. */
+  path: string;
+  /** Agents outside GyShell cannot call gyll yet, and the skill alone does not help: see `gyllSkill:installCommand`. */
+  isCommandMissing: boolean;
+  /** There is something to install, and the user has not declined it. */
+  shouldOffer: boolean;
+}
+
+export interface GyllSkillInstallResult {
+  state: GyllSkillState;
+  /** Why not everything could be done. */
+  error?: string;
+}
+
+export interface GyllSkillIpcRequests {
+  "gyllSkill:getState": () => GyllSkillState;
+  /** Writes this GyShell's skill to the `path`, unless there is a newer one. */
+  "gyllSkill:install": () => GyllSkillInstallResult;
+  "gyllSkill:declineOffer": () => void;
+  /** Installs the gyll command for agents outside GyShell, and says in a dialog how it went. */
+  "gyllSkill:installCommand": () => void;
+}
+
+export interface GyllSkillIpcEvents {
+  /** The user has installed or removed the gyll command. */
+  "gyllSkill:commandChanged": undefined;
+}
+
 export interface MobileWebStatus {
   running: boolean;
   port?: number;

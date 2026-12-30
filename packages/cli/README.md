@@ -7,7 +7,9 @@
   JSON, and an exit code. It never writes by itself.
 - `src/frame/`: what all commands share: arguments, address, gateway client, stdin, bounded output, redaction.
 - `src/help.ts`: help texts, made from the command definitions.
-- `skill/`: the skill for agents. The build embeds it (`gyll guide`, `gyll skill install`).
+- `skill/`: the skill for agents. The builds of `gyll` and of the desktop app embed it. A change raises `metadata.version`
+  in `SKILL.md` to the version of GyShell it comes with.
+- `src/skill/`: writes that skill into a skills folder (`gyll skill install`, and the desktop app).
 
 The gateway operations behind it are in `packages/backend/src/services/Gateway/webSocket/remoteControlOperations.ts`, their
 answers in `packages/shared/src/gatewayContract.ts`. Rules for changes: stdout holds only the result; an error says what to

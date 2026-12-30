@@ -15,6 +15,7 @@ import type { TerminalCommandDraftService } from "../../../../backend/src/servic
 import type { TerminalService } from "../../../../backend/src/services/TerminalService";
 import type { UIHistoryService } from "../../../../backend/src/services/UIHistoryService";
 import type { VersionService } from "../../../../backend/src/services/VersionService";
+import type { GyllSkillService } from "../../services/GyllSkillService";
 import type { MobileWebServerService } from "../../services/MobileWebServerService";
 import type { UiSettingsStore } from "../../settings/UiSettingsStore";
 import type { ThemeConfigStore } from "../../theme/ThemeConfigStore";
@@ -46,6 +47,7 @@ export interface ElectronGatewayIpcServices {
   mcpToolService: McpToolService;
   themeStore: ThemeConfigStore;
   versionService: VersionService;
+  gyllSkillService: GyllSkillService;
   wsGatewayControlService: WebSocketGatewayControlService;
   agentSettingProfileService: AgentSettingProfileService;
   /** Left out: there are no access tokens, and none can be created. */

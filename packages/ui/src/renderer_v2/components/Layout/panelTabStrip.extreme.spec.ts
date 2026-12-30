@@ -12,6 +12,8 @@ const cases = (workspace: Workspace) => {
   const menu = () => document.querySelector<HTMLElement>(".gyshell-compact-tab-menu");
   const rows = () => [...document.querySelectorAll<HTMLElement>(".gyshell-compact-tab-option")];
   const cursors = () => rows().filter((row) => row.classList.contains("is-cursor")).map((row) => row.dataset.layoutTabId);
+  /** Lengths are whole pixels, positions are not on every display. */
+  const isAbout = (value: number, expected: number) => Math.abs(value - expected) <= 1;
   const thumb = (of: Element) => of.querySelector<HTMLElement>(".overlay-scrollbar-thumb")!;
   /** In the bar, and not under the end where the tabs fade out. */
   const isClear = (id: string) => {
@@ -53,8 +55,8 @@ const cases = (workspace: Workspace) => {
       }
       bar().scrollLeft = 0;
       for (let step = 0; step < 50; step += 1) bar().dispatchEvent(new WheelEvent("wheel", { deltaY: 0.4, cancelable: true }));
-      const slowly = Math.round(bar().scrollLeft);
-      return { downGoesOn: at[0] > 0, upGoesBack: at[1] < at[0], sidewaysStill: at[2] > at[1], first: at[3], last: Math.round(bar().scrollWidth - bar().clientWidth - at[4]), slowly, shown: shown("terminal") };
+      const slowly = isAbout(bar().scrollLeft, 20);
+      return { downGoesOn: at[0] > 0, upGoesBack: at[1] < at[0], sidewaysStill: at[2] > at[1], first: at[3], isAtLast: isAbout(at[4], bar().scrollWidth - bar().clientWidth), slowly, shown: shown("terminal") };
     },
     async tabsBeforeItGo() {
       await setUp(many(40), ["terminal", "filesystem"], "expanded");
@@ -383,8 +385,8 @@ runWorkspaceCases("panel tab strip", cases, (check) => {
     upGoesBack: true,
     sidewaysStill: true,
     first: 0,
-    last: 0,
-    slowly: 20,
+    isAtLast: true,
+    slowly: true,
     shown: "srv0",
   });
   check("tabsBeforeItGo", "the shown tab stays in sight when others are closed or opened, unless the user has scrolled on", {

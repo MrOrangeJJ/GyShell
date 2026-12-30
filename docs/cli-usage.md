@@ -4,7 +4,8 @@
 
 `gyll` lets other agents (Claude Code, Codex, Cursor and so on) use a running GyShell through their bash tool. They run
 commands in its terminal tabs, local and SSH, edit files on the hosts behind them, answer interactive programs, and give
-tasks to GyShell's own agent. The user sees all of it in the app.
+tasks to GyShell's own agent. The user sees the commands and their output in the tabs; changes made with `gyll file` are
+not shown there.
 
 ```bash
 gyll status                                     # where am I: tabs, connections, open approvals
@@ -24,8 +25,16 @@ gyll skill install --dir ~/.claude/skills   # another skills folder; writes gyll
 gyll guide                                  # the same text on stdout, topic by topic
 ```
 
-The command also removes the older `gyll-gyshell-control` skill from the same folder, because its commands no longer
-exist. Run it again after an update of GyShell.
+Codex and many other agents share `~/.agents/skills`. Claude Code reads only its own folder, `~/.claude/skills`. The command
+also removes the older `gyll-gyshell-control` skill from the same folder, because its commands no longer exist.
+
+In the desktop app, **Settings → General → gyll Skill for Agents** installs the skill in `~/.agents/skills` with one click,
+updates it, and shows its version. After an update, GyShell asks by itself when it brings a newer skill, and while there is
+none yet. The skill has a version of its own (`metadata.version` in its `SKILL.md`): once it is installed, an update of
+GyShell that does not change it asks nothing. A copy in another folder is yours to update.
+
+GyShell's own agent reads `~/.agents/skills` too, but this skill is off for it (**Settings → Skills**): it has the tabs
+itself, and commands it ran with `gyll` would not go through its command policy.
 
 ### Commands
 
@@ -125,15 +134,16 @@ the change on stdin. A saved profile keeps its efforts; `config profile effort <
 ### Installation
 
 - macOS: the app contains `Contents/Resources/cli/bin/gyll`. Move GyShell to an Applications folder and accept the
-  first-run prompt, or choose **GyShell → Install 'gyll' Command…**. This links `/usr/local/bin/gyll` to the binary in the
+  first-run prompt, or click **Settings → General → Install Command** (also **GyShell → Install 'gyll' Command…** in the
+  menu bar). This links `/usr/local/bin/gyll` to the binary in the
   app and edits no shell profile. The same menu repairs or removes the link.
 - Windows Setup: installs `resources\cli\bin\gyll.exe` and adds that folder to the user's PATH; uninstalling removes that
   entry only. Start a new terminal or agent process afterwards. In Git Bash, put `MSYS_NO_PATHCONV=1` in front of commands
   with paths of a Unix host, or Git Bash rewrites them; gyll refuses a rewritten path.
 - Windows Portable: does not change PATH. Use the Setup installer for a global `gyll`.
 - Linux deb/rpm/pacman: the package owns `/usr/bin/gyll`.
-- Linux AppImage/unpacked: the app offers to copy its CLI to `~/.local/bin/gyll` and says what to add to PATH if needed. A
-  copy is only ever replaced by a newer one.
+- Linux AppImage/unpacked: the app offers to copy its CLI to `~/.local/bin/gyll`, at the first start and in **Settings →
+  General**, and says what to add to PATH if needed. A copy is only ever replaced by a newer one.
 
 Local terminals of an installed GyShell have `gyll` first in their PATH. The command needs no Node.js.
 
@@ -147,7 +157,8 @@ npm --silent run cli -- status
 ## 中文
 
 `gyll` 让其他 agent（Claude Code、Codex、Cursor 等）通过自己的 bash 工具使用正在运行的 GyShell：在它的终端标签页（本地和
-SSH）里执行命令、修改远程主机上的文件、应答交互式程序，以及把任务交给 GyShell 自己的 agent。用户在应用里能看到全部过程。
+SSH）里执行命令、修改远程主机上的文件、应答交互式程序，以及把任务交给 GyShell 自己的 agent。用户在标签页里能看到命令和输出；用 `gyll file`
+做的修改不会显示。
 
 ```bash
 gyll status                                     # 先看这里：标签页、连接、待审批
@@ -167,7 +178,15 @@ gyll skill install --dir ~/.claude/skills   # 写入其他 skills 目录下的 g
 gyll guide                                  # 直接输出同样的内容，可按主题查看
 ```
 
-该命令会同时删除同一目录下旧的 `gyll-gyshell-control`（其中的命令已不存在）。升级 GyShell 后请再执行一次。
+`~/.agents/skills` 是 Codex 等许多 agent 共用的目录；Claude Code 只读取它自己的 `~/.claude/skills`。该命令会同时删除同一目录
+下旧的 `gyll-gyshell-control`（其中的命令已不存在）。
+
+在桌面端，**设置 → 通用 → 供其他 Agent 使用的 gyll 技能** 可以一键把技能安装到 `~/.agents/skills`、更新它，并显示它的
+版本。升级后，如果带来了新的技能，或者还没有安装过，GyShell 会主动询问。技能有自己的版本号（`SKILL.md` 中的
+`metadata.version`）：装好之后，没有改动技能的升级不会询问。放在其他目录中的副本需要你自己更新。
+
+GyShell 自己的 agent 也会读取 `~/.agents/skills`，但这个技能对它默认关闭（**设置 → 技能**）：它本来就能直接使用标签页，
+而用 `gyll` 执行的命令不会经过它的命令策略。
 
 ### 命令
 
@@ -253,13 +272,13 @@ gyll config settings models < change.json
 
 ### 安装
 
-- macOS：应用内置 `Contents/Resources/cli/bin/gyll`。把 GyShell 移入 Applications 目录，接受首次启动提示，或选择
-  **GyShell → Install 'gyll' Command…**。它只创建 `/usr/local/bin/gyll` 链接，不修改 shell profile；同一菜单可修复或移除。
+- macOS：应用内置 `Contents/Resources/cli/bin/gyll`。把 GyShell 移入 Applications 目录，接受首次启动提示，或点击
+  **设置 → 通用 → 安装命令**（菜单栏中的 **GyShell → Install 'gyll' Command…** 也可以）。它只创建 `/usr/local/bin/gyll` 链接，不修改 shell profile；同一菜单可修复或移除。
 - Windows Setup：安装 `resources\cli\bin\gyll.exe` 并把该目录加入用户 PATH，卸载时只删除这一项。安装后请重新启动终端或
   agent 进程。在 Git Bash 中，带 Unix 主机路径的命令前请加 `MSYS_NO_PATHCONV=1`，否则路径会被改写；gyll 会拒绝被改写的路径。
 - Windows Portable：不修改 PATH。需要全局 `gyll` 时请使用 Setup 安装包。
 - Linux deb/rpm/pacman：由安装包提供 `/usr/bin/gyll`。
-- Linux AppImage/unpacked：应用会询问是否把 CLI 复制到 `~/.local/bin/gyll`，需要时提示应加入 PATH 的目录。已有副本只会被更新的
+- Linux AppImage/unpacked：应用会在首次启动时询问是否把 CLI 复制到 `~/.local/bin/gyll`，也可以之后在 **设置 → 通用** 中安装，需要时提示应加入 PATH 的目录。已有副本只会被更新的
   版本替换。
 
 已安装的 GyShell 的本地终端会把 `gyll` 放在 PATH 首位。该命令不需要 Node.js。

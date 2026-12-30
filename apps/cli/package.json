@@ -17,7 +17,7 @@
     "start": "node dist/gyll.cjs",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "tsx ../../packages/cli/src/gyll.extreme.spec.ts"
+    "test": "tsx ../../packages/cli/src/gyll.extreme.spec.ts && tsx ../../packages/cli/src/skill/skillInstaller.extreme.spec.ts"
   },
   "dependencies": {
     "ws": "^8.19.0"

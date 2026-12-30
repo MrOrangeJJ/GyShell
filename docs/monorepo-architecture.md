@@ -81,6 +81,7 @@ GyShell/
   - `DetachedWindowRegistry` for detached windows: the initial state each one boots (and reloads) from, and the tabs it owns until it closes. The main window reports its tabs too, so that any window can bring up the one that has a tab
   - `ChatDraftExchange` for unsent messages on their way between windows: the window that gives a chat away leaves its draft, the one that has the chat collects it, so a draft is never in two windows
   - `SleepBlockerService` and `quitShutdown.ts` (bounded quit steps)
+  - `GyllSkillService` for the skill that teaches other agents to use `gyll`: its state, installing it, and when to ask about it
   - platform window chrome adapters (`platform/*/windowChrome.ts`)
 - Electron settings/theme migration and stores:
   - `settings/*`
@@ -119,7 +120,8 @@ GyShell/
 
 - `gyll`, a client other agents call from their bash tool: every call is one short process that addresses everything explicitly, prints bounded text (or `--json`), and never prompts. See [gyll](./cli-usage.md).
 - `src/frame/` owns arguments, the endpoint, output and its limits, exit codes, what must not be printed (`privacy.ts`), and the websocket transport; `src/commands/` has one module per group of commands.
-- `skill/` is the skill that teaches agents `gyll`. It is embedded in the binary (`gyll guide`, `gyll skill install`), so the two always match; a change of a command changes its text there as well.
+- `skill/` is the skill that teaches agents `gyll`. It is embedded in the binary (`gyll guide`, `gyll skill install`), so the two always match; a change of a command changes its text there as well. `src/skill/` writes it into `~/.agents/skills` or another skills folder, for `gyll` and for the desktop app (`GyllSkillService`), which offers it after an update.
+- `metadata.version` in `skill/SKILL.md` is the version of GyShell the skill last changed in. The desktop app compares it with what is installed, so a change of a released skill needs a new one; `skillInstaller.extreme.spec.ts` fails until it has.
 - Must not depend on Electron, React, Solid, OpenTUI, or backend implementation modules; shared vocabulary such as model roles and effort levels comes from `@gyshell/shared`.
 
 ### `packages/mobile-web`

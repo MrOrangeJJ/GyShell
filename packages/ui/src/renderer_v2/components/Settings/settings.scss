@@ -2161,16 +2161,17 @@ label.editor-field {
   color: var(--fg);
 }
 
-.btn-secondary:hover {
+.btn-secondary:hover:not(:disabled) {
   background: var(--control-bg-hover);
 }
 
 .btn-primary {
   background: var(--accent);
-  color: var(--bg);
+  color: var(--app-bg);
 }
 
-.btn-primary:disabled {
+.btn-primary:disabled,
+.btn-secondary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -2443,6 +2444,28 @@ label.editor-field {
     align-items: center;
     gap: 8px;
   }
+}
+
+.settings-row-action {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-row-status {
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.settings-row-error {
+  margin: 0;
+  padding: 0 12px 12px;
+}
+
+.settings-subrow {
+  color: var(--fg-muted);
+  font-size: 12px;
 }
 
 .settings-row label {

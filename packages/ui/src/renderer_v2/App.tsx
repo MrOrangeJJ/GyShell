@@ -5,6 +5,7 @@ import { TopBar } from "./components/TopBar/TopBar";
 import { SettingsView } from "./components/Settings/SettingsView";
 import { ConnectionsView } from "./components/Connections/ConnectionsView";
 import { ConfirmDialog } from "./components/Common/ConfirmDialog";
+import { GyllSkillOffer } from "./components/Common/GyllSkillOffer";
 import { LayoutWorkspace } from "./components/Layout/LayoutWorkspace";
 import { ChatImageLightboxHost } from "./components/Chat/ChatImageLightbox";
 import {
@@ -157,6 +158,15 @@ export const App: React.FC = observer(() => {
         onConfirm={() => {
           void store.openMacOSFullDiskAccessSettings();
         }}
+      />
+
+      <GyllSkillOffer
+        store={store}
+        // the questions about GyShell itself come first
+        isHeldBack={
+          store.showMacOSFullDiskAccessPrompt ||
+          (store.showVersionUpdateDialog && hasVersionDifference)
+        }
       />
 
       <ChatImageLightboxHost store={store} />

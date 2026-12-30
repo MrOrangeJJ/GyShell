@@ -5,7 +5,7 @@ import * as files from "./commands/files";
 import * as folders from "./commands/folders";
 import * as interact from "./commands/interact";
 import { rpc } from "./commands/rpc";
-import { guide, installSkill } from "./commands/skill";
+import { guide, skillInstall } from "./commands/skill";
 import { status } from "./commands/status";
 import * as tabs from "./commands/tabs";
 import * as transfers from "./commands/transfers";
@@ -50,7 +50,7 @@ export const COMMANDS: readonly Command[] = [
   ...configCommands,
   rpc,
   guide,
-  installSkill,
+  skillInstall,
 ];
 
 export const GROUPS: readonly CommandGroup[] = [

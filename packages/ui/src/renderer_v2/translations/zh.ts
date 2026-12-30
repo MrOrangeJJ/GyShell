@@ -62,6 +62,38 @@ export const zh = {
       "GyShell 的 Agent 任务可能需要访问桌面、文稿、下载以及其他受保护的文件夹。现在授予“完全磁盘访问权限”可以减少无人值守任务运行时被 macOS 权限弹窗打断的情况。你可以暂时跳过或拒绝此请求；之后 Agent 需要访问受保护文件夹时，macOS 仍可能再次弹出权限提示。",
     openFullDiskAccessSettings: "打开“隐私与安全性”",
     skipFullDiskAccess: "暂时跳过",
+    gyllSkill: "供其他 Agent 使用的 gyll 技能",
+    gyllSkillStatus: {
+      missing: "未安装",
+      current: (version: string) => `v${version} · 已是最新`,
+      outdated: "有更新",
+      outdatedFrom: (from: string, to: string) => `v${from} → v${to}`,
+    },
+    gyllSkillActions: {
+      missing: "安装",
+      current: "重新安装",
+      outdated: "更新",
+    },
+    gyllSkillOffers: {
+      missing: {
+        title: "让你的 Agent 学会使用 GyShell",
+        question:
+          "通过 gyll 命令，这台电脑上的其他 Agent 可以在你的 GyShell 标签页中工作。gyll 技能会教它们怎么用。现在安装吗？",
+      },
+      outdated: {
+        title: "更新 gyll 技能",
+        question:
+          "这个版本的 GyShell 带来了新的 gyll 技能。继续使用旧版的 Agent 可能会执行已经改变的命令。现在更新吗？",
+      },
+    },
+    gyllSkillPath: (path: string) =>
+      `技能将写入 Codex 等许多 Agent 共用的目录（Claude Code 使用自己的目录，不包含在内）：\n${path}\n\n之后也可以随时在 设置 → 通用 中操作。`,
+    gyllSkillFailed: (reason: string) => `没有全部完成：${reason}`,
+    gyllCommandMissing:
+      "你的 Agent 还需要 gyll 命令，它尚未安装。",
+    gyllCommandWhere: "可以在 设置 → 通用 中安装。",
+    gyllCommandInstall: "安装命令",
+    gyllSkillLater: "以后再说",
     language: "语言",
     tabDisplayMode: "Tab 显示模式",
     fontSize: "字体大小",
@@ -406,6 +438,8 @@ export const zh = {
         "Agent 回复中来自网络地址的图片是否下载。加载图片会让对方服务器看到你的 IP 地址以及地址中携带的内容。\n- 点击后加载：先显示占位，点击后再加载。\n- 总是加载：立即加载。\n- 从不加载：只显示图片地址。\n终端上的图片文件总是会加载。此设置作用于桌面端；手机网页端总是点击后才加载。",
       fileOpenAction:
         "在文件面板中双击文件、或在对话中点击文件链接时的打开方式。按住 Cmd/Ctrl 使用另一种方式。\n- GyShell 优先，否则默认应用：文本、图片和 PDF 在 GyShell 编辑器中打开；GyShell 无法显示的文档、音视频和压缩包用系统为其设置的默认应用打开。\n- 系统默认应用：总是用系统默认应用打开；SSH 标签页上的文件会先下载一份只读副本。\n- 仅 GyShell：总是在 GyShell 编辑器中打开。",
+      gyllSkill:
+        "教会这台电脑上的其他 Agent 用 gyll 命令在你的标签页中工作。会写入 ~/.agents/skills，这是 Codex 等许多 Agent 共用的目录。Claude Code 只读取它自己的目录，需要时请运行：gyll skill install --dir ~/.claude/skills。GyShell 自己的 Agent 不需要它：在 设置 → 技能 中默认关闭，可以自行打开。",
       preventSleepWhileRunning:
         "当任意对话会话正在运行时保持电脑唤醒。屏幕仍可熄灭，但系统空闲睡眠会被阻止，直到运行结束或关闭此设置。",
       wsGatewayAccess:

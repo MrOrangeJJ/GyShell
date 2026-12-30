@@ -7,12 +7,15 @@ description: >-
   done in "my terminal", "that tab" or "on the server" that GyShell is connected to, or asks what runs there.
   中文触发：用 gyll、在 GyShell 里执行、GyShell 的终端/标签页、到服务器上跑一下、远程开发、改远程主机上的文件、
   看看终端里在跑什么、把任务交给 GyShell 的 agent、审批 GyShell 的命令、GyShell 会话。
+metadata:
+  version: "3.2.0"
 ---
 
 # gyll
 
 GyShell is a terminal app on the user's computer. Its tabs are real shells: local ones, and ones on other hosts over SSH.
-`gyll` lets you use these tabs from your bash tool. The user sees everything you do there.
+`gyll` lets you use these tabs from your bash tool. The user sees there what you run and type. They do not see what
+`gyll file` changes: tell them.
 
 Use it for work on hosts that GyShell is connected to, for things the user wants to see or keep running in their
 terminal, and to give a task to GyShell's own agent. For files and commands in your own workspace, your normal tools are

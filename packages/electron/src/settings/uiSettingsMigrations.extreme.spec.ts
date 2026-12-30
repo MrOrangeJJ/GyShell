@@ -38,6 +38,14 @@ runCase('invalid values fall back field by field', () => {
   assert.equal(keepsDisplayMode.chat.displayMode, 'seamless', 'a bad image choice keeps the display mode')
 })
 
+runCase('the answer about the gyll skill is kept whole or not at all', () => {
+  const answer = { appVersion: '3.2.0', skillVersion: '3.2.0' }
+  assert.deepEqual(migrateUiSettings({ uiSchemaVersion: 1, gyllSkillOffer: answer }).gyllSkillOffer, answer)
+  for (const gyllSkillOffer of [undefined, null, 'x', {}, { appVersion: '3.2.0' }, { appVersion: 1, skillVersion: '3.2.0' }]) {
+    assert.equal(migrateUiSettings({ uiSchemaVersion: 1, gyllSkillOffer }).gyllSkillOffer, undefined)
+  }
+})
+
 runCase('non-object sections are replaced by the defaults', () => {
   const migrated = migrateUiSettings({ uiSchemaVersion: 1, chat: 'x', files: null })
   assert.deepEqual(migrated.chat, DEFAULT_UI_SETTINGS.chat)

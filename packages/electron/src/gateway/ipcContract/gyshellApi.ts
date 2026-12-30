@@ -41,6 +41,7 @@ interface SectionPrefixes {
   memory: "memory";
   agentSettings: "agentSettings";
   version: "version";
+  gyllSkill: "gyllSkill";
   mobileWeb: "mobileWeb";
   monitor: "monitor";
   windowControls: "window";

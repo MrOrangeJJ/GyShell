@@ -1,9 +1,14 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import { resolve } from 'path'
+import { readSkillFolder } from '../../packages/cli/readSkillFolder.mjs'
 
-export default defineConfig({
+export default defineConfig(async () => ({
   main: {
+    // the skill of gyll, which the app offers to install
+    define: {
+      GYLL_SKILL_FILES: JSON.stringify(await readSkillFolder())
+    },
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
@@ -62,4 +67,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

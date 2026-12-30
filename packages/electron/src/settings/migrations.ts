@@ -56,6 +56,7 @@ function pickUiSnapshot(raw: unknown): Partial<UiSettings> {
     monitorEnabledSources: raw.monitorEnabledSources,
     macosFullDiskAccessPromptedVersion: raw.macosFullDiskAccessPromptedVersion,
     macosFullDiskAccessCheckedInstallation: raw.macosFullDiskAccessCheckedInstallation,
+    gyllSkillOffer: raw.gyllSkillOffer,
   } as Partial<UiSettings>
 }
 
@@ -130,6 +131,12 @@ function normalizeUiSettings(settings: UiSettings): UiSettings {
       next.macosFullDiskAccessCheckedInstallation.trim().length === 0)
   ) {
     next.macosFullDiskAccessCheckedInstallation = undefined
+  }
+  if (
+    typeof next.gyllSkillOffer?.appVersion !== 'string' ||
+    typeof next.gyllSkillOffer.skillVersion !== 'string'
+  ) {
+    next.gyllSkillOffer = undefined
   }
   next.uiSchemaVersion = UI_SETTINGS_SCHEMA_VERSION
   return next

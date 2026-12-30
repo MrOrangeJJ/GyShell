@@ -10,18 +10,19 @@
 [![Shell](https://img.shields.io/badge/Shell-Zsh%20%7C%20Bash%20%7C%20PowerShell-orange)](#key-capabilities)
 
 English README | [中文 README](./README.zh-CN.md)  
-Latest release notes: [`changelogs/v3.1.0.md`](./changelogs/v3.1.0.md)
+Latest release notes: [`changelogs/v3.2.0.md`](./changelogs/v3.2.0.md)
 
 > [!IMPORTANT]
-> 🚀 **v3.1.0 headline feature: Cite.** Select text in the chat or in a terminal and choose **Cite**, or cite whole commands with their output. Each cite becomes a quotation badge in the message you are writing, and the Agent receives the exact text, along with which terminal tab it came from and how the command ended.
+> 🚀 **v3.2.0 headline feature: your other agents, in your GyShell.** With the rebuilt `gyll` command, Claude Code, Codex, Cursor, and others run commands in your local and SSH tabs and get the output and the exit code, edit files on remote hosts, answer programs that ask, and hand tasks to GyShell's own Agent. You see what they run in real terminals, and one click installs the skill that explains `gyll` to agents.
 
 > [!TIP]
-> **Try it:** select part of a reply, right-click, and choose **Cite**. In a terminal, select some output and click the **Cite** bar that appears below it; in the Block view, drag across several commands and choose **Cite All Commands**. Updating from v2.x or earlier? Read the v3.0.0 upgrade note below. **[Read the v3.1.0 release notes ->](./changelogs/v3.1.0.md)**
+> **Try it:** open **Settings → General**, find **gyll Skill for Agents**, and click **Install**. Then ask Codex, or another agent that reads `~/.agents/skills`: *"Use gyll to find out why nginx does not start in my GyShell tab `web`."* Updating from v2.x or earlier? Read the v3.0.0 upgrade note below. **[Read the v3.2.0 release notes ->](./changelogs/v3.2.0.md)**
 
 If you have any suggestions or questions, please feel free to submit them in [GitHub Discussions](https://github.com/MrOrangeJJ/GyShell/discussions).
 
 Usage guides:
 [`gyll` CLI tutorial](./docs/cli-usage.md) ·
+[SSH connections](./docs/ssh-connections.md) ·
 [Mobile-web guide](./docs/mobile-web-usage.md) ·
 [GyBackend guide](./docs/gybackend-usage.md)
 
@@ -29,7 +30,7 @@ Usage guides:
 > **Active Development**: GyShell evolves quickly. If a version introduces history compatibility breaks, it will be called out explicitly in release notes.
 
 > [!CAUTION]
-> **v3.0.0 upgrade note** (updating from v2.x or earlier; v3.1.0 adds no upgrade of its own): the first launch upgrades your conversation history and model settings once and shows the progress in the window (a 2.2 GB history takes about 46 seconds). GyShell keeps `gyshell-history.sqlite.backup-v1-….sqlite3` and `gyshell-backend-settings.backup-….json` next to the originals. The upgrade is one-way: keep these backups if you might go back to an older version. Profile efforts start at each model's default, and GyShell no longer sends a temperature of its own. See the [upgrade notes](./changelogs/v3.0.0.md#upgrade-notes).
+> **v3.0.0 upgrade note** (updating from v2.x or earlier; later versions add none of their own): the first launch upgrades your conversation history and model settings once and shows the progress in the window (a 2.2 GB history takes about 46 seconds). GyShell keeps `gyshell-history.sqlite.backup-v1-….sqlite3` and `gyshell-backend-settings.backup-….json` next to the originals. The upgrade is one-way: keep these backups if you might go back to an older version. Profile efforts start at each model's default, and GyShell no longer sends a temperature of its own. See the [upgrade notes](./changelogs/v3.0.0.md#upgrade-notes).
 
 > [!NOTE]
 > **v1.4.0 upgrade note**: the first launch after upgrading from a pre-1.4.0 version may briefly block while GyShell migrates legacy JSON history into SQLite and writes timestamped backup files.
@@ -57,10 +58,11 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **Native model APIs with your choice of effort**: each model speaks OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages, offers its own reasoning levels, and runs at the effort you pick from the chat.
 - **Readable command history**: the read-only Block view shows every command as a labeled block, and Agent commands are titled by their intent.
 - **Multi-tab orchestration**: compile, inspect logs, and run fixes in parallel tabs.
-- **Global tab inventory**: scan, reopen, drag, close, and create terminal/chat tabs from a dedicated list panel.
+- **Open to your other agents**: Claude Code, Codex, Cursor, and others work in your real terminal tabs through the `gyll` command, where you see what they run.
+- **Global tab inventory**: search terminals, open chats, and your chat history in one list, and reopen, drag, close, or create tabs from it.
 - **Workspace persistence**: terminal tabs, panel layout, and saved layout slots can survive restarts and restore quickly.
 - **Detachable multi-window workspace**: peel panels into sub-windows and move tabs or whole panels across windows.
-- **Adaptive panel tab display**: keep full tab strips or switch to a compact selector for narrow panel headers.
+- **Tabs for many servers**: tab strips that scroll, a compact selector for narrow panels, and a list of all tabs that filters by name or address.
 - **Reusable Agent setting profiles**: save and reapply complete operating profiles for models, tools, policies, memory, and workflow flags.
 - **Cite exactly what you mean**: quote part of a reply, terminal output, or whole commands into your message, and the Agent receives the exact text and where it came from.
 - **Cross-chat context handoff**: reference previous conversations from the composer with `Pass Chat` mentions instead of manually copying history.
@@ -81,15 +83,27 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **For multi-device and agent flow**: desktop + command CLI + mobile-web with shared gateway semantics.
 - **For multimodal workflows**: text and image inputs can be combined in one execution turn.
 
-## v3.1.0 Key Highlights
+## v3.2.0 Key Highlights
 
-- 🚀 **Cite from the chat**: right-click selected text in a reply, your own message, the reasoning, or agent activity and choose **Cite**. It goes into your message as a quotation badge, where your cursor was, and stays intact in drafts, the queue, rollbacks, and history.
-- 🚀 **Cite from the terminal**: in Classic, select output and click **Cite**, or right-click a command's mark to **Cite Command**. In the Block view, a drag selects whole blocks: **Cite Command** for one, **Cite All Commands** for several, Cmd/Ctrl+C to copy them. The Agent learns the tab and each command's outcome, and can read the full output of commands it ran.
-- **Clickable files and images in replies**: file links open at the right line in GyShell or in your default app (**Settings → General → Open Files With**; Cmd/Ctrl-click for the other), also on SSH tabs; right-click for Reveal in Finder, Show in Files Panel, or Copy Path. Images from your terminals show in the reply with copy and save; web images wait for a click by default (**Web Images in Chat**).
-- **Find in chat, match by match**: highlights every match, including inside links and mentions, and steps through them; long histories are searched in the background.
-- **Redesigned menus**: one design for every right-click and button menu, with icons, groups, and shortcuts; only the actions you can use are shown, and every menu works from the keyboard. GyShell's own menus replace the system Copy/Paste menu.
-- **Smoother terminal sharing**: Agent commands finish as soon as the prompt returns, even after someone answered a question or pressed Ctrl+C, and unsent text at the prompt no longer blocks the Agent.
-- **Requests identify as GyShell**: providers and remote MCP servers see `GyShell/3.1.0`, and every panel uses the slimmer Monitor-style scrollbar.
+- 🚀 **`gyll`, rebuilt for agents**: one call does one thing and returns. `exec` prints the output and ends with the command's own exit code; long commands go on running when the agent stops waiting. Agents open your saved connections, edit and copy files on the machines behind your tabs, type into interactive programs, and give GyShell's Agent tasks.
+- 🚀 **One click teaches your agents**: **Settings → General → gyll Skill for Agents** installs and updates the skill that explains `gyll` in `~/.agents/skills`, the folder that Codex and many other agents share. GyShell asks when an update brings a newer one. For Claude Code, run `gyll skill install --dir ~/.claude/skills`.
+- 🚀 **Find any tab or chat**: the Tab List searches terminals by name or address, open chats, and your chat history by title or last message.
+- **Tabs for many servers**: tabs scroll with the mouse wheel, keep the shown one in sight, and open a list of all of them that you can filter. Rows, search fields, and scrollbars are slimmer.
+- **Files and Monitor come along when you ask**: a locate button brings them to the server of the terminal you used last.
+- **Commands in the chat say what they are for**, **Show in terminal** jumps to them, and approvals show the whole command or input, on the desktop and on the phone.
+- **Safer SSH**: GyShell remembers each server's key and refuses another one before a password is sent, also for jump hosts; HTTP proxies work.
+- **Windows repairs**: closing a local tab no longer starts another copy of GyShell, and local terminals on Windows Server 2016 and 2019 use the backend that works there.
+
+<p align="center">
+  <img src="./demo_imgs/v3.2.0_gyll.png" width="100%" alt="Another agent works in the tab web-prod-1 through gyll: it runs the tests, reads an nginx config, and checks it again after changing it; its commands and their output are in the terminal between the Tab List and the Files panel">
+</p>
+<p align="center">
+  <img src="./demo_imgs/v3.2.0_tabs.png" width="100%" alt="The list of all tabs of a panel in the light theme, filtered by typing web: 3 of 11 tabs are left">
+</p>
+
+### From v3.1.0
+
+- **Cite** chat text, terminal output, or whole commands into your message, click file links and see images in replies, step through every match with Find, and use one menu design everywhere. See the [v3.1.0 release notes](./changelogs/v3.1.0.md).
 
 ### From v3.0.0
 
@@ -145,7 +159,8 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **Save Terminal History** (on by default) keeps terminal output, activity, and Agent command records across app restarts, with a **Session Resumed** divider.
 - Older Windows PowerShell environments now use more reliable sidecar-based command completion tracking for local and SSH sessions.
 - Windows PTY output, cursor geometry, and panel refits stay synchronized during continuous output and resizing.
-- SSH support: password/key auth, proxy chaining, bastion workflows; duplicate a saved connection to add a similar one quickly.
+- SSH support: password/key auth, SOCKS5 and HTTP proxies, bastion workflows; duplicate a saved connection to add a similar one quickly.
+- SSH host keys are remembered on the first connection and checked on every later one, before a password is sent, also for jump hosts ([details](./docs/ssh-connections.md)).
 - SSH sessions use protocol keepalive to reduce silent idle disconnects.
 - Port forwarding: local, remote, and dynamic SOCKS.
 - Agent can coordinate **multiple SSH/local terminal tabs** in parallel during one task.
@@ -160,6 +175,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - **Cross-session file transfer** (copy/move) with real-time progress, cancellation, adaptive SFTP tuning, and direct routing for large single files between compatible Unix SSH hosts.
 - **Built-in file editor panel** for editing text files, plus inline preview of images (`png/jpg/gif/webp/bmp/ico/svg/avif`) and PDFs (with page navigation and zoom), all directly in the workspace.
 - **File row right-click menu** with Open in GyShell / Open with Default App / Reveal in Finder, Copy / Cut / Rename / Delete, and **Copy Full Path(s)** to the system clipboard; double-clicking a file follows **Settings → General → Open Files With**.
+- Replacing, moving, and deleting files keeps links and permissions, and keeps the original when something fails half way.
 - **Paste conflict resolution**: choose between **Overwrite** and **Keep Both** (auto-numbered names) when pasting into a folder with same-named items.
 
 ### Workspace + Monitoring
@@ -170,11 +186,14 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Every finished assistant answer shows the copy button and **Branch from here**; Branch explains when a running chat or command makes it unavailable, and code-block copy buttons work while an answer streams.
 - The chat list's recency order changes only when you send a message or roll back, so chats running side by side keep their places.
 - Very long chat sessions load in bounded pages and render through a virtualized list.
-- Use the global Tab List panel to scan terminal/chat inventory, rename chat sessions, restore unhosted tabs, drag tabs across layout targets, close tabs, and create new chat/local/SSH tabs without forcing a terminal panel to appear.
+- Use the global Tab List panel to search terminals (by name or address), open chats, and stored chats, open the chat history, rename chat sessions, restore unhosted tabs, drag tabs across layout targets, close tabs, and create new chat/local/SSH tabs without forcing a terminal panel to appear.
 - Save up to three workspace layout slots and restore them from the rail.
 - Optionally keep the computer awake while any chat session is running, with the system-sleep block released automatically when runs finish.
 - Chat tabs show a running indicator while a session is busy, mirroring terminal tab runtime-state dots.
-- Choose `Auto`, `Expanded`, or `Select` panel tab display modes based on how much header space your workspace has.
+- Choose `Auto`, `Expanded`, or `Select` panel tab display modes based on how much header space your workspace has. In each of them, tabs that do not fit are one click away in a list of all tabs, which can be filtered from eight tabs on.
+- Bring a Files or Monitor panel to the server of the terminal you used last with one click; otherwise each panel keeps the tab you chose for it.
+- Command cards in the chat start with what a command is for, and **Show in terminal** jumps to it in whichever panel or window has its tab.
+- An unsent message, with its images, belongs to its chat: it survives rearranged panels and moves to another window with the chat.
 - `Ctrl/Cmd+F` opens a panel-local find bar in terminal, current chat, file browser, and file editor; in a chat it highlights each match and steps through them one by one.
 - One menu design across the app: icons, grouped actions, shortcut hints, only the actions available right now, and full keyboard support.
 - Open a resource monitor panel for local and SSH terminals from the workspace rail.
@@ -188,6 +207,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 ### Skills + MCP + Tools
 
 - Folder-based Skills workflow using GyShell's managed directory and `~/.agents/skills` as the default discovery roots.
+- One click installs or updates the skill that teaches your other agents `gyll` (Settings → General); it has a version of its own, and GyShell asks when there is a newer one.
 - Dynamic MCP server integration.
 - Precision editing tools for safe, targeted file updates.
 - Runtime tool toggles and concise user-facing summaries exposed to clients.
@@ -199,6 +219,7 @@ GyShell is built for **persistent execution in your real terminal runtime**:
 - Desktop can serve the mobile-web companion directly and expose copyable access links from settings.
 - OpenClawd-style conversational control from anywhere while your core runtime stays on your own machine.
 - Session list with search and status hints.
+- Approvals show the whole command or input, with special keys shown as keys.
 - Pending approval badge with jump-to-blocked-session behavior, plus task-completion toasts.
 - Conversation rollback and branch-from-message controls from mobile.
 - Replies show images from your terminals and the web (web images on tap), and tapping a file link copies its path.
@@ -259,7 +280,7 @@ npm run dev:mobile-web
 
 ## Command CLI (`gyll`)
 
-`gyll` lets other agents (Claude Code, Codex, Cursor and so on) work in GyShell through their bash tool: run commands in its local and SSH tabs and get output and exit code, edit files on remote hosts, answer interactive programs, keep servers running, and give tasks to GyShell's own agent. You see all of it in the app.
+`gyll` lets other agents (Claude Code, Codex, Cursor and so on) work in GyShell through their bash tool: run commands in its local and SSH tabs and get output and exit code, edit files on remote hosts, answer interactive programs, keep servers running, and give tasks to GyShell's own agent. You see what they run in the tabs.
 
 With the desktop app or `gybackend` running and its WebSocket gateway enabled:
 
@@ -267,8 +288,11 @@ With the desktop app or `gybackend` running and its WebSocket gateway enabled:
 gyll status
 gyll exec -t web -- 'cd /srv/app && make test'
 gyll agent run -- 'On the tab "web": run the tests and summarize the failures.'
-gyll skill install   # teaches your agent how to use it
+gyll skill install   # teaches the agents that read ~/.agents/skills how to use it
+gyll skill install --dir ~/.claude/skills   # the same for Claude Code
 ```
+
+In the desktop app, **Settings → General → gyll Skill for Agents** installs and updates the same skill with one click.
 
 For source-tree development, prefix each command with `npm --silent run cli --` (it runs the CLI source directly); `npm run build:cli` builds the distributable CLI.
 
@@ -307,9 +331,10 @@ See:
 
 ## Read More
 
-- Release notes: [`changelogs/v3.1.0.md`](./changelogs/v3.1.0.md) (previous: [`changelogs/v3.0.0.md`](./changelogs/v3.0.0.md))
+- Release notes: [`changelogs/v3.2.0.md`](./changelogs/v3.2.0.md) (previous: [`changelogs/v3.1.0.md`](./changelogs/v3.1.0.md))
 - Terminal Classic and Block views: [`docs/terminal-views.md`](./docs/terminal-views.md)
 - `gyll` installation and usage: [`docs/cli-usage.md`](./docs/cli-usage.md)
+- SSH host keys, proxies, and files on the server: [`docs/ssh-connections.md`](./docs/ssh-connections.md)
 - Build matrix and packaging: `docs/build-commands.md`
 - Monorepo boundaries and runtime flow: `docs/monorepo-architecture.md`
 

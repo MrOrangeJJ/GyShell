@@ -63,7 +63,9 @@ const describeHelp = (words: readonly string[]): string => {
   if (words.length === 0) return describeProgram(COMMANDS_BY_NAME, GROUPS);
   const found = findCommand(words);
   if ("command" in found) return describeCommand(found.command);
-  const group = GROUPS.find(({ name }) => name === found.group.split(" ")[0])!;
+  const group = GROUPS.find(({ name }) => name === found.group.split(" ")[0]);
+  // a first word with a single command behind it is no group of its own
+  if (!group) return describeCommand(commandsUnder(found.group)[0]);
   return describeGroup(
     { ...group, name: found.group },
     commandsUnder(found.group),

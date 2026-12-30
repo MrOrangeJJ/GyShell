@@ -51,6 +51,12 @@ export interface RuntimeUiSettings {
   preventSleepWhileRunning?: boolean
 }
 
+/** The versions the user was asked about, and answered "not now". */
+export interface GyllSkillOffer {
+  appVersion: string
+  skillVersion: string
+}
+
 export interface UiSettings {
   uiSchemaVersion: 1
   language: AppLanguage
@@ -64,4 +70,5 @@ export interface UiSettings {
   monitorEnabledSources?: string[]
   macosFullDiskAccessPromptedVersion?: string
   macosFullDiskAccessCheckedInstallation?: string
+  gyllSkillOffer?: GyllSkillOffer
 }

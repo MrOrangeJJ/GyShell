@@ -198,6 +198,24 @@ const run = async (): Promise<void> => {
     })
   })
 
+  await runCase('descriptions over several lines are read whole, with every block sign', async () => {
+    await withTempDir(async (tempDir) => {
+      for (const [index, sign] of ['>', '|', '>-', '|-', '>+', '|+'].entries()) {
+        await fs.writeFile(
+          path.join(tempDir, `folded-${index}.md`),
+          ['---', `name: folded-${index}`, `description: ${sign}`, '  First line', '  second line', 'metadata:', '  version: "1.0"', '---', ''].join('\n'),
+          'utf8'
+        )
+      }
+      const store = new FileSkillStore({ getPrimaryRoot: () => tempDir, getScanRoots: () => [tempDir] })
+      const skills = await store.reload()
+      assertEqual(skills.length, 6, 'every one is a skill')
+      for (const skill of skills) {
+        assertEqual(skill.description, 'First line\nsecond line', skill.name)
+      }
+    })
+  })
+
   await runCase('createSkillFromTemplate still creates the primary skill directory', async () => {
     await withTempDir(async (tempDir) => {
       const primaryRoot = path.join(tempDir, 'gyshell-data', 'skills')

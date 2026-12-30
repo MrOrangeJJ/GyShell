@@ -59,6 +59,7 @@ import { ChatDraftError } from "./ChatDraft";
 import { ChatHistoryStore } from "./ChatHistoryStore";
 import { LayoutStore } from "./LayoutStore";
 import { FileEditorStore, type OpenFileEditorOptions } from "./FileEditorStore";
+import { GyllSkillStore } from "./GyllSkillStore";
 import { ChatMediaStore } from "./ChatMediaStore";
 import {
   fileNameOfPath,
@@ -601,6 +602,11 @@ export class AppStore {
   versionCheckInProgress = false;
   showVersionUpdateDialog = false;
   showMacOSFullDiskAccessPrompt = false;
+  readonly gyllSkill = new GyllSkillStore(() => {
+    this.reloadSkills().catch((error) =>
+      console.error("Failed to reload the skills", error),
+    );
+  });
   historyMigrationState: HistoryMigrationSnapshot | null = null;
   mobileWebStatus: { running: boolean; port?: number; urls?: string[] } = {
     running: false,
@@ -3271,6 +3277,10 @@ export class AppStore {
         });
       });
 
+      window.gyshell.gyllSkill.onCommandChanged?.(() => {
+        void this.gyllSkill.load();
+      });
+
       // macOS TCC has no public status API. The main process performs a
       // best-effort protected-path probe and only asks once per installation.
       // Detached windows do not own onboarding and older preload contexts may
@@ -3279,8 +3289,9 @@ export class AppStore {
         !this.isDetachedWindow
           ? window.gyshell?.system?.getMacOSFullDiskAccessState
           : undefined;
+      let fullDiskAccessCheck: Promise<void> | undefined;
       if (typeof getMacOSFullDiskAccessState === "function") {
-        void getMacOSFullDiskAccessState()
+        fullDiskAccessCheck = getMacOSFullDiskAccessState()
           .then((state) => {
             if (!state?.shouldPrompt) return;
             runInAction(() => {
@@ -3427,7 +3438,13 @@ export class AppStore {
       void this.loadAccessTokens();
       void this.loadVersionState();
       void this.loadMobileWebStatus();
-      void this.checkVersion({ showPopupOnVersionChange: true });
+      const versionCheck = this.checkVersion({ showPopupOnVersionChange: true });
+      if (!this.isDetachedWindow) {
+        // one question at a time: the dialogs of these two are up by then (App.tsx shows this one after them)
+        void Promise.all([fullDiskAccessCheck, versionCheck]).then(() =>
+          this.gyllSkill.offer(),
+        );
+      }
     } catch (err) {
       if (this.isDetachedWindow && !this.canPublishDetachedWindowState) {
         // The fallback below boots a default workspace with a new local tab:

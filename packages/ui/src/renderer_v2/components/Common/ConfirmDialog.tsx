@@ -17,9 +17,11 @@ interface ConfirmDialogProps {
    * Where the keyboard goes when the dialog opens: `safe` (default) focuses Cancel for a destructive confirm and the
    * confirm otherwise; `cancel` focuses Cancel (a confirm that discards something without looking destructive);
    * `none` leaves it where it is, for dialogs that open by themselves (an update notice) while the user may be typing
-   * elsewhere.
+   * elsewhere. Over another dialog in use it focuses Cancel: the next Enter is meant for the other one.
    */
   initialFocus?: 'safe' | 'cancel' | 'none'
+  /** Escape, where it is not the answer Cancel: it can be meant for what the user is typing in. */
+  onEscape?: () => void
   onConfirm: () => void
   onSecondary?: () => void
   onCancel: () => void
@@ -66,10 +68,11 @@ function OpenConfirmDialog(props: ConfirmDialogProps): React.ReactElement {
     )
     const takesFocus = props.initialFocus !== 'none' || overAnotherInUse
     const focusSafeChoice = () =>
-      (props.danger || props.initialFocus === 'cancel' ? cancelRef.current : confirmRef.current)?.focus({
+      (props.danger || (props.initialFocus ?? 'safe') !== 'safe' ? cancelRef.current : confirmRef.current)?.focus({
         preventScroll: true
       })
     if (takesFocus) focusSafeChoice()
+    const escape = () => (latest.current.onEscape ?? latest.current.onCancel)()
     const onKeyDown = (event: KeyboardEvent) => {
       const owner = keyOwner()
       // focus behind every dialog (a dialog opened by itself while the user typed elsewhere): the newest one still
@@ -79,8 +82,10 @@ function OpenConfirmDialog(props: ConfirmDialogProps): React.ReactElement {
         if (event.key === 'Tab' || (event.key === 'Escape' && !latest.current.loading)) {
           event.preventDefault()
           event.stopImmediatePropagation()
-          if (event.key === 'Tab') focusSafeChoice()
-          else latest.current.onCancel()
+          // Tab can be meant for what the user is typing in, and so would be the Enter after it: no button gets it then
+          if (event.key === 'Tab' && props.initialFocus === 'none') cardRef.current?.focus({ preventScroll: true })
+          else if (event.key === 'Tab') focusSafeChoice()
+          else escape()
         }
         return
       }
@@ -108,7 +113,7 @@ function OpenConfirmDialog(props: ConfirmDialogProps): React.ReactElement {
       if (event.key !== 'Escape' || latest.current.loading) return
       event.preventDefault()
       event.stopImmediatePropagation()
-      latest.current.onCancel()
+      escape()
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => {

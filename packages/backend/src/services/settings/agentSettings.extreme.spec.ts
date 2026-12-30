@@ -176,6 +176,14 @@ runCase('normalizes malformed profiles and stale active ids', () => {
   )
 })
 
+runCase("GyShell's own agent gets the gyll skill only when asked for", () => {
+  assertEqual(DEFAULT_BACKEND_SETTINGS.tools.skills?.gyll, false, 'new installs')
+  const skillsAfter = (skills?: Record<string, boolean>) =>
+    migrateBackendSettings({ schemaVersion: 8, tools: { builtIn: {}, skills } } as any).tools.skills
+  assertDeepEqual(skillsAfter(undefined), { gyll: false }, 'settings from before')
+  assertDeepEqual(skillsAfter({ docs: true, gyll: true }), { gyll: true, docs: true }, 'a choice is kept')
+})
+
 const profileWithRecursionLimit = (recursionLimit: number) => ({
   id: getAgentSettingProfileId(1),
   slotNumber: 1,

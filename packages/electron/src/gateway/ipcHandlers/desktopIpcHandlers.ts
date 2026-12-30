@@ -2,6 +2,7 @@ import { net, shell } from "electron";
 import { isExternallyOpenableUrl } from "../../main/externalUrl";
 import { fetchRemoteImage } from "../../services/remoteImageFetch";
 import type {
+  GyllSkillIpcRequests,
   MobileWebIpcRequests,
   SystemIpcMessages,
   SystemIpcRequests,
@@ -24,6 +25,7 @@ export function createDesktopIpcHandlers(
     | "uiSettingsStore"
     | "themeStore"
     | "versionService"
+    | "gyllSkillService"
     | "settingsService"
     | "agentService"
     | "mobileWebServerService"
@@ -33,6 +35,7 @@ export function createDesktopIpcHandlers(
     SystemIpcRequests &
       ThemeIpcRequests &
       VersionIpcRequests &
+      GyllSkillIpcRequests &
       MobileWebIpcRequests
   >;
   messages: IpcMessageHandlers<SystemIpcMessages>;
@@ -41,6 +44,7 @@ export function createDesktopIpcHandlers(
     imageAttachmentService,
     themeStore,
     versionService,
+    gyllSkillService,
     settingsService,
     agentService,
     mobileWebServerService,
@@ -81,6 +85,19 @@ export function createDesktopIpcHandlers(
       },
       "version:check": async () => {
         return await versionService.checkForUpdates();
+      },
+
+      "gyllSkill:getState": async () => {
+        return await gyllSkillService.getState();
+      },
+      "gyllSkill:install": async () => {
+        return await gyllSkillService.install();
+      },
+      "gyllSkill:declineOffer": async () => {
+        await gyllSkillService.declineOffer();
+      },
+      "gyllSkill:installCommand": async () => {
+        await gyllSkillService.installCommand();
       },
 
       "mobileWeb:getStatus": async () => {

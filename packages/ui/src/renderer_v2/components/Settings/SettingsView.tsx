@@ -29,6 +29,7 @@ import "./settings.scss";
 import { ConfirmDialog } from "../Common/ConfirmDialog";
 import { NumericInput } from "../Common/NumericInput";
 import { InfoTooltip } from "../Common/InfoTooltip";
+import { GyllSkillRow } from "./GyllSkillRow";
 import { Select } from "../../platform/Select";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { getDefaultCommandDraftShortcut } from "../../lib/commandDraftShortcut";
@@ -750,6 +751,7 @@ export const SettingsView: React.FC<{ store: AppStore }> = observer(
                     <span className="switch-slider" />
                   </label>
                 </div>
+                <GyllSkillRow store={store} />
               </div>
 
               <div

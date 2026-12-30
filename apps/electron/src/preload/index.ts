@@ -416,6 +416,14 @@ const api: GyShellAPI = {
     getState: () => invoke("version:getState"),
     check: () => invoke("version:check"),
   },
+  gyllSkill: {
+    getState: () => invoke("gyllSkill:getState"),
+    install: () => invoke("gyllSkill:install"),
+    declineOffer: () => invoke("gyllSkill:declineOffer"),
+    installCommand: () => invoke("gyllSkill:installCommand"),
+    onCommandChanged: (callback) =>
+      subscribe("gyllSkill:commandChanged", callback),
+  },
   mobileWeb: {
     getStatus: () => invoke("mobileWeb:getStatus"),
     start: () => invoke("mobileWeb:start"),

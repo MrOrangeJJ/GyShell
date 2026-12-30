@@ -173,6 +173,7 @@ export interface UiSettings {
   monitorEnabledSources?: string[];
   macosFullDiskAccessPromptedVersion?: string;
   macosFullDiskAccessCheckedInstallation?: string;
+  gyllSkillOffer?: { appVersion: string; skillVersion: string };
 }
 
 export type SyncSettingsPatch = {

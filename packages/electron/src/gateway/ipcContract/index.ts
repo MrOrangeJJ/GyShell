@@ -5,6 +5,8 @@ import type {
   SessionOwnershipIpcRequests,
 } from "./agentIpc";
 import type {
+  GyllSkillIpcEvents,
+  GyllSkillIpcRequests,
   HistoryMigrationIpcEvents,
   HistoryMigrationIpcRequests,
   MacOSPermissionIpcRequests,
@@ -63,6 +65,7 @@ export interface GatewayIpcRequests
     SystemIpcRequests,
     ThemeIpcRequests,
     VersionIpcRequests,
+    GyllSkillIpcRequests,
     MobileWebIpcRequests {}
 
 /** What the main process answers itself, each group from its own point of the startup on (startElectronMain). */
@@ -99,5 +102,6 @@ export interface IpcEvents
     SkillIpcEvents,
     MemoryIpcEvents,
     HistoryMigrationIpcEvents,
+    GyllSkillIpcEvents,
     WindowingIpcEvents,
     MonitorIpcEvents {}

@@ -246,6 +246,8 @@ const installBootstrapWindowMock = (
     onMemoryUpdatedRegister?: (callback: (snapshot: any) => void) => void;
     loadChatSessionCalls?: string[];
     terminalListPayload?: { terminals: any[] };
+    isGyllMissing?: () => boolean;
+    onGyllCommandChangedRegister?: (callback: () => void) => void;
   },
 ): void => {
   const versionPayload = {
@@ -442,6 +444,19 @@ const installBootstrapWindowMock = (
       },
       accessTokens: {
         list: async () => [],
+      },
+      gyllSkill: {
+        getState: async () => ({
+          status: "missing",
+          version: "3.2.0",
+          path: "",
+          isCommandMissing: options?.isGyllMissing?.() ?? false,
+          shouldOffer: true,
+        }),
+        onCommandChanged: (callback: () => void) => {
+          options?.onGyllCommandChangedRegister?.(callback);
+          return () => {};
+        },
       },
       version: {
         getState: async () => versionPayload,
@@ -3308,7 +3323,14 @@ const run = async (): Promise<void> => {
       const layoutTree = buildPersistedTree({
         focusedPanelId: "panel-chat-b",
       });
-      installBootstrapWindowMock(layoutTree);
+      let isGyllMissing = true;
+      let changeGyllCommand = () => {};
+      installBootstrapWindowMock(layoutTree, {
+        isGyllMissing: () => isGyllMissing,
+        onGyllCommandChangedRegister: (callback) => {
+          changeGyllCommand = callback;
+        },
+      });
 
       const store = new AppStore();
       (store.layout as any).bootstrap = () => {};
@@ -3319,7 +3341,11 @@ const run = async (): Promise<void> => {
       (store as any).loadCommandPolicyLists = async () => {};
       (store as any).loadAccessTokens = async () => {};
       (store as any).loadVersionState = async () => {};
-      (store as any).checkVersion = async () => {};
+      let finishVersionCheck = () => {};
+      (store as any).checkVersion = () =>
+        new Promise<void>((resolve) => {
+          finishVersionCheck = resolve;
+        });
 
       const originalHydrate = store.chat.hydrateSessionInventoryFromLayout.bind(
         store.chat,
@@ -3340,6 +3366,28 @@ const run = async (): Promise<void> => {
       }) as ChatStore["hydrateSessionInventoryFromLayout"];
 
       await store.bootstrap();
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+      await settle();
+      assertEqual(
+        store.gyllSkill.isOffered,
+        false,
+        "the gyll skill should wait for the version check, which has a dialog of its own",
+      );
+      finishVersionCheck();
+      await settle();
+      assertEqual(
+        store.gyllSkill.isOffered,
+        true,
+        "the main window should ask about the gyll skill",
+      );
+      isGyllMissing = false;
+      changeGyllCommand();
+      await settle();
+      assertEqual(
+        store.gyllSkill.state?.isCommandMissing,
+        false,
+        "a gyll command installed from the menu should be known at once",
+      );
       assertCondition(
         !!capturedHydrationArgs,
         "bootstrap should hydrate chat inventory exactly once",
@@ -3900,6 +3948,12 @@ const run = async (): Promise<void> => {
           JSON.stringify(store.getOwnedTabIds("filesystem")),
           JSON.stringify(["term-a"]),
           "detached bootstrap should restore file-capable terminal visibility for filesystem panels",
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assertEqual(
+          store.gyllSkill.isOffered,
+          false,
+          "only the main window should ask about the gyll skill",
         );
       } finally {
         (WINDOW_CONTEXT as any).role = originalContext.role;

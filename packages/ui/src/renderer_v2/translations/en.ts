@@ -63,6 +63,38 @@ export const en = {
       "GyShell can run Agent tasks that access Desktop, Documents, Downloads, and other protected folders. Granting Full Disk Access now helps prevent macOS permission prompts from interrupting unattended tasks. You can choose Skip for now or deny this request; macOS may still show a permission prompt later when an Agent needs a protected folder.",
     openFullDiskAccessSettings: "Open Privacy & Security",
     skipFullDiskAccess: "Skip for Now",
+    gyllSkill: "gyll Skill for Agents",
+    gyllSkillStatus: {
+      missing: "Not installed",
+      current: (version: string) => `v${version} · Up to date`,
+      outdated: "Update available",
+      outdatedFrom: (from: string, to: string) => `v${from} → v${to}`,
+    },
+    gyllSkillActions: {
+      missing: "Install",
+      current: "Reinstall",
+      outdated: "Update",
+    },
+    gyllSkillOffers: {
+      missing: {
+        title: "Teach Your Agents to Use GyShell",
+        question:
+          "With the gyll command, other agents on this computer can work in your GyShell tabs. The gyll skill shows them how. Install it now?",
+      },
+      outdated: {
+        title: "Update the gyll Skill",
+        question:
+          "This version of GyShell brings a newer gyll skill. Agents that still use the old one may run commands that have changed. Update it now?",
+      },
+    },
+    gyllSkillPath: (path: string) =>
+      `The skill is written to the folder that Codex and many other agents share (Claude Code has its own):\n${path}\n\nYou can also do this later in Settings → General.`,
+    gyllSkillFailed: (reason: string) => `That did not work completely: ${reason}`,
+    gyllCommandMissing:
+      "Your agents also need the gyll command, which is not installed yet.",
+    gyllCommandWhere: " You can install it in Settings → General.",
+    gyllCommandInstall: "Install Command",
+    gyllSkillLater: "Not Now",
     language: "Language",
     tabDisplayMode: "Tab Display Mode",
     fontSize: "Font Size",
@@ -417,6 +449,8 @@ export const en = {
         "Whether images from web addresses in agent replies are downloaded. Loading one tells its server your IP address and anything in the address.\n- Load on click: show a placeholder until you click it.\n- Always load: load them right away.\n- Never load: show only the address.\nImages from files on your terminals always load. This applies to the desktop app; the mobile web page always waits for a tap.",
       fileOpenAction:
         "What double-clicking a file in the Files panel, or clicking a file link in chat, does. Hold Cmd/Ctrl to use the other way.\n- GyShell, or the default app: text, images and PDFs open in GyShell's editor; documents, media and archives it cannot show open in the app your system uses for them.\n- Default app: always the app your system uses. Files on SSH tabs are downloaded first, as a read-only copy.\n- GyShell only: always GyShell's editor.",
+      gyllSkill:
+        "Shows other agents on this computer how to work in your tabs with the gyll command. It is written to ~/.agents/skills, the folder that Codex and many other agents share. Claude Code reads only its own folder; for it, run: gyll skill install --dir ~/.claude/skills. GyShell's own Agent does not need it: the skill is off in Settings → Skills unless you turn it on.",
       preventSleepWhileRunning:
         "Keep the computer awake while any chat session is running. The screen may still turn off, but idle system sleep is blocked until the run finishes or this setting is disabled.",
       wsGatewayAccess:

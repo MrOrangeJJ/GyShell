@@ -9,6 +9,7 @@
     "apps/electron/src/preload/**/*",
     "apps/gybackend/src/**/*",
     "packages/backend/src/**/*",
+    "packages/cli/src/skill/**/*",
     "packages/electron/src/**/*",
     "packages/shared/src/**/*"
   ]

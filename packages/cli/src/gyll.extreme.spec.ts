@@ -2787,6 +2787,10 @@ const run = async (): Promise<void> => {
       }
       assert.ok((await call(["help", "file"])).stdout.includes("file edit"));
       assert.ok((await call(["file", "--help"])).stdout.includes("file edit"));
+      assert.equal(
+        (await call(["help", "skill"])).stdout,
+        (await call(["help", "skill", "install"])).stdout,
+      );
     },
   );
 
@@ -2817,6 +2821,9 @@ const run = async (): Promise<void> => {
           "---\nname: gyll-gyshell-control\n---\n",
         );
         fs.mkdirSync(path.join(root, "gyll"));
+        const nowhere = await call(["skill", "install", "--dir", ""]);
+        assert.equal(nowhere.exitCode, 125, "an empty variable is no folder");
+        assert.match(nowhere.stderr, /--dir is empty/);
         const foreign = await call(["skill", "install", "--dir", root]);
         assert.equal(
           foreign.exitCode,
@@ -2827,6 +2834,7 @@ const run = async (): Promise<void> => {
         fs.rmdirSync(path.join(root, "gyll"));
         const installed = await call(["skill", "install", "--dir", root]);
         assert.equal(installed.stdout, `${path.join(root, "gyll")}\n`);
+        assert.match(installed.stderr, /removed the old .*gyll-gyshell-control/);
         assert.ok(!fs.existsSync(old));
         fs.writeFileSync(
           path.join(root, "gyll", "references", "gone.md"),
@@ -2858,6 +2866,57 @@ const run = async (): Promise<void> => {
         fs.rmSync(elsewhere, { recursive: true });
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await runCase(
+    "skill install without --dir writes to the common folder alone",
+    async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "gyll-home-"));
+      const { HOME, USERPROFILE } = process.env;
+      Object.assign(process.env, { HOME: home, USERPROFILE: home });
+      try {
+        fs.mkdirSync(path.join(home, ".claude", "skills"), { recursive: true });
+        const target = path.join(home, ".agents", "skills", "gyll");
+        const { stdout } = await call(["skill", "install", "--json"]);
+        const { path: written, replaced } = JSON.parse(stdout);
+        assert.deepEqual([written, replaced], [target, null]);
+        assert.ok(fs.existsSync(path.join(target, "SKILL.md")));
+        assert.deepEqual(
+          fs.readdirSync(path.join(home, ".claude", "skills")),
+          [],
+          "Claude Code's own folder is only written when it is named",
+        );
+
+        const old = path.join(home, ".claude", "skills", "gyll-gyshell-control");
+        fs.mkdirSync(old);
+        fs.writeFileSync(
+          path.join(old, "SKILL.md"),
+          "---\nname: gyll-gyshell-control\n---\n",
+        );
+        const claude = ["skill", "install", "--dir", "~/.claude/skills"];
+        if (process.platform !== "win32" && process.getuid?.() !== 0) {
+          fs.chmodSync(old, 0o500);
+          const { leftBehind } = JSON.parse(
+            (await call([...claude, "--json"])).stdout,
+          );
+          assert.equal(leftBehind.path, old);
+          assert.match((await call(claude)).stderr, /could not be removed/);
+          fs.chmodSync(old, 0o700);
+        }
+        assert.equal(
+          (await call(claude)).stdout,
+          `${path.join(home, ".claude", "skills", "gyll")}\n`,
+          "a ~ that the shell has left alone is the home folder",
+        );
+        assert.deepEqual(fs.readdirSync(path.dirname(old)), ["gyll"]);
+      } finally {
+        for (const [name, value] of Object.entries({ HOME, USERPROFILE })) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        fs.rmSync(home, { recursive: true, force: true });
       }
     },
   );

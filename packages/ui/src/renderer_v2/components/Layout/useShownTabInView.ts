@@ -2,6 +2,8 @@ import React from "react";
 
 /** Where tabs go on beyond an end they fade out (panelTabStrip.scss): the shown one keeps clear of that. */
 const FADE_PX = 18;
+/** Lengths are whole pixels, positions are not on a Retina display: at its end the bar can seem to have a bit to go. */
+const ROUNDING_PX = 1.5;
 
 const tabIn = (bar: HTMLElement, tabId: string): HTMLElement | null =>
   bar.querySelector(`[data-layout-tab-id="${CSS.escape(tabId)}"]`);
@@ -43,7 +45,8 @@ export const useShownTabInView = (
     const noteScroll = (): void => {
       // The event comes a frame late: while the bar is being resized, it tells of the scrolling above, not of the user.
       if (bar.clientWidth === width) {
-        isInSightRef.current = Math.abs(distanceTo(bar, shownTabId)) < 1;
+        isInSightRef.current =
+          Math.abs(distanceTo(bar, shownTabId)) < ROUNDING_PX;
       }
     };
     const observer = new ResizeObserver(() => {

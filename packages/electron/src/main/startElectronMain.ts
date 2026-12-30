@@ -43,7 +43,7 @@ import { ElectronAppSettingsMigration } from "../settings/ElectronAppSettingsMig
 import { cleanupDeprecatedCliLaunchers } from "./DeprecatedCliCleanupService";
 import {
   configurePackagedCliEnvironment,
-  initializePackagedCliIntegration,
+  startPackagedCliIntegration,
 } from "./CliIntegrationService";
 import { TerminalStateStore } from "../../../backend/src/services/terminal/TerminalStateStore";
 import {
@@ -87,6 +87,8 @@ import createChatSearchWorker from "../../../backend/src/services/history/chatSe
 import { SleepBlockerService } from "./SleepBlockerService";
 import { AgentSettingProfileService } from "../../../backend/src/services/AgentSettingProfileService";
 import { MacOSPermissionService } from "../services/MacOSPermissionService";
+import { GyllSkillService } from "../services/GyllSkillService";
+import { skillFiles } from "../../../cli/src/skill/skillFiles";
 import {
   decideRendererRecovery,
   shouldRecoverWindowsForChildProcess,
@@ -131,6 +133,7 @@ let memoryService: MemoryService;
 let uiHistoryService: UIHistoryService;
 let imageAttachmentService: ImageAttachmentService;
 let versionService: VersionService;
+let gyllSkillService: GyllSkillService;
 let accessTokenService: AccessTokenService;
 let terminalCommandDraftService: TerminalCommandDraftService;
 let webSocketGatewayControlService: WebSocketGatewayControlService | null =
@@ -682,8 +685,10 @@ export async function startElectronMain(): Promise<void> {
   themeStore = new ThemeConfigStore();
   await themeStore.loadCustomThemes();
   const primaryWindow = createWindow();
-  void initializePackagedCliIntegration(primaryWindow).catch((error) => {
-    console.warn("[Main] Failed to initialize gyll integration:", error);
+  const cliIntegration = startPackagedCliIntegration(primaryWindow, () => {
+    for (const { webContents } of BrowserWindow.getAllWindows()) {
+      sendIpcEvent(webContents, "gyllSkill:commandChanged", undefined);
+    }
   });
 
   const startRuntimeInitialization = () => {
@@ -737,6 +742,12 @@ export async function startElectronMain(): Promise<void> {
         uiHistoryService = new UIHistoryService({ store: historyStore });
         imageAttachmentService = new ImageAttachmentService(userDataDir);
         versionService = new VersionService();
+        gyllSkillService = new GyllSkillService(
+          uiSettingsStore,
+          app.getVersion(),
+          skillFiles,
+          cliIntegration,
+        );
         accessTokenService = new AccessTokenService();
         terminalCommandDraftService = new TerminalCommandDraftService(
           terminalService,
@@ -896,6 +907,7 @@ export async function startElectronMain(): Promise<void> {
           mcpToolService,
           themeStore,
           versionService,
+          gyllSkillService,
           wsGatewayControlService: webSocketGatewayControlService,
           agentSettingProfileService,
           accessTokenService,

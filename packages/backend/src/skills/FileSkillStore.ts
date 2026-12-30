@@ -61,8 +61,8 @@ function parseFrontmatter(raw: string): ParsedMarkdown {
     const key = match[1]
     let value = (match[2] ?? '').trim()
 
-    // Support simple yaml block scalars: key: | / key: >
-    if (value === '|' || value === '>') {
+    // Support simple yaml block scalars: key: | / key: >, also with a sign for the line breaks at their end (>-)
+    if (/^[|>][+-]?$/.test(value)) {
       const buffer: string[] = []
       for (let j = i + 1; j < lines.length; j += 1) {
         const next = lines[j]

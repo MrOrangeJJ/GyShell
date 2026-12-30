@@ -71,6 +71,11 @@ type WindowOnlyOperation =
   | "version:getState"
   | "version:check"
   | "system:fetchRemoteImage"
+  // writes into the home folder of the desktop's user
+  | "gyllSkill:getState"
+  | "gyllSkill:install"
+  | "gyllSkill:declineOffer"
+  | "gyllSkill:installCommand"
   // unused leftovers
   | "memory:list"
   | "memory:setRule";
